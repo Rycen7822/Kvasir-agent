@@ -26,6 +26,15 @@ _FIELDS = {
         "verify": ({"run_id", "input_path", "request_id"}, set()),
         "finish": ({"run_id", "file_path"}, {"status", "input_path"}),
     },
+    "gestalt_work": {
+        "open": ({"goal", "request_id"}, {"mode", "input_path"}),
+        "status": ({"run_id"}, {"limit", "input_path"}),
+        "prepare": ({"run_id", "agent_id", "request_id"}, set()),
+        "record": ({"run_id", "agent_id", "status", "request_id"}, {"host_agent_id"}),
+        "update": ({"run_id", "input_path", "request_id"}, {"limit"}),
+        "collect": ({"run_id", "receipt_paths", "request_id"}, {"limit"}),
+        "finish": ({"run_id", "file_path", "request_id"}, {"status", "input_path", "limit"}),
+    },
 }
 
 

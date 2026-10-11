@@ -1,6 +1,6 @@
 # Context budget
 
-Current source has four tools in one server: **1,022 o200k_base tokens / 4,110 UTF-8 bytes**. The three evidence tools account for 519 tokens / 2,247 bytes; the single ka_delphi definition accounts for 505 tokens / 1,864 bytes. List token counts are not exactly additive because of token boundaries. Delphi policies, mode-specific input templates and role instructions are returned only on use. Current schemas and examples contain no checksum fields.
+Current source has four tools in one server: **1,030 o200k_base tokens / 4,157 UTF-8 bytes**. The three evidence tools account for 519 tokens / 2,247 bytes; ka_delphi as a one-tool list accounts for 513 tokens / 1,911 bytes (the standalone definition is 511 tokens / 1,909 bytes). Adding Gestalt-Work changed the workflow enum and description, increasing the preceding 1,022-token catalog by 8 tokens without adding tools or fields. List token counts are not exactly additive because of token boundaries. Delphi policies, mode-specific input templates and role instructions are returned only on use. Current schemas and examples contain no checksum fields.
 
 The earlier single-Delphi design sketch measured 352 tokens before complete field bounds; it was not a production schema. The measured source above includes string/identity/array bounds and the allocation request contract. The preceding five-tool evidence source catalog measured 698 tokens / 3,117 bytes in the same compact JSON format; merging experiment/evidence actions produced the three-tool 519-token baseline. The earlier published v0.3.0 native Codex catalog measured 698 tokens / 3,118 bytes.
 
@@ -10,11 +10,13 @@ These are tokenizer estimates for the measured text, not exact model context or 
 
 | Material | Estimated tokens | UTF-8 bytes |
 | --- | ---: | ---: |
-| Four compact tool definitions | 1,022 | 4,110 |
+| Four compact tool definitions | 1,030 | 4,157 |
 | Evidence three-tool subtotal | 519 | 2,247 |
-| Single Delphi definition | 505 | 1,864 |
-| Active skill name and description, compact metadata | 25 | 118 |
-| Active skill file, when explicitly read | 682 | 3,487 |
+| Delphi one-tool list | 513 | 1,911 |
+| Research skill name and description, compact metadata | 25 | 118 |
+| Research skill file, when explicitly read | 682 | 3,487 |
+
+Gestalt-Work's entry name/description as a compact JSON object measures 36 tokens, its optional skill body 400 tokens and its shared policy 690 tokens. Native discovery may add plugin prefixes and paths. A generated first-worker instruction sample is approximately 1.6k tokens excluding the original goal, including its actual project/run paths, templates directory, MCP example and CLI fallback. The prepared response separately contains file/template metadata. These are static text estimates; identifiers, paths and native host/provider wrapping change actual context. Worker instructions contain the policy once and refer to one templates directory rather than repeating every absolute template path.
 
 ## Earlier host measurements (published v0.3.0)
 

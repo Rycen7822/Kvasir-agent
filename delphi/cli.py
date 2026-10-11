@@ -11,7 +11,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Delphi native-host CLI")
     parser.add_argument("--state-dir", required=True,
                         help="Shared absolute project state directory; pass it to every worker.")
-    parser.add_argument("component", choices=("idea-spark", "ponder-forge"))
+    parser.add_argument("component", choices=("idea-spark", "ponder-forge", "gestalt-work"))
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     state = Path(args.state_dir).expanduser().resolve()

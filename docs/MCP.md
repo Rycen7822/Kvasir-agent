@@ -25,6 +25,14 @@ Update uses a JSON file containing a checkpoint and optionally messages, links, 
 
 Status defaults to 20 entries, at most 50, and returns current facts, complete-file paths and history indexes. Large report bodies and full policies stay on disk. Init, configuration, maintenance and dashboard launch remain manual CLI operations; see [HOSTS.md](../delphi/HOSTS.md). Existing CLI workflows remain available.
 
+### Gestalt-Work
+
+Use `workflow=gestalt_work` with open/prepare/record/status/update/collect/finish. Open defaults to mode=async_collaboration and two workers; optional input_path JSON `{"worker_count":4}` selects four. Every mutation requires request_id. Prepare takes run_id + agent_id, returns complete DeLM-style instructions, private workspace, templates and complete-file receipts. Workers can create/reserve/claim/release tasks and publish note/done through typed update input files. One unfinished claim per worker; done atomically saves its publication and completion, using the current claim_version.
+
+Record actual started with host_agent_id, then ended/failed/cancelled, or not_started for a launch that never created an agent. Status immediately returns a limited view; optional input_path supplies after_seq/task_offset or publication_id/paths/offset/max_bytes for expansion. Apply copies publication snapshots into a new private directory, not project source. Native host facilities handle waiting, messages and cancellation.
+
+The parent collects receipt_paths after actual completion. A batch retry preserves successful contributions and can collect files previously missing; changed lists require new IDs. Different authors retain identical content independently. Finish saves one full file_path with completed/partial/stopped; partial/stopped use an input_path reason. Confirm terminal/not_started outcomes before finishing; no mandatory scientific approval gate is added. See [Gestalt-Work contracts](../delphi/gestalt-work/README.md).
+
 MCP results contain `content`, `structuredContent` and `isError`; business data is not repeated at the protocol top level. Both structured/text representations contain only the bounded receipt. Complete requests, artifacts and reports stay on disk. Only status is annotated read-only. Experiment declares destructive side effects and conservatively uses `idempotentHint=false` and `openWorldHint=true` for the combined capability. Matching run keys still reuse saved requests and repeated stop still preserves terminal facts. Evidence check writes its report; imports remain externally unverified.
 
 Use `python3 scripts/ka_mcp.py --stdio-smoke tools/list` for local discovery. A process start receipt is not evidence of success. Inspect saved terminal status, evidence status and referenced report files. Invalid arguments and unknown tools do not write project state.

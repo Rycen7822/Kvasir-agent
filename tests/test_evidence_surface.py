@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_active_skills_and_manual_is_outside_discovery():
     manifest = json.loads((ROOT / ".codex-plugin/plugin.json").read_text())
     active = sorted((ROOT / manifest["skills"]).rglob("SKILL.md"))
-    assert {path.parent.name for path in active} == {"kvasir-agent", "delphi-idea-spark", "delphi-ponder-forge"}
+    assert {path.parent.name for path in active} == {
+        "kvasir-agent", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work"}
     manual = ROOT / "manual/init/SKILL.md"
     assert manual.is_file() and not manual.is_relative_to(ROOT / manifest["skills"])
     surface = json.dumps(manifest) + "".join(path.read_text() for path in active) + json.dumps(tools_list_payload())
@@ -113,6 +114,8 @@ def test_delphi_invalid_calls_do_not_create_project_state(tmp_path):
         {"workflow": "idea_spark", "action": "status", "room_id": "room_absent"},
         {"workflow": "ponder_forge", "action": "update", "run_id": "run_absent"},
         {"workflow": "ponder_forge", "action": "status", "run_id": "run_absent", "command": "arbitrary"},
+        {"workflow": "gestalt_work", "action": "open", "goal": "Question", "request_id": "bad", "mode": "unsupported"},
+        {"workflow": "gestalt_work", "action": "status", "run_id": "run_absent"},
     ]:
         assert not call_tool("ka_delphi", {"project": str(tmp_path), **fields})["ok"]
     assert list(tmp_path.iterdir()) == []
@@ -171,3 +174,85 @@ def test_delphi_allocation_retry_and_independent_complete_files(tmp_path):
             assert original["ok"] and "Complete original answer." in original["assignments"][0]["instructions"]
             draft.write_text("Different answer needing fresh verification.\n")
             assert not call_tool("ka_delphi", arguments)["ok"]
+
+
+def _gestalt_session(project):
+    base = {"project": str(project), "workflow": "gestalt_work"}
+    counter = 0
+
+    def invoke(action, payload=None, **fields):
+        nonlocal counter
+        counter += 1
+        args = {**base, "action": action, **fields}
+        if action != "status":
+            args.setdefault("request_id", f"request_{counter}")
+        if payload is not None:
+            path = project / f"input-{counter}.json"
+            path.write_text(json.dumps(payload))
+            args["input_path"] = str(path)
+        return call_tool("ka_delphi", args)
+
+    opened = invoke("open", goal="Cooperative research", request_id="open")
+    assert opened["ok"], opened
+    base["run_id"] = opened["run_id"]
+    return invoke
+
+
+def test_gestalt_claim_versions_and_publication_snapshots(tmp_path):
+    call = _gestalt_session(tmp_path)
+    for agent in ("a", "b"):
+        assert call("prepare", agent_id=agent)["ok"]
+    task = call("update", {"op": "reserve", "agent_id": "a", "title": "Protocol"})["task"]
+    assert not call("update", {"op": "claim", "agent_id": "b", "task_id": task["task_id"]})["ok"]
+    assert not call("update", {"op": "reserve", "agent_id": "a", "title": "Extra work"})["ok"]
+    assert call("status")["task_counts"] == {"claimed": 1}
+    assert not call("update", {"op": "release", "agent_id": "parent", "task_id": task["task_id"],
+                                "claim_version": task["claim_version"]})["ok"]
+    assert call("update", {"op": "release", "agent_id": "a", "task_id": task["task_id"],
+                           "claim_version": task["claim_version"]})["ok"]
+    current = call("update", {"op": "claim", "agent_id": "b", "task_id": task["task_id"]})["task"]
+    source = tmp_path / "result.md"
+    source.write_text("Original contribution with source and limits.\n")
+    stale = {"op": "done", "agent_id": "a", "task_id": task["task_id"],
+             "claim_version": task["claim_version"], "summary": "Old owner", "paths": [str(source)]}
+    assert not call("update", stale)["ok"]
+    payload = {**stale, "agent_id": "b", "claim_version": current["claim_version"], "summary": "Protocol complete"}
+    saved = call("update", payload, request_id="completion")
+    assert saved["ok"] and saved["task"]["state"] == "done"
+    assert saved["task"]["publication_id"] == saved["publication_id"]
+    source.write_text("Later edits must not change the published version.\n")
+    repeated = call("update", payload, request_id="completion")
+    assert repeated["idempotent"] and repeated["publication_id"] == saved["publication_id"]
+    snapshot = Path(saved["files"][0]["snapshot_path"])
+    assert snapshot.read_text() == "Original contribution with source and limits.\n"
+    assert not call("update", {**payload, "summary": "Changed mutation"}, request_id="completion")["ok"]
+    view = call("status", {"after_seq": 0}, limit=1)
+    assert view["events_has_more"] and len(view["events"]) == 1
+    assert snapshot.read_text() not in json.dumps(view)
+
+
+def test_gestalt_parent_collection_preserves_partial_batch_and_distinct_authors(tmp_path):
+    call = _gestalt_session(tmp_path)
+    prepared = []
+    for agent in ("a", "b"):
+        item = call("prepare", agent_id=agent)
+        assert item["ok"], item
+        prepared.append(item)
+        assert call("record", agent_id=agent, status="started", host_agent_id="synthetic-native-" + agent)["ok"]
+        assert call("record", agent_id=agent, status="ended")["ok"]
+    body = "# Complete contribution\n" + "Research details.\n" * 200
+    Path(prepared[0]["file_path"]).write_text(body)
+    paths = [item["receipt_path"] for item in prepared]
+    partial = call("collect", receipt_paths=paths, request_id="batch")
+    assert partial["ok"] and not partial["success"]
+    assert partial["deliveries"][0]["success"] and not partial["deliveries"][1]["success"]
+    Path(prepared[1]["file_path"]).write_text(body)
+    collected = call("collect", receipt_paths=paths, request_id="batch")
+    assert collected["success"] and collected["deliveries"][0]["idempotent"]
+    assert collected["deliveries"][0]["publication_id"] != collected["deliveries"][1]["publication_id"]
+    assert all(Path(item["files"][0]["snapshot_path"]).read_text() == body for item in collected["deliveries"])
+    assert not call("collect", receipt_paths=paths[:1], request_id="batch")["ok"]
+    final = tmp_path / "final.md"
+    final.write_text("# One assembled final result\n")
+    finished = call("finish", file_path=str(final))
+    assert finished["ok"] and Path(finished["file_path"]).read_text() == final.read_text()

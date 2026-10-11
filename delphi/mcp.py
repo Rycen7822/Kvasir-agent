@@ -107,18 +107,22 @@ def allocated(args: dict, payload: dict, execute) -> dict:
             return result
 
 
+def dispatch_call(args: dict) -> dict:
+    payload = read_input(args)
+    component = {"idea_spark": "idea-spark", "ponder_forge": "ponder-forge",
+                 "gestalt_work": "gestalt-work"}[args["workflow"]]
+    adapter = importlib.import_module(f"delphi.{component}.mcp")
+    adapter.validate(args, payload)
+    if args["workflow"] != "gestalt_work" and args["action"] in {"open", "prepare", "verify"}:
+        result = allocated(args, payload, lambda ids: adapter.dispatch(args, payload, ids))
+    else:
+        result = adapter.dispatch(args, payload, {})
+    return {"ok": True, "workflow": args["workflow"], **result}
+
+
 def main() -> None:
     try:
-        args = json.load(sys.stdin)
-        payload = read_input(args)
-        component = {"idea_spark": "idea-spark", "ponder_forge": "ponder-forge"}[args["workflow"]]
-        adapter = importlib.import_module(f"delphi.{component}.mcp")
-        adapter.validate(args, payload)
-        if args["action"] in {"open", "prepare", "verify"}:
-            result = allocated(args, payload, lambda ids: adapter.dispatch(args, payload, ids))
-        else:
-            result = adapter.dispatch(args, payload, {})
-        print(json.dumps({"ok": True, "workflow": args["workflow"], **result}, ensure_ascii=False))
+        print(json.dumps(dispatch_call(json.load(sys.stdin)), ensure_ascii=False))
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
         print(json.dumps({"ok": False, "error_type": "invalid_input", "error": str(exc)[:400]}, ensure_ascii=False))
 

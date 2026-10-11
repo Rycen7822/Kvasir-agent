@@ -1,7 +1,7 @@
 {
   "name": "kvasir-agent",
   "version": "0.3.0",
-  "description": "Managed research runs and bounded evidence checks for Codex.",
+  "description": "Managed research runs, compact evidence and native-agent Delphi workflows.",
   "author": {
     "name": "Kvasir-agent Codex MCP"
   },
@@ -9,7 +9,7 @@
   "interface": {
     "displayName": "Kvasir-agent Codex MCP",
     "shortDescription": "Reproducible runs and project-local research evidence.",
-    "longDescription": "Five compact MCP tools for project status, managed runs, stopping, evidence checks and external result imports. Codex handles research reasoning, files, literature and task coordination.",
+    "longDescription": "Four compact MCP tools for project status, managed experiments, evidence and Delphi workflows: Idea-Spark, Ponder-Forge and Gestalt-Work. Codex handles research reasoning, files and native agents.",
     "developerName": "Kvasir-agent Codex MCP",
     "category": "Productivity",
     "capabilities": [

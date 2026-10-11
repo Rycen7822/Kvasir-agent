@@ -4,9 +4,9 @@ Delphi supplies discussion/research state and strategies. The host owns models, 
 
 ## MCP and state
 
-Use the shared `ka_delphi` MCP tool with an absolute research `project`, explicit `workflow=idea_spark|ponder_forge` and `action`. State is project-bound at `<project>/.kvasir/delphi`. Open selects the Idea-Spark mode or Ponder effort; later calls use the returned room_id/run_id. Native hosts keep agent execution and the parent keeps research decisions.
+Use the shared `ka_delphi` MCP tool with an absolute research `project`, explicit `workflow=idea_spark|ponder_forge|gestalt_work` and `action`. State is project-bound at `<project>/.kvasir/delphi`. Open selects the workflow; later calls use the returned room_id/run_id. Native hosts keep agent execution and the parent keeps research decisions.
 
-Read the selected instruction_path once, edit returned input templates and follow next_call. Each prepared worker receives complete instructions and durable output/receipt paths plus a separate `.work` scratch directory. Workers deliver files; the parent collects after actual native completion. No worker needs the ledger CLI prefix or MCP schema. Use fresh request_id values for new open/prepare/verify allocations and the same value for retries; a changed input needs a new ID. Full high/max policies remain intact.
+Read the selected instruction_path once, edit returned input templates and follow next_call. Each prepared worker receives complete instructions and durable output/receipt paths plus a separate `.work` scratch directory. Workers deliver files; the parent collects after actual native completion. Idea-Spark/Ponder workers need no ledger CLI prefix or MCP schema. Gestalt-Work workers receive explicit permission and templates for task claims and early publication, with the exact CLI fallback. Use fresh request_id values for new allocations and all Gestalt mutations; retries preserve the same identity and input. Full high/max policies remain intact.
 
 ## CLI fallback and maintenance
 
@@ -15,6 +15,7 @@ Resolve the **installed plugin root** from the skill file; it is not the current
 ```sh
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark call OPERATION --json-file payload.json
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi ponder-forge start --goal "..."
+python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work call --json-file call.json
 ```
 
 Component workflow examples abbreviate these full prefixes as `idea-spark` and `ponder`; these are not assumed to be installed shell commands. The parent uses the exact absolute prefix and state path for the fallback. Workers receive only their full instructions and assigned files. JSON payloads may also use `--stdin` on Idea-Spark. The common CLI makes the explicit state path authoritative over inherited Hermes settings and `IDEA_SPARK_DB`.
@@ -32,6 +33,7 @@ Direct Hermes component commands keep their existing defaults when `DELPHI_HOME`
 - For Ponder, record an actual start only after a successful native launch using action=record. Collect complete files with action=collect; preserve the full native reply at the preallocated path when a write fails. The fallback remains submit-report. Reuse the same native agent for sequential work by logical role name.
 - For Idea-Spark, the parent selects `open_discussion` (default) or `deep_exploration`, then uses `files prepare` to allocate a durable output file and receipt per assignment. Workers keep interim notes in their assigned `.work` scratch directory, write the complete report and return the absolute path; a write failure returns the full body. After native completion the parent runs `files collect`, reads the files, and saves phase/next action through `workflow checkpoint`. Open discussion follows review/rebuttal/re-review/gate. Deep exploration follows gap/candidate/review/revision/proposal decisions; Reader tasks are dispatched by the parent. Registration retries reuse delivery identity, and completion does not approve a research claim. No hooks are required.
 - When cancelling, use native cancellation and record its observed outcome. Neither a prepared assignment nor elapsed time proves execution or termination.
+- For Gestalt-Work, launch two workers by default (optional four) with the complete shared goal and complementary initial directions. Record real starts/terminal outcomes; each worker may claim one unfinished task and publish usable partial results. Status is immediate; native messages/wait handle dependencies. Collect complete contributions, preserve independent authors, and finish one assembled result. Imports stay in private directories; parent owns source integration. No hooks or compulsory scientific gate are required. See [Gestalt-Work](gestalt-work/README.md).
 
 ## Hermes and Pi
 

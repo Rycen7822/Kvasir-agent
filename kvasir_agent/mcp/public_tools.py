@@ -74,12 +74,12 @@ DEFINITIONS = [{'name': 'ka_research_status',
                   'openWorldHint': False}}]
 DEFINITIONS.append({
     'name': 'ka_delphi',
-    'description': 'Manage native-agent research: idea_spark modes or ponder_forge high/max. Open/prepare/verify require request_id. Return instructions, input templates and complete-file receipts; host owns agents, parent owns decisions.',
+    'description': 'Native-agent research: idea_spark modes, ponder_forge high/max, or gestalt_work asynchronous cooperation. Return instructions, templates and file receipts; host owns agents, parent owns decisions. Allocations and Gestalt mutations require request_id.',
     'inputSchema': {
         'type': 'object',
         'properties': {
             'project': deepcopy(DEFINITIONS[0]['inputSchema']['properties']['project']),
-            'workflow': {'type': 'string', 'enum': ['idea_spark', 'ponder_forge']},
+            'workflow': {'type': 'string', 'enum': ['idea_spark', 'ponder_forge', 'gestalt_work']},
             'action': {'type': 'string', 'enum': ['open', 'status', 'plan', 'prepare', 'record', 'collect', 'update', 'verify', 'finish']},
             'mode': {'type': 'string', 'maxLength': 80, 'description': 'Workflow mode; open returns supported names/default.'},
             'effort': {'type': 'string', 'enum': ['high', 'max']},
