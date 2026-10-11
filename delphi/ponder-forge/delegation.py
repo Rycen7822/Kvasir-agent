@@ -92,7 +92,8 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
         name = raw.get("agent", task["role"])
         context = task["context"]
         assignments.append({"task_id": task["task_id"], "agent": name, "prompt": task["goal"],
-                            "system_prompt": context, "task_ids": raw.get("task_ids", [])})
+                            "system_prompt": context, "role_template": raw.get("system_prompt") or worker_prompt(name),
+                            "task_ids": raw.get("task_ids", [])})
     return {"run_id": run_id, "assignments": assignments,
             "execution_owner": "native_host",
             "remaining_queued_tasks": max(0, len(queued) - len(selected)),

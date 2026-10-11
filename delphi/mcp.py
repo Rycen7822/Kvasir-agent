@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import importlib
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -108,16 +109,46 @@ def allocated(args: dict, payload: dict, execute) -> dict:
 
 
 def dispatch_call(args: dict) -> dict:
+    from delphi import coordination
+
     payload = read_input(args)
     component = {"idea_spark": "idea-spark", "ponder_forge": "ponder-forge",
                  "gestalt_work": "gestalt-work"}[args["workflow"]]
     adapter = importlib.import_module(f"delphi.{component}.mcp")
+    if args["action"] == "update" and payload.get("op") in coordination.OPERATIONS:
+        adapter.validate({**args, "action": "status"}, {})
+        result = coordination.execute(args, payload, dispatch_call)
+        return {"ok": True, "workflow": args["workflow"], **result}
+    if args["action"] == "status" and payload.get("coordination") is True:
+        check_fields(payload, {"coordination", "after_seq"})
+        adapter.validate(args, {})
+        return {"ok": True, "workflow": args["workflow"],
+                "coordination": coordination.Handoffs(args).status(payload.get("after_seq"), args.get("limit", 20))}
+    payload = coordination.role_input(args, payload)
     adapter.validate(args, payload)
-    if args["workflow"] != "gestalt_work" and args["action"] in {"open", "prepare", "verify"}:
-        result = allocated(args, payload, lambda ids: adapter.dispatch(args, payload, ids))
-    else:
-        result = adapter.dispatch(args, payload, {})
+    with coordination.native_guard(args) if args["action"] == "record" else nullcontext():
+        if args["workflow"] != "gestalt_work" and args["action"] in {"open", "prepare", "verify"}:
+            result = allocated(args, payload, lambda ids: adapter.dispatch(args, payload, ids))
+        else:
+            result = adapter.dispatch(args, payload, {})
+        result = coordination.capture(args, payload, result)
+    if args["action"] == "open":
+        bound = {**args, **{key: result[key] for key in ("room_id", "run_id") if key in result}}
+        result["coordination_templates"] = coordination.contracts(bound)
+    elif args["action"] == "status":
+        result["coordination"] = coordination.Handoffs(args).status(None, args.get("limit", 20))
     return {"ok": True, "workflow": args["workflow"], **result}
+
+
+def dispatch_checked(args: dict) -> dict:
+    from jsonschema import Draft202012Validator
+    from kvasir_agent.mcp.public_tools import definition
+    from kvasir_agent.services.delphi import validate_arguments
+
+    error = next(Draft202012Validator(definition("ka_delphi")["inputSchema"]).iter_errors(args), None)
+    if error:
+        raise ValueError(f"Invalid tool arguments ({error.validator})")
+    return dispatch_call({**args, "project": str(validate_arguments(args))})
 
 
 def main() -> None:

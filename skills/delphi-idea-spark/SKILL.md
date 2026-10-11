@@ -11,4 +11,6 @@ Read the returned `instruction_path` in full once. Edit the supplied input templ
 
 Pass each worker the complete returned instructions, input files and output/scratch paths. Workers write a complete Markdown file and return its absolute path; if writing fails, preserve the full reply at that path. After actual native completion, the parent collects receipt_paths and reads complete files. Use actual host signatures and the user's model restrictions; the MCP does not launch, wait or cancel agents. No hooks are required.
 
+Use returned coordination_templates when needed for batch manifests, saved-role followups, targeted native messages, delivery recovery and incremental status. Read complete instruction_path files before launch; record_delivery binds observed native starts/terminal outcomes. Followup requires a collected terminal contribution and gives a new output path; the host can reuse its native agent. Deep exploration's independent reviews exclude peer exchange. Load the [coordination contract](../../delphi/COORDINATION.md) only for these operations.
+
 If ka_delphi is unavailable, use the explicit CLI fallback in the [native host contract](../../delphi/HOSTS.md). Configuration, manual initialization and dashboard administration stay in CLI.

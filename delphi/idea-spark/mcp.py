@@ -57,7 +57,7 @@ def validate(args: dict, payload: dict) -> None:
     if action == "prepare":
         if room["status"] in {"gated", "completed", "stopped"}:
             raise ValueError("room is closed; create another room for new work")
-        check_fields(payload, {"task", "title", "artifact_type", "inputs", "phase", "round_id", "summary"},
+        check_fields(payload, {"task", "title", "artifact_type", "inputs", "phase", "round_id", "summary", "role_path", "role_text"},
                      {"task", "title", "artifact_type"})
         for key in ("task", "title", "artifact_type"):
             text(payload[key], key)
@@ -157,10 +157,13 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         inputs = [str(Path(x).expanduser().resolve()) for x in payload.get("inputs", [])]
         instructions = f"Role: {args.get('role', args['agent_id'])}\nTask: {payload['task']}\nInput files: {json.dumps(inputs)}"
         role_key = args.get("role", "").lower().replace(" ", "").replace("_", "").replace("-", "")
-        if mode == DEEP_EXPLORATION and role_key in _ROLE_FILES:
-            instructions = (_REFERENCES / "roles" / _ROLE_FILES[role_key]).read_text(encoding="utf-8") + "\n\n" + instructions
+        role_template = payload.get("role_text", f"Role: {args.get('role', args['agent_id'])}")
+        if mode == DEEP_EXPLORATION and role_key in _ROLE_FILES and not payload.get("role_text"):
+            role_template = (_REFERENCES / "roles" / _ROLE_FILES[role_key]).read_text(encoding="utf-8")
+        instructions = role_template + "\n\n" + instructions
         scratch = Path(args["project"]) / ".work/delphi" / receipt["artifact_id"]
         return {"room_id": args["room_id"], "artifact_id": receipt["artifact_id"], "receipt_path": receipt["receipt_path"],
+                "agent_id": args["agent_id"], "role_template": role_template,
                 "file_path": receipt["file_path"], "scratch_path": str(scratch), "input_paths": inputs,
                 "instructions": worker_delivery(instructions, Path(receipt["file_path"]), scratch),
                 "execution_owner": "native_host", "input_templates": _contracts(args["room_id"], mode),

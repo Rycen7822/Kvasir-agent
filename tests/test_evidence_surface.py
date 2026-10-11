@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from jsonschema import Draft202012Validator
 
 from kvasir_agent.mcp.server import run_stdio
@@ -176,8 +177,8 @@ def test_delphi_allocation_retry_and_independent_complete_files(tmp_path):
             assert not call_tool("ka_delphi", arguments)["ok"]
 
 
-def _gestalt_session(project):
-    base = {"project": str(project), "workflow": "gestalt_work"}
+def _delphi_session(project, workflow="gestalt_work", **options):
+    base = {"project": str(project), "workflow": workflow}
     counter = 0
 
     def invoke(action, payload=None, **fields):
@@ -192,10 +193,105 @@ def _gestalt_session(project):
             args["input_path"] = str(path)
         return call_tool("ka_delphi", args)
 
-    opened = invoke("open", goal="Cooperative research", request_id="open")
+    opened = invoke("open", goal="Cooperative research", request_id="open", **options)
     assert opened["ok"], opened
-    base["run_id"] = opened["run_id"]
+    base.update({key: opened[key] for key in ("room_id", "run_id") if key in opened})
     return invoke
+
+
+_gestalt_session = _delphi_session
+
+
+def test_gestalt_dependencies_batch_atomicity_and_ready_transition(tmp_path):
+    call = _gestalt_session(tmp_path)
+    assert call("prepare", agent_id="a")["ok"]
+    payload = {"op": "batch", "items": [{"id": "source", "title": "Read sources"},
+                {"id": "synthesis", "title": "Synthesize sources", "depends_on": ["source"]}]}
+    batch = call("update", payload, request_id="batch")
+    assert batch["ok"], batch
+    assert call("update", payload, request_id="batch")["task_ids"] == batch["task_ids"]
+    first, second = batch["task_ids"]["source"], batch["task_ids"]["synthesis"]
+    view = call("status")
+    assert view["ready_task_ids"] == [first]
+    assert next(x for x in view["tasks"] if x["task_id"] == second)["missing_inputs"][0]["task_id"] == first
+    assert not call("update", {"op": "claim", "agent_id": "a", "task_id": second})["ok"]
+    assert not call("update", {"op": "dependencies", "task_id": first, "depends_on": [second]})["ok"]
+    assert not call("update", {"op": "batch", "items": [{"id": "x", "title": "Invalid batch", "depends_on": ["absent"]}]})["ok"]
+    assert call("status")["task_counts"] == {"queued": 2}
+    claimed = call("update", {"op": "claim", "agent_id": "a", "task_id": first})["task"]
+    source = tmp_path / "source.md"
+    source.write_text("Complete source reading.\n")
+    assert call("update", {"op": "done", "agent_id": "a", "task_id": first,
+                "claim_version": claimed["claim_version"], "summary": "Read complete", "paths": [str(source)]})["ok"]
+    assert call("status")["ready_task_ids"] == [second]
+    assert call("update", {"op": "claim", "agent_id": "a", "task_id": second})["ok"]
+
+
+@pytest.mark.parametrize("workflow", ["idea_spark", "ponder_forge", "gestalt_work"])
+def test_delphi_handoffs_recovery_followup_and_incremental_status(tmp_path, workflow):
+    call = _delphi_session(tmp_path, workflow)
+    role = tmp_path / "focused-role.md"
+    role.write_text("Preserve assumptions and record unresolved questions.\n")
+    payload = {"op": "batch_prepare", "items": [{"id": name, "agent_id": name,
+                "task": "Read the complete source", "role_path": str(role)} for name in ("a", "b")]}
+    batch = call("update", payload, request_id="prepare-batch")
+    assert batch["ok"] and batch["success"], batch
+    deliveries = batch["deliveries"]
+    repeated = call("update", payload, request_id="prepare-batch")
+    assert repeated["idempotent"] and [x["delivery_id"] for x in repeated["deliveries"]] == [x["delivery_id"] for x in deliveries]
+    first, second = deliveries
+    assert role.read_text().strip() in Path(first["role_template_path"]).read_text()
+    assert not Path(first["file_path"]).exists()
+    full_reply = tmp_path / "complete-native-reply.md"
+    body = "# Full contribution\n" + "Concrete research details.\n" * 100
+    full_reply.write_text(body)
+    recover = {"op": "recover_delivery", "delivery_id": first["delivery_id"], "reply_path": str(full_reply)}
+    assert not call("update", recover, request_id="recovery")["ok"]
+    for item in deliveries:
+        assert call("update", {"op": "record_delivery", "delivery_id": item["delivery_id"], "status": "started",
+                                "host_agent_id": "native-" + item["id"]})["ok"]
+    assert not call("update", recover, request_id="recovery")["ok"]
+    assert call("update", {"op": "record_delivery", "delivery_id": first["delivery_id"], "status": "ended"})["ok"]
+    collected = call("update", recover, request_id="recovery")
+    assert collected["ok"] and collected.get("success", True), collected
+    assert Path(first["file_path"]).read_text() == body
+    followup = {"op": "followup", "delivery_id": first["delivery_id"], "task": "Resolve the remaining question"}
+    next_delivery = call("update", followup, request_id="followup")
+    assert next_delivery["ok"], next_delivery
+    assert next_delivery["delivery_id"] != first["delivery_id"]
+    assert next_delivery["file_path"] != first["file_path"]
+    assert body == Path(first["file_path"]).read_text()
+    assert next_delivery["suggested_host_agent_id"] == "native-a"
+    assert first["file_path"] in next_delivery["instructions"]
+    assert role.read_text().strip() in Path(next_delivery["role_template_path"]).read_text()
+    assert call("update", followup, request_id="followup")["delivery_id"] == next_delivery["delivery_id"]
+    state = call("status")["coordination"]
+    original = next(x for x in state["deliveries"] if x["delivery_id"] == first["delivery_id"])
+    assert original["native_status"] == "ended" and original["collected"]
+    assert body not in json.dumps(state)
+    changes = call("status", {"coordination": True, "after_seq": 0}, limit=1)["coordination"]
+    assert changes["has_more"] and len(changes["events"]) == 1
+    assert changes == call("status", {"coordination": True, "after_seq": 0}, limit=1)["coordination"]
+    assert call("status", {"coordination": True, "after_seq": state["after_seq"]})["coordination"]["events"] == []
+    message = {"op": "message", "from_delivery_id": next_delivery["delivery_id"],
+               "to_delivery_id": second["delivery_id"], "message": "Please check the input assumptions"}
+    peer = call("update", message)
+    if workflow == "ponder_forge":
+        assert not peer["ok"]
+    else:
+        assert peer["ok"] and peer["status"] == "prepared" and peer["target_host_agent_id"] == "native-b"
+        assert call("update", {"op": "record_message", "handoff_id": peer["handoff_id"], "status": "queued"})["ok"]
+
+
+def test_delphi_deep_exploration_rejects_peer_review_exchange(tmp_path):
+    call = _delphi_session(tmp_path, "idea_spark", mode="deep_exploration")
+    batch = call("update", {"op": "batch_prepare", "items": [{"id": name, "agent_id": name,
+                           "task": "Independent review"} for name in ("a", "b")]})
+    assert batch["ok"], batch
+    first, second = batch["deliveries"]
+    payload = {"op": "message", "from_delivery_id": first["delivery_id"], "to_delivery_id": second["delivery_id"], "message": "My review"}
+    assert not call("update", payload)["ok"]
+    assert call("update", {**payload, "from_delivery_id": "parent"})["ok"]
 
 
 def test_gestalt_claim_versions_and_publication_snapshots(tmp_path):

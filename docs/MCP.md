@@ -15,7 +15,7 @@ The bundled stdio server is `scripts/ka_mcp.py`. Standard discovery exposes exac
 
 ## Delphi
 
-Use `workflow=idea_spark` with open/status/prepare/collect/update/finish. Open defaults to `mode=open_discussion`; choose deep_exploration for proposal development. Use `workflow=ponder_forge` with open/status/plan/prepare/record/collect/verify/finish. Ponder open defaults to `effort=max`; high retains the complete high strategy. Mode is checked by the selected engine, so additional supported research modes can reuse the tool.
+Use `workflow=idea_spark` with open/status/prepare/collect/update/finish. Open defaults to `mode=open_discussion`; choose deep_exploration for proposal development. Use `workflow=ponder_forge` with open/status/plan/prepare/record/collect/update/verify/finish. Ponder open defaults to `effort=max`; high retains the complete high strategy. Mode is checked by the selected engine, so additional supported research modes can reuse the tool.
 
 Open requires goal and request_id. Prepare and verify also require request_id; new allocations get new IDs, retries reuse the original ID and input. Allocation reservations preserve identities across interrupted responses; changed inputs are rejected. Open returns instruction_path, editable input_templates and a complete next_call. Read the selected controller once. Prepare returns complete worker instructions, input/output/scratch paths and receipt identity; the MCP does not create native agents.
 
@@ -25,6 +25,8 @@ Update uses a JSON file containing a checkpoint and optionally messages, links, 
 
 Status defaults to 20 entries, at most 50, and returns current facts, complete-file paths and history indexes. Large report bodies and full policies stay on disk. Init, configuration, maintenance and dashboard launch remain manual CLI operations; see [HOSTS.md](../delphi/HOSTS.md). Existing CLI workflows remain available.
 
+All workflows also support update input operations batch_prepare, followup, record_delivery, message, record_message and recover_delivery; these require request_id and return file/identity receipts. Open returns coordination_templates on demand. Batch preparation returns a compact manifest and instruction paths; native hosts execute it. Status input `{"coordination":true,"after_seq":0}` reads repeatable incremental handoff events. See [coordination contracts](../delphi/COORDINATION.md) for field meanings, independent review boundaries and complete-reply recovery. No tools or public schema fields were added.
+
 ### Gestalt-Work
 
 Use `workflow=gestalt_work` with open/prepare/record/status/update/collect/finish. Open defaults to mode=async_collaboration and two workers; optional input_path JSON `{"worker_count":4}` selects four. Every mutation requires request_id. Prepare takes run_id + agent_id, returns complete DeLM-style instructions, private workspace, templates and complete-file receipts. Workers can create/reserve/claim/release tasks and publish note/done through typed update input files. One unfinished claim per worker; done atomically saves its publication and completion, using the current claim_version.
@@ -32,6 +34,8 @@ Use `workflow=gestalt_work` with open/prepare/record/status/update/collect/finis
 Record actual started with host_agent_id, then ended/failed/cancelled, or not_started for a launch that never created an agent. Status immediately returns a limited view; optional input_path supplies after_seq/task_offset or publication_id/paths/offset/max_bytes for expansion. Apply copies publication snapshots into a new private directory, not project source. Native host facilities handle waiting, messages and cancellation.
 
 The parent collects receipt_paths after actual completion. A batch retry preserves successful contributions and can collect files previously missing; changed lists require new IDs. Different authors retain identical content independently. Finish saves one full file_path with completed/partial/stopped; partial/stopped use an input_path reason. Confirm terminal/not_started outcomes before finishing; no mandatory scientific approval gate is added. See [Gestalt-Work contracts](../delphi/gestalt-work/README.md).
+
+Gestalt create/reserve accept optional depends_on task IDs. Task batch inputs resolve logical item IDs atomically; dependencies updates are parent-owned and require a queued task. Cycles, self references and foreign/missing tasks are rejected. Task views expose ready/missing_inputs and ready_task_ids; claim/reserve reject unfinished dependencies. Existing databases receive an additive dependency table, leaving original tasks ready by default.
 
 MCP results contain `content`, `structuredContent` and `isError`; business data is not repeated at the protocol top level. Both structured/text representations contain only the bounded receipt. Complete requests, artifacts and reports stay on disk. Only status is annotated read-only. Experiment declares destructive side effects and conservatively uses `idempotentHint=false` and `openWorldHint=true` for the combined capability. Matching run keys still reuse saved requests and repeated stop still preserves terminal facts. Evidence check writes its report; imports remain externally unverified.
 

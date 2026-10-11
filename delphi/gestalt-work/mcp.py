@@ -13,8 +13,10 @@ from .store import GestaltStore
 
 POLICY = Path(__file__).with_name("policy.md")
 _OPERATIONS = {
-    "create": ({"op", "title"}, {"agent_id", "description", "output_scope"}),
-    "reserve": ({"op", "agent_id", "title"}, {"description", "output_scope"}),
+    "create": ({"op", "title"}, {"agent_id", "description", "output_scope", "depends_on"}),
+    "reserve": ({"op", "agent_id", "title"}, {"description", "output_scope", "depends_on"}),
+    "batch": ({"op", "items"}, {"agent_id"}),
+    "dependencies": ({"op", "task_id", "depends_on"}, {"agent_id"}),
     "claim": ({"op", "agent_id", "task_id"}, set()),
     "release": ({"op", "agent_id", "task_id", "claim_version"}, set()),
     "note": ({"op", "agent_id", "kind", "summary"}, {"task_id", "details", "paths", "limitations"}),
@@ -57,7 +59,12 @@ def validate(args: dict, payload: dict) -> None:
         if args["agent_id"] == "parent":
             raise ValueError("parent is reserved; use an execution worker identity")
     if action == "prepare":
-        check_fields(payload, set())
+        check_fields(payload, {"followup_of", "task", "role_path", "role_text"})
+        if "followup_of" in payload:
+            _identifier(payload["followup_of"], "followup_of")
+        for key in ("task", "role_path"):
+            if key in payload:
+                text(payload[key], key)
     elif action == "record":
         check_fields(payload, set())
         if args["status"] not in {"started", "ended", "failed", "cancelled", "not_started"}:
@@ -84,6 +91,20 @@ def validate(args: dict, payload: dict) -> None:
             raise ValueError("Update op: " + ", ".join(_OPERATIONS))
         required, optional = _OPERATIONS[operation]
         check_fields(payload, required | optional, required)
+        if operation == "batch":
+            items = payload["items"]
+            if not isinstance(items, list) or not 1 <= len(items) <= 100:
+                raise ValueError("Task batch requires 1 to 100 items")
+            names = set()
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError("Each task batch item must be an object")
+                check_fields(item, {"id", "title", "description", "output_scope", "depends_on"}, {"id", "title"})
+                _identifier(item["id"], "item id")
+                if item["id"] in names:
+                    raise ValueError("Batch item ids must be distinct")
+                names.add(item["id"])
+                validate(args, {"op": "create", **{key: value for key, value in item.items() if key != "id"}})
         for key in ("agent_id", "task_id", "publication_id"):
             if key in payload:
                 _identifier(payload[key], key)
@@ -98,7 +119,7 @@ def validate(args: dict, payload: dict) -> None:
                 text(payload[key], key)
         if "kind" in payload and payload["kind"] not in {"FACT", "FAIL", "DONE"}:
             raise ValueError("Publication kind is FACT, FAIL or DONE")
-        for key in ("paths", "output_scope"):
+        for key in ("paths", "output_scope", "depends_on"):
             if key in payload:
                 _strings(payload[key], key)
         if operation == "done":
@@ -119,6 +140,9 @@ def _contracts(store: GestaltStore, run_id: str, agent_id: str) -> dict:
         "create": {"op": "create", **base, "title": "Required work", "description": "Scope and deliverable", "output_scope": []},
         "reserve": {"op": "reserve", **base, "title": "Required work", "description": "Scope and deliverable", "output_scope": []},
         "claim": {"op": "claim", **base, "task_id": "TASK_ID"},
+        "batch": {"op": "batch", "items": [{"id": "source", "title": "Prepare inputs"},
+                  {"id": "analysis", "title": "Analyze inputs", "depends_on": ["source"]}]},
+        "dependencies": {"op": "dependencies", "task_id": "TASK_ID", "depends_on": []},
         "release": {"op": "release", **base, "task_id": "TASK_ID", "claim_version": 1},
         "note": {"op": "note", **base, "kind": "FACT", "summary": "Useful finding, basis and applicability", "limitations": "", "paths": []},
         "done": {"op": "done", **base, "task_id": "TASK_ID", "claim_version": 1, "summary": "Reusable completed contribution", "paths": []},
@@ -182,7 +206,8 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
                 "next_call": next_call(call_args, "prepare", agent_id="worker-1", request_id="prepare_worker_1")}
     run_id = args["run_id"]
     if action == "prepare":
-        worker = store.prepare(run_id, args["request_id"], args["agent_id"])
+        worker = store.prepare(run_id, args["request_id"], args["agent_id"], payload.get("followup_of"),
+                               definition=payload)
         inputs = _contracts(store, run_id, args["agent_id"])
         cli_input = Path(worker["receipt_path"]).with_name("call.json")
         if not cli_input.exists():
@@ -194,7 +219,13 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
                    "gestalt-work", "call", "--json-file", str(cli_input)]
         instructions = (_instructions(args, worker, inputs)
                         + f"\nCLI fallback argv: {json.dumps(command)}. Edit {cli_input} with the same MCP arguments, including a fresh request_id for new changes.\n")
+        if payload.get("task"):
+            instructions += "\nCurrent focused contribution: " + payload["task"] + "\n"
+        role_template = payload.get("role_text", POLICY.read_text(encoding="utf-8"))
+        if payload.get("role_text"):
+            instructions = role_template + "\n\n" + instructions
         return {**worker, "input_templates": inputs, "instructions": instructions,
+                "role_template": role_template,
                 "cli_call_path": str(cli_input), "cli_command": command,
                 "view": store.status(run_id),
                 "retry_note": "Same prepared worker on retries; confirm native state before dispatching again.",

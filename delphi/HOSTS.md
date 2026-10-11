@@ -8,6 +8,8 @@ Use the shared `ka_delphi` MCP tool with an absolute research `project`, explici
 
 Read the selected instruction_path once, edit returned input templates and follow next_call. Each prepared worker receives complete instructions and durable output/receipt paths plus a separate `.work` scratch directory. Workers deliver files; the parent collects after actual native completion. Idea-Spark/Ponder workers need no ledger CLI prefix or MCP schema. Gestalt-Work workers receive explicit permission and templates for task claims and early publication, with the exact CLI fallback. Use fresh request_id values for new allocations and all Gestalt mutations; retries preserve the same identity and input. Full high/max policies remain intact.
 
+For batch manifests, saved roles, focused native followups, targeted messages, full-reply recovery and incremental handoff status, use the returned coordination_templates when needed; see [shared coordination](COORDINATION.md). Bind actual native agent IDs through record_delivery before followup/recovery. A message preparation returns a file and target; the parent sends through the host and records its actual receipt. Independent review stages exclude peer exchange. These operations use the same ka_delphi and do not install hooks.
+
 ## CLI fallback and maintenance
 
 Resolve the **installed plugin root** from the skill file; it is not the current research project. Choose one absolute state directory for the project, normally `<project>/.kvasir/delphi`. Do not put research state in the plugin cache.
@@ -16,6 +18,7 @@ Resolve the **installed plugin root** from the skill file; it is not the current
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark call OPERATION --json-file payload.json
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi ponder-forge start --goal "..."
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work call --json-file call.json
+python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi call --json-file full-mcp-arguments.json
 ```
 
 Component workflow examples abbreviate these full prefixes as `idea-spark` and `ponder`; these are not assumed to be installed shell commands. The parent uses the exact absolute prefix and state path for the fallback. Workers receive only their full instructions and assigned files. JSON payloads may also use `--stdin` on Idea-Spark. The common CLI makes the explicit state path authoritative over inherited Hermes settings and `IDEA_SPARK_DB`.

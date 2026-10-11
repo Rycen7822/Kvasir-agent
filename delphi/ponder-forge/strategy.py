@@ -102,7 +102,7 @@ state gate as proof that a scientific claim has been verified.
 
 
 def worker_prompt(name: str, role: str = "") -> str:
-    if "local_verifier" in name.lower() or "conflict" in role.lower():
+    if "local_verifier" in name.lower():
         prompt = LOCAL_VERIFIER
     elif "verifier" in name.lower():
         prompt = FINAL_VERIFIER

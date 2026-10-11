@@ -2,21 +2,36 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
+import sqlite3
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Delphi native-host CLI")
     parser.add_argument("--state-dir", required=True,
                         help="Shared absolute project state directory; pass it to every worker.")
-    parser.add_argument("component", choices=("idea-spark", "ponder-forge", "gestalt-work"))
+    parser.add_argument("component", choices=("idea-spark", "ponder-forge", "gestalt-work", "call"))
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     state = Path(args.state_dir).expanduser().resolve()
     env = os.environ.copy()
     env["DELPHI_HOME"] = str(state)
+    if args.component == "call":
+        call = argparse.ArgumentParser(description="Same arguments as ka_delphi for any workflow")
+        call.add_argument("--json-file", required=True)
+        request = call.parse_args(args.args)
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from delphi.mcp import dispatch_checked
+        os.environ["DELPHI_HOME"] = str(state)
+        try:
+            result = dispatch_checked(json.loads(Path(request.json_file).read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+            result = {"ok": False, "error_type": "invalid_input", "error": str(exc)[:400]}
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["ok"] and result.get("success", True) else 1
     component = Path(__file__).resolve().parent / args.component / "cli.py"
     # Replace this bridge: isolate imports and preserve stdin/inherited payload FDs.
     os.execve(sys.executable, [sys.executable, str(component), *args.args], env)

@@ -103,6 +103,7 @@ def _assignments(args: dict, result: dict) -> dict:
         scratch = Path(args["project"]) / ".work/delphi" / item["task_id"]
         instructions = worker_delivery(item["system_prompt"] + "\n\n" + item["prompt"], output, scratch)
         assignments.append({"task_id": item["task_id"], "agent": item["agent"], "task_ids": item["task_ids"],
+                            "role_template": item["role_template"],
                             "instructions": instructions, "file_path": str(output), "receipt_path": str(receipt),
                             "scratch_path": str(scratch)})
     return {"run_id": args["run_id"], "assignments": assignments, "execution_owner": "native_host",

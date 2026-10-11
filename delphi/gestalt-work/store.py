@@ -51,6 +51,9 @@ class GestaltStore:
                     publication_id text, created_ns integer not null, unique(run_id, title_key));
                 create unique index if not exists active_claim on tasks(run_id, owner)
                     where state='claimed';
+                create table if not exists task_dependencies (
+                    task_id text not null, prerequisite_id text not null,
+                    primary key(task_id, prerequisite_id));
                 create table if not exists publications (
                     publication_id text primary key, run_id text not null, agent_id text not null,
                     kind text not null, task_id text, summary text not null, limitations text not null,
@@ -73,6 +76,9 @@ class GestaltStore:
                                uri=True, timeout=10)
         conn.row_factory = sqlite3.Row
         try:
+            if write:
+                conn.execute("create table if not exists task_dependencies (task_id text not null, "
+                             "prerequisite_id text not null, primary key(task_id, prerequisite_id))")
             conn.execute("begin immediate" if write else "begin")
             yield conn
             if write:
@@ -116,7 +122,40 @@ class GestaltStore:
             raise ValueError("Unknown task_id in this run")
         result = dict(row)
         result["output_scope"] = json.loads(result["output_scope"])
+        result.update(self._readiness(conn, task_id))
         return result
+
+    def _readiness(self, conn, task_id: str) -> dict:
+        if not conn.execute("select 1 from sqlite_master where name='task_dependencies'").fetchone():
+            return {"depends_on": [], "missing_inputs": [], "ready": True}
+        rows = conn.execute("select t.task_id,t.state,t.owner,t.publication_id from task_dependencies d "
+                            "join tasks t on t.task_id=d.prerequisite_id where d.task_id=? order by t.created_ns",
+                            (task_id,)).fetchall()
+        missing = [dict(row) for row in rows if row["state"] != "done"]
+        return {"depends_on": [row["task_id"] for row in rows], "missing_inputs": missing, "ready": not missing}
+
+    def _set_dependencies(self, conn, run_id: str, task_id: str, dependencies: list[str]) -> None:
+        dependencies = list(dict.fromkeys(dependencies))
+        task = self._task(conn, run_id, task_id)
+        if task["state"] != "queued":
+            raise ValueError("Adjust dependencies only while the task is queued")
+        for prerequisite in dependencies:
+            self._task(conn, run_id, prerequisite)
+        graph = {}
+        for row in conn.execute("select d.task_id,d.prerequisite_id from task_dependencies d "
+                                "join tasks t on t.task_id=d.task_id where t.run_id=?", (run_id,)):
+            graph.setdefault(row[0], []).append(row[1])
+        graph[task_id] = dependencies
+        pending, seen = list(dependencies), set()
+        while pending:
+            current = pending.pop()
+            if current == task_id:
+                raise ValueError("Task dependencies must not contain a cycle")
+            if current not in seen:
+                seen.add(current)
+                pending.extend(graph.get(current, []))
+        conn.execute("delete from task_dependencies where task_id=?", (task_id,))
+        conn.executemany("insert into task_dependencies values(?,?)", [(task_id, item) for item in dependencies])
 
     def _event(self, conn, run_id: str, actor: str, kind: str, payload: dict) -> int:
         cursor = conn.execute("insert into events(run_id,actor,kind,payload_json,created_ns) values(?,?,?,?,?)",
@@ -167,16 +206,25 @@ class GestaltStore:
         return self.mutate("", request_id, "open", {"project": str(self.project), "goal": goal,
                            "worker_count": worker_count}, execute)
 
-    def prepare(self, run_id: str, request_id: str, agent_id: str) -> dict:
+    def prepare(self, run_id: str, request_id: str, agent_id: str, followup_of: str | None = None,
+                *, definition: dict | None = None) -> dict:
         def execute(conn):
             run = self._run(conn, run_id)
             existing = conn.execute("select 1 from workers where run_id=? and agent_id=?",
                                     (run_id, agent_id)).fetchone()
             if existing:
                 raise ValueError("agent_id is already prepared; retry its original request_id")
-            ordinal = conn.execute("select count(*) from workers where run_id=?", (run_id,)).fetchone()[0] + 1
-            if ordinal > run["worker_count"]:
+            workers = conn.execute("select * from workers where run_id=?", (run_id,)).fetchall()
+            if followup_of:
+                previous = self._worker(conn, run_id, followup_of)
+                if previous["status"] not in TERMINAL_WORKERS - {"not_started"}:
+                    raise ValueError("Observe the previous worker's terminal outcome before follow-up")
+            elif len(workers) >= run["worker_count"]:
                 raise ValueError("Configured worker_count is already prepared")
+            occupied = {worker["ordinal"] for worker in workers if worker["status"] not in TERMINAL_WORKERS}
+            if len(occupied) >= run["worker_count"]:
+                raise ValueError("All configured worker slots are occupied")
+            ordinal = next(slot for slot in range(1, run["worker_count"] + 1) if slot not in occupied)
             directory = self.directory(run_id) / "workers" / agent_id
             scratch = self.project / ".work/gestalt-work" / run_id / agent_id
             worker = {"run_id": run_id, "agent_id": agent_id, "ordinal": ordinal,
@@ -189,7 +237,12 @@ class GestaltStore:
             self._event(conn, run_id, "parent", "worker_prepared", {"agent_id": agent_id})
             return worker
 
-        result = self.mutate(run_id, request_id, "prepare", {"agent_id": agent_id}, execute)
+        payload = {"agent_id": agent_id}
+        if followup_of:
+            payload["followup_of"] = followup_of
+        if definition:
+            payload["definition"] = definition
+        result = self.mutate(run_id, request_id, "prepare", payload, execute)
         for path in (result["workspace"], result["scratch"], str(Path(result["file_path"]).parent)):
             Path(path).mkdir(parents=True, exist_ok=True)
         receipt = {"version": 1, "workflow": "gestalt_work", "project": str(self.project),
@@ -226,13 +279,15 @@ class GestaltStore:
         row = conn.execute("select task_id from tasks where run_id=? and title_key=?", (run_id, key)).fetchone()
         if row:
             task = self._task(conn, run_id, row[0])
-            if (task["description"], task["output_scope"]) != (payload.get("description", ""), payload.get("output_scope", [])):
+            if (task["description"], task["output_scope"], set(task["depends_on"])) != (
+                    payload.get("description", ""), payload.get("output_scope", []), set(payload.get("depends_on", []))):
                 raise ValueError("Existing title has another task definition; choose a distinct title")
             return task
         task_id = identity("task")
         conn.execute("insert into tasks values(?,?,?,?,?,?,?,NULL,0,NULL,?)",
                      (task_id, run_id, payload["title"], key, payload.get("description", ""),
                       canonical(payload.get("output_scope", [])), "queued", time.time_ns()))
+        self._set_dependencies(conn, run_id, task_id, payload.get("depends_on", []))
         self._event(conn, run_id, actor, "task_created", {"task_id": task_id, "title": payload["title"]})
         return self._task(conn, run_id, task_id)
 
@@ -242,14 +297,29 @@ class GestaltStore:
         def execute(conn):
             if actor != "parent":
                 worker = self._worker(conn, run_id, actor)
-                if operation in {"claim", "reserve"} and worker["status"] in TERMINAL_WORKERS:
-                    raise ValueError("Ended worker cannot claim new work")
+                if operation in {"claim", "reserve", "batch"} and worker["status"] in TERMINAL_WORKERS:
+                    raise ValueError("Ended worker cannot claim or create batch work")
+            if operation == "batch":
+                tasks = [self._create(conn, run_id, actor, {key: item[key] for key in
+                         ("title", "description", "output_scope") if key in item}) for item in payload["items"]]
+                mapping = {item["id"]: task["task_id"] for item, task in zip(payload["items"], tasks)}
+                if len(set(mapping.values())) != len(tasks):
+                    raise ValueError("Batch items require distinct task titles")
+                for item, task in zip(payload["items"], tasks):
+                    dependencies = [mapping.get(name, name) for name in item.get("depends_on", [])]
+                    self._set_dependencies(conn, run_id, task["task_id"], dependencies)
+                self._event(conn, run_id, actor, "task_batch", {"task_ids": list(mapping.values())})
+                return {"task_ids": mapping, "tasks": [self._task(conn, run_id, tid) for tid in mapping.values()]}
             if operation in {"create", "reserve"}:
                 task = self._create(conn, run_id, actor, payload)
                 if operation == "create" or task["state"] == "done":
                     return {"task": task}
             else:
                 task = self._task(conn, run_id, payload["task_id"])
+            if operation == "dependencies":
+                if actor != "parent":
+                    raise ValueError("Only the parent adjusts existing dependencies")
+                self._set_dependencies(conn, run_id, task["task_id"], payload["depends_on"])
             if operation in {"claim", "reserve"}:
                 if actor == "parent":
                     raise ValueError("Claims belong to a prepared execution worker")
@@ -257,6 +327,8 @@ class GestaltStore:
                     return {"task": task}
                 if task["state"] != "queued":
                     raise ValueError("Task is already claimed or done; read current status")
+                if not task["ready"]:
+                    raise ValueError("Declared prerequisite inputs are not complete; choose another ready task")
                 if conn.execute("select 1 from tasks where run_id=? and owner=? and state='claimed'",
                                 (run_id, actor)).fetchone():
                     raise ValueError("Finish or release your current claim before taking another")
@@ -492,7 +564,9 @@ class GestaltStore:
                task_offset: int = 0) -> dict:
         with self.connect() as conn:
             run = self._run(conn, run_id)
-            workers = [dict(row) for row in conn.execute("select * from workers where run_id=? order by ordinal", (run_id,))]
+            worker_total = conn.execute("select count(*) from workers where run_id=?", (run_id,)).fetchone()[0]
+            workers = [dict(row) for row in conn.execute("select * from workers where run_id=? order by "
+                       "case when status in ('prepared','running') then 0 else 1 end, rowid desc limit ?", (run_id, limit))]
             counts = {row[0]: row[1] for row in conn.execute("select state,count(*) from tasks where run_id=? group by state", (run_id,))}
             last_seq = conn.execute("select coalesce(max(sequence),0) from events where run_id=?", (run_id,)).fetchone()[0]
             if after_seq is not None and after_seq > last_seq:
@@ -509,12 +583,15 @@ class GestaltStore:
                 "select * from tasks where run_id=? and state!='done' order by created_ns limit ? offset ?",
                 (run_id, limit, task_offset))]
             for task in tasks:
+                task.update(self._readiness(conn, task["task_id"]))
                 task["description"] = task["description"][:320]
                 scope = json.loads(task.pop("output_scope"))
                 task["output_scope_preview"] = [item[:128] for item in scope[:4]]
                 task["output_scope_count"] = len(scope)
             return {"run_id": run_id, "status": run["status"], "worker_count": run["worker_count"],
-                    "workers": workers, "task_counts": counts, "tasks": tasks, "events": events,
+                    "workers": workers, "worker_history_count": worker_total, "workers_has_more": worker_total > len(workers),
+                    "task_counts": counts, "tasks": tasks, "events": events,
+                    "ready_task_ids": [task["task_id"] for task in tasks if task["state"] == "queued" and task["ready"]],
                     "after_seq": cursor, "last_seq": last_seq, "events_has_more": cursor < last_seq,
                     "tasks_has_more": task_offset + len(tasks) < counts.get("queued", 0) + counts.get("claimed", 0),
                     "next_task_offset": task_offset + len(tasks), "index_path": str(self.directory(run_id) / "index.json"),
@@ -559,7 +636,8 @@ class GestaltStore:
             with self.connect() as conn:
                 run = self._run(conn, run_id)
                 tasks = [self._task(conn, run_id, row[0]) for row in conn.execute("select task_id from tasks where run_id=? order by created_ns", (run_id,))]
+                workers = [dict(row) for row in conn.execute("select * from workers where run_id=? order by rowid", (run_id,))]
                 publications = [dict(row) for row in conn.execute("select * from publications where run_id=? order by sequence", (run_id,))]
             for publication in publications:
                 publication["files"] = json.loads(publication.pop("files_json"))
-            write_json(directory / "index.json", {"run": run, "tasks": tasks, "publications": publications})
+            write_json(directory / "index.json", {"run": run, "workers": workers, "tasks": tasks, "publications": publications})

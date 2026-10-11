@@ -21,8 +21,10 @@ Use `action=update` with run_id, request_id and input_path pointing to the match
 
 | op | Input fields | Result |
 | --- | --- | --- |
-| create | title; optional agent_id, description, output_scope | Add required work. Exact normalized titles identify the same definition; distinct work needs a distinct title. |
-| reserve | agent_id, title; optional description, output_scope | Atomically create and claim work, or return its completed result. |
+| create | title; optional agent_id, description, output_scope, depends_on | Add required work. Exact normalized titles identify the same definition; distinct work needs a distinct title. |
+| reserve | agent_id, title; optional description, output_scope, depends_on | Atomically create and claim ready work, or return its completed result. |
+| batch | items with id/title and optional description/output_scope/depends_on; optional agent_id | Create tasks and resolve logical dependency IDs in one transaction. |
+| dependencies | task_id, depends_on | Parent changes prerequisites of a queued task; cycles and foreign tasks are rejected. |
 | claim | agent_id, task_id | First claimant wins; one unfinished claim per worker. |
 | release | agent_id, task_id, claim_version | Owner relinquishes work; parent can release only after a terminal owner observation. |
 | note | agent_id, kind, summary; optional task_id, details, paths, limitations | Publish FACT/FAIL/DONE with selected immutable-by-API file copies. |
@@ -31,13 +33,17 @@ Use `action=update` with run_id, request_id and input_path pointing to the match
 
 FACT is a scoped observation, FAIL is a failed approach under stated conditions, and DONE is completion metadata. None is scientific approval. Publish useful partial work early; do not add verification merely to publish. Corrections are new publications referring to the earlier one. Use actual original sources and retain the distinction between shared information and independent corroboration.
 
+Dependencies are optional and refer to same-run tasks. Task views include depends_on, ready and missing_inputs; ready_task_ids lists ready queued tasks in the returned page. A task cannot be claimed or reserved until every prerequisite is done. Status returns immediately. Dependencies are configured work order, not an evidence approval condition. Batch example: `{"op":"batch","items":[{"id":"read","title":"Read sources"},{"id":"write","title":"Write synthesis","depends_on":["read"]}]}`. Existing tasks have no dependencies and remain ready.
+
+The parent can also use [shared coordination](../COORDINATION.md) for batch worker preparation, saved-role followups, native message handoffs and missing-file recovery. A followup creates a new worker identity in a freed slot and preserves the old terminal worker and files. Shared delivery cursors and the original task/publication cursor are distinct.
+
 ## Read and expand
 
 `action=status` accepts run_id and limit (default 20, maximum 50). With no input it returns a recent bounded view; for incremental events use an input file `{"after_seq":0,"task_offset":0}`. Save the returned after_seq and paginate when events_has_more/tasks_has_more is true. A dropped response can be repeated without losing entries. The separate event/task pagination reflects their different ordering.
 
 For publication metadata use `{"publication_id":"..."}`. For selected text use `{"publication_id":"...","paths":["@details"],"offset":0,"max_bytes":8192}`. The reserved @details selector denotes publication commentary and does not collide with an attached details.md file. Expansion returns available snapshot names, paths and byte offsets; the combined text budget is at most 32 KiB. Read binary or large artifacts with native tools, or apply them into the private workspace. Partial UTF-8 byte chunks can be read directly through the returned file path.
 
-Routine status excludes full report bodies and clips task descriptions/output-scope previews. Full task definitions and publications remain in the derived index at index_path; SQLite is authoritative and retry repairs an index write failure. No SHA256 identifiers or repeated file-integrity checks are used.
+Routine status excludes full report bodies and clips task descriptions/output-scope previews. Worker history is limited by limit, with active workers listed first; worker_history_count/workers_has_more describe the full history. Full worker history, task definitions and publications remain in the derived index at index_path; SQLite is authoritative and retry repairs an index write failure. No SHA256 identifiers or repeated file-integrity checks are used.
 
 ## Files and host boundaries
 
