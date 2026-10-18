@@ -1,10 +1,10 @@
 # Standalone Handoff Report Reference
 
-Use this after an open discussion terminal gate, or a deep exploration completed/stopped outcome, when a researcher-facing deliverable is needed.
+Use this after an open discussion terminal gate, or a deep/breadth exploration completed/stopped outcome, when a researcher-facing deliverable is needed.
 
 ## Standalone handoff report contract
 
-The report explains the science and actual outcome as a self-contained Markdown file. State whether this is an assessed idea, a complete untested proposal, or a stage report stopped by budget or another reason.
+The report explains the science and actual outcome as a self-contained Markdown file. State whether this is an assessed idea, a complete untested proposal, a portfolio of untested ideas, or a stage report stopped by budget or another reason.
 
 ## Ledger export vs handoff report
 
@@ -13,6 +13,8 @@ The report explains the science and actual outcome as a self-contained Markdown 
 For open discussion include the idea, criticism, rebuttal, re-review, actual gate and reasons, retained claims, prior art, risks, experiment requirements and next actions.
 
 For deep exploration use the collected ResearchProposal as the main scientific deliverable: problem/challenge, gap/nearest work, source mechanism and mapping, method, falsifiable predictions, experiment plan, assumptions, limitations, references and next steps. A stopped workflow instead describes completed research, abandoned directions, unverified questions and why work stopped.
+
+For breadth exploration use the collected IdeaPortfolio and selected IdeaCards: direction map, concrete mechanisms and differences, provisional selection reasons, source links and unresolved assumptions. Include each selected card's durable absolute path. Completion means idea delivery; literature review and reviewer agreement do not establish experimental performance. Do not run experiments or add an implementation requirement to finish the portfolio.
 
 ## Files and readership
 

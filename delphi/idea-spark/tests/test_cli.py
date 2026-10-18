@@ -244,11 +244,14 @@ def test_file_delivery_batch_retry_and_project_binding(temp_idea_spark_db, tmp_p
     assert "different Delphi project" in _read_stdout_json(capsys)["deliveries"][0]["error"]
 
 
-def test_deep_checkpoint_collects_revisions_and_unverified_proposal(temp_idea_spark_db, tmp_path, capsys):
+@pytest.mark.parametrize(("mode", "final_type"), [
+    ("deep_exploration", "ResearchProposal"), ("breadth_exploration", "IdeaPortfolio"),
+])
+def test_checkpoint_collects_revisions_and_unverified_delivery(temp_idea_spark_db, tmp_path, capsys, mode, final_type):
     from idea_spark.tools import idea_spark_artifact_link, idea_spark_room_status
 
     payload = _write_json(tmp_path / "room.json", {
-        "room_id": "deep-cli", "title": "Deep exploration", "topic": "Method gap", "workflow_mode": "deep_exploration",
+        "room_id": "explore-cli", "title": "Exploration", "topic": "Method gap", "workflow_mode": mode,
     })
     assert cli.main(["call", "idea_spark_room_create", "--json-file", str(payload)]) == 0
     room_id = _read_stdout_json(capsys)["room_id"]
@@ -284,22 +287,43 @@ def test_deep_checkpoint_collects_revisions_and_unverified_proposal(temp_idea_sp
     assert status["workflow_state"]["revision_count"] == 1
     assert status["workflow_state"]["active_candidate_artifact_id"] == revised["artifact_id"]
 
-    proposal = deliver("ResearchProposal", "C2 proposal", "# Proposal\nHypothesis is unverified. Experiments are planned.")
-    complete = _write_json(tmp_path / "complete.json", {"status": "completed", "final_artifact_id": proposal["artifact_id"]})
+    final = deliver(final_type, "Research handoff", "# Research handoff\nHypothesis is unverified. No experiments have run.")
+    completion = {"status": "completed", "final_artifact_id": final["artifact_id"]}
+    if mode == "breadth_exploration":
+        for selected in ([], [gap["artifact_id"]], ["unknown-card"]):
+            invalid = _write_json(tmp_path / "invalid-selection.json", {
+                **completion, "selected_candidate_artifact_ids": selected,
+            })
+            assert cli.main(["workflow", "checkpoint", "--room-id", room_id, "--json-file", str(invalid)]) == 1
+            assert _read_stdout_json(capsys)["success"] is False
+            unchanged = json.loads(idea_spark_room_status({"room_id": room_id}))
+            assert unchanged["status"] == "open"
+            assert unchanged["workflow_state"] == status["workflow_state"]
+        completion.update(selected_candidate_artifact_ids=[revised["artifact_id"]],
+                          idea_pool_artifact_id=final["artifact_id"], round_index=2)
+        card = Path(revised["file_path"])
+        body = card.read_text()
+        card.unlink()
+        missing = _write_json(tmp_path / "missing-card.json", completion)
+        assert cli.main(["workflow", "checkpoint", "--room-id", room_id, "--json-file", str(missing)]) == 1
+        assert _read_stdout_json(capsys)["success"] is False
+        card.write_text(body)
+    complete = _write_json(tmp_path / "complete.json", completion)
     assert cli.main(["workflow", "checkpoint", "--room-id", room_id, "--json-file", str(complete)]) == 0
     result = _read_stdout_json(capsys)
     assert result["is_terminal"] is True
     assert result["workflow_state"]["phase"] == "completed"
     status = json.loads(idea_spark_room_status({"room_id": room_id}))
     assert status["has_terminal_gate"] is False
-    assert status["final_artifact_id"] == proposal["artifact_id"]
+    assert status["final_artifact_id"] == final["artifact_id"]
     assert status["counts"]["gates"] == 0
 
 
-def test_checkpoint_invalid_completion_preserves_state_and_budget_stop_is_terminal(temp_idea_spark_db, tmp_path, capsys):
+@pytest.mark.parametrize("mode", ["deep_exploration", "breadth_exploration"])
+def test_checkpoint_invalid_completion_preserves_state_and_budget_stop_is_terminal(temp_idea_spark_db, tmp_path, capsys, mode):
     from idea_spark.tools import idea_spark_room_create, idea_spark_room_status
 
-    room_id = json.loads(idea_spark_room_create({"title": "Stop", "topic": "Finite budget", "workflow_mode": "deep_exploration"}))["room_id"]
+    room_id = json.loads(idea_spark_room_create({"title": "Stop", "topic": "Finite budget", "workflow_mode": mode}))["room_id"]
     before = json.loads(idea_spark_room_status({"room_id": room_id}))
     invalid = _write_json(tmp_path / "invalid.json", {"status": "completed", "phase": "completed"})
     assert cli.main(["workflow", "checkpoint", "--room-id", room_id, "--json-file", str(invalid)]) == 1

@@ -13,11 +13,11 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 try:
     from .store import IdeaSparkStore, default_db_path, with_retry
     from .tools import _latest_gate, _open_need_summary, _room_cursors
-    from .workflow import DEEP_EXPLORATION, workflow_summary
+    from .workflow import OPEN_DISCUSSION, workflow_summary
 except ImportError:  # source-root script execution
     from store import IdeaSparkStore, default_db_path, with_retry
     from tools import _latest_gate, _open_need_summary, _room_cursors
-    from workflow import DEEP_EXPLORATION, workflow_summary
+    from workflow import OPEN_DISCUSSION, workflow_summary
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -311,7 +311,7 @@ class DashboardReader:
         filter_options = self._filter_options(participants, timeline)
         current_phase = room["workflow_state"].get("phase")
         if not current_phase:
-            current_phase = "framing" if room["workflow_mode"] == DEEP_EXPLORATION else self._current_phase(latest_gate, timeline)
+            current_phase = "framing" if room["workflow_mode"] != OPEN_DISCUSSION else self._current_phase(latest_gate, timeline)
         return {
             "success": True,
             "room": room,
@@ -848,7 +848,7 @@ const TRANSLATIONS = {{
     missingPrefix: 'missing',
     allAgentsJoined: 'all expected agents joined',
     currentPhase: 'Current phase',
-    modes: {{open_discussion: 'Open discussion', deep_exploration: 'Deep exploration'}},
+    modes: {{open_discussion: 'Open discussion', deep_exploration: 'Deep exploration', breadth_exploration: 'Breadth exploration'}},
     workflowOutcome: 'Workflow',
     activeCandidate: 'Candidate',
     finalProposal: 'Final proposal',
@@ -954,7 +954,7 @@ const TRANSLATIONS = {{
     missingPrefix: '未加入',
     allAgentsJoined: '全部预期代理已加入',
     currentPhase: '当前阶段',
-    modes: {{open_discussion: '开放讨论', deep_exploration: '深度挖掘'}},
+    modes: {{open_discussion: '开放讨论', deep_exploration: '深度挖掘', breadth_exploration: '广度探索'}},
     workflowOutcome: '流程状态',
     activeCandidate: '当前候选',
     finalProposal: '最终提案',
@@ -1567,10 +1567,10 @@ function renderDiscussionState(data) {{
   const needEl = $('open-need-summary');
   if (phaseEl) phaseEl.textContent = t('currentPhase') + ': ' + currentPhase;
   if (gateEl) {{
-    const deep = data.workflow_mode === 'deep_exploration';
-    gateEl.className = (deep ? data.is_terminal : hasTerminalGate) ? 'pill hot' : 'pill';
-    gateEl.textContent = deep ? t('workflowOutcome') + ': ' + statusText(data.room.status) : t('finalGate') + ': ' + (latestGate ? latestGate.decision : t('noGate'));
-    if (deep && data.workflow_state.stop_reason) gateEl.textContent += ' · ' + data.workflow_state.stop_reason;
+    const checkpointed = data.workflow_mode !== 'open_discussion';
+    gateEl.className = (checkpointed ? data.is_terminal : hasTerminalGate) ? 'pill hot' : 'pill';
+    gateEl.textContent = checkpointed ? t('workflowOutcome') + ': ' + statusText(data.room.status) : t('finalGate') + ': ' + (latestGate ? latestGate.decision : t('noGate'));
+    if (checkpointed && data.workflow_state.stop_reason) gateEl.textContent += ' · ' + data.workflow_state.stop_reason;
   }}
   if (needEl) needEl.textContent = t('unresolvedNeeds') + ': ' + unresolved;
 }}

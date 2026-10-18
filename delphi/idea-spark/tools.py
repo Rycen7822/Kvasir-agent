@@ -13,12 +13,12 @@ try:
     from .export import render_markdown
     from .schemas import ARTIFACT_STATUSES, ARTIFACT_TYPES, GATE_DECISIONS, PROTOCOL, RELATIONS, TOOL_NAMES
     from .store import IdeaSparkStore, canonical_json, with_retry
-    from .workflow import DEEP_EXPLORATION, WORKFLOW_MODES, workflow_mode, workflow_summary
+    from .workflow import OPEN_DISCUSSION, WORKFLOW_MODES, workflow_mode, workflow_summary
 except ImportError:  # source-root script execution
     from export import render_markdown
     from schemas import ARTIFACT_STATUSES, ARTIFACT_TYPES, GATE_DECISIONS, PROTOCOL, RELATIONS, TOOL_NAMES
     from store import IdeaSparkStore, canonical_json, with_retry
-    from workflow import DEEP_EXPLORATION, WORKFLOW_MODES, workflow_mode, workflow_summary
+    from workflow import OPEN_DISCUSSION, WORKFLOW_MODES, workflow_mode, workflow_summary
 
 NEED_STATUSES = {"open", "claimed", "resolved", "stale", "cancelled"}
 DEFAULT_DASHBOARD_BASE_URL = "http://127.0.0.1:8765"
@@ -243,8 +243,8 @@ def idea_spark_room_create(args: dict, **kwargs) -> str:
             metadata["workflow_mode"] = args["workflow_mode"]
         mode = workflow_mode(metadata)
         workflow_summary(metadata, args.get("status", "open"))
-        if mode == DEEP_EXPLORATION and args.get("status", "open") != "open":
-            return err("deep_exploration starts open; finish through workflow checkpoint")
+        if mode != OPEN_DISCUSSION and args.get("status", "open") != "open":
+            return err(f"{mode} starts open; finish through workflow checkpoint")
         metadata["workflow_mode"] = mode
     except (ValueError, TypeError) as exc:
         return err(str(exc))
@@ -894,8 +894,9 @@ def idea_spark_gate_record(args: dict, **kwargs) -> str:
             room = _room(conn, args["room_id"])
             if not room:
                 return err("unknown room_id", room_id=args["room_id"])
-            if args.get("close_room") and workflow_mode(_loads(room["metadata_json"], {})) == DEEP_EXPLORATION:
-                return err("deep_exploration finishes through workflow checkpoint; record this gate with close_room=false")
+            mode = workflow_mode(_loads(room["metadata_json"], {}))
+            if args.get("close_room") and mode != OPEN_DISCUSSION:
+                return err(f"{mode} finishes through workflow checkpoint; record this gate with close_room=false")
             if room_status is None:
                 room_status = room["status"]
             bad_ref = _validate_artifact_refs(conn, args["room_id"], input_artifact_ids)

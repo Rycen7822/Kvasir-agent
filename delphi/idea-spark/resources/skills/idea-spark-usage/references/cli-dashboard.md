@@ -54,7 +54,7 @@ When explicit tool-mode is active, narrow ledger-only child roles can use `tools
 
 ## Workflow modes and checkpoint
 
-Create a room with `workflow_mode` set to `open_discussion` or `deep_exploration`. Omitted mode and old room metadata resolve to open discussion. Mode is stored per room, not in the plugin configuration.
+Create a room with `workflow_mode` set to `open_discussion`, `deep_exploration` or `breadth_exploration`. Omitted mode and old room metadata resolve to open discussion. Mode is stored per room, not in the plugin configuration.
 
 ```json
 {"title":"Mechanism exploration","topic":"Research problem and challenge","workflow_mode":"deep_exploration"}
@@ -66,11 +66,13 @@ Save parent state with `idea-spark workflow checkpoint --room-id ROOM --json-fil
 {"phase":"review","candidate_label":"C2","next_action":"review_candidate","revision_count":1,"pending_receipts":["/absolute/project/receipt.json"]}
 ```
 
-Artifact pointers (`active_gap_artifact_id`, `active_candidate_artifact_id`, `next_inputs`, `final_artifact_id`) refer to registered artifacts in this room. Use the artifact IDs returned by collection. `pending_receipts` lists prepared receipt paths; update it when collection or cancellation is accounted for.
+Artifact pointers (`active_gap_artifact_id`, `active_candidate_artifact_id`, `idea_pool_artifact_id`, `selected_candidate_artifact_ids`, `next_inputs`, `final_artifact_id`) refer to registered artifacts in this room. Use the artifact IDs returned by collection. `pending_receipts` lists prepared receipt paths; update it when collection or cancellation is accounted for. Breadth's idea_pool_artifact_id references an IdeaPortfolio map, selected_candidate_artifact_ids references IdeaCards, and round_index is an optional nonnegative round counter. Keep full idea grouping, ranks and rationale in files.
 
 Finish deep mode with `{"status":"completed","final_artifact_id":"<collected ResearchProposal id>"}`. It requires a nonempty registered proposal file, with no requirement that its hypotheses are experimentally verified. Stop with `{"status":"stopped","stop_reason":"budget_exhausted"}` and optionally a stage-file final_artifact_id. Stopping before any output is allowed. Identical checkpoint retries are idempotent; terminal status cannot be reopened, but the parent can update bookkeeping or file pointers without changing it.
 
-Open discussion closes through `idea_spark_gate_record(close_room=true)`. Deep gates may be recorded with close_room=false; workflow completion uses the CLI checkpoint. `room_status` returns workflow_mode, workflow_state, is_terminal and final_artifact_id. The workflow command is CLI-only and does not register another tool.
+Finish breadth mode with `{"status":"completed","final_artifact_id":"<collected IdeaPortfolio id>","selected_candidate_artifact_ids":["<collected IdeaCard id>"]}`. The index and all selected IdeaCard files must exist and be nonempty. No fixed candidate count, implementation, experiment or acceptance gate is required. Use the same stopped form when the finite ideation budget is exhausted.
+
+Open discussion closes through `idea_spark_gate_record(close_room=true)`. Exploration gates may be recorded with close_room=false; deep and breadth completion uses the CLI checkpoint or `ka_delphi(action=finish)`. `room_status` returns workflow_mode, workflow_state, is_terminal and final_artifact_id. The workflow CLI command does not register another tool.
 
 ## Round wait
 

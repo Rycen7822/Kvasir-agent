@@ -8,7 +8,7 @@ This repository now maintains one implementation directly at the project root. T
 
 Idea-Spark is a storage/export plugin named `idea-spark`. Its Python package and optional Hermes toolset are `idea_spark`. It records rooms, participants, messages, typed artifacts, artifact links, gate records, open needs, and deterministic Markdown exports.
 
-The coordination model is shared-ledger review, not peer-to-peer chat. A parent creates a room, seeds initial artifacts, launches child agents, waits through bounded discussion phases, records terminal gate decisions, and exports a report from ledger state.
+The coordination model uses a shared ledger. A parent creates a room, seeds initial artifacts, launches native agents, collects complete files, records the selected mode's outcome and exports a report from ledger state. Open discussion closes through a gate; deep exploration delivers a proposal; breadth exploration delivers a portfolio of ideas.
 
 ## What it is not
 
@@ -116,12 +116,12 @@ Core entities:
 - Rooms hold the review topic, protocol metadata, and expected agents.
 - Participants record child agent presence.
 - Messages store concise round/phase transcript entries and linked artifact IDs.
-- Artifacts store typed scientific claims, objections, rebuttals, risks, experiment plans, gate decisions, and schema transitions.
+- Artifacts store IdeaCards, IdeaPortfolio direction maps and indexes, proposals, typed scientific claims, objections, rebuttals, risks, experiment plans, gate decisions, and schema transitions.
 - Artifact links store provenance and lifecycle relations such as `supports`, `rebuts`, `supersedes`, and `decomposes`.
 - Gates store explicit accept/reject/supersede/retract/needs-more-evidence decisions.
 - Open needs store unresolved evidence requests with pressure scores. In `idea_spark_room_status`, `counts.open_needs` means unresolved needs (`open` + `claimed`) and `counts.total_needs` means all need rows.
 
-Final conclusions require `GateDecision` / `idea_spark_gate_record` evidence.
+Open discussion records its final gate through `idea_spark_gate_record`. Deep and breadth exploration finish through the workflow checkpoint with their collected files; completion does not establish scientific acceptance or experimental success.
 
 ## Install
 
@@ -233,12 +233,13 @@ Use `IDEA_SPARK_DB=/absolute/path/to/idea_spark.sqlite3` or `--db /absolute/path
 
 ## Parent protocol
 
-Use `$kvasir-agent:delphi-idea-spark` and specify open discussion or deep exploration. Select the mode before loading role instructions. Codex/Pi use the absolute common CLI from [HOSTS.md](../HOSTS.md); Hermes can use its registered CLI.
+Use `$kvasir-agent:delphi-idea-spark` and specify open discussion, deep exploration or breadth exploration. Select the mode before loading role instructions. Codex/Pi use `ka_delphi` or the absolute common CLI from [HOSTS.md](../HOSTS.md); Hermes can use its registered CLI.
 
 | Workflow mode | Purpose | Process |
 | --- | --- | --- |
 | `open_discussion` (default, including legacy rooms) | Discuss and assess an existing idea | `r0/seed` → `r1/review` → `r2/rebuttal` → `r3/re-review` → `r4/gate` → `final/handoff` |
 | `deep_exploration` | Develop a methodological research proposal | One challenge axis → gap → mechanism candidate → review → revision/pivot → proposal |
+| `breadth_exploration` | Produce several distinct ideas using AIM-inspired direction management | Generate → organize by mechanism → review/rank → refine/combine/explore → IdeaPortfolio + IdeaCards |
 
 1. Create a room with the chosen workflow_mode. Include dashboard_base_url / check_dashboard=true when presenting a live dashboard link.
 2. Seed research inputs and load only the chosen workflow and current role. Use the host's native agents; Hermes CLI-first workers use `toolsets=["terminal", "file", "skills"]`. Notes and temporary payloads belong in .work.
@@ -247,7 +248,10 @@ Use `$kvasir-agent:delphi-idea-spark` and specify open discussion or deep explor
 5. Open discussion continues its review/rebuttal/re-review/gate contract. A message-only gate is not final; the parent records `idea_spark_gate_record(close_room=true)` and confirms has_terminal_gate=true.
 6. Deep exploration uses GapFinder, Innovator, Reviewer, Reader and ProposalWriter. The parent dispatches Reader work. Each revision gets a fresh candidate/file; reviewers recommend survive/revise/reject, and the parent decides the next action.
 7. A deep proposal closes with status=completed and its registered ResearchProposal file; budget exhaustion or no viable direction closes with status=stopped, a reason and available stage files. Unverified hypotheses remain explicit. Confirm is_terminal=true; no acceptance gate is required.
-8. Export the ledger as a process/file index. Write a self-contained researcher handoff when needed, preserving a durable project path.
+8. Breadth exploration produces ideas only. The parent groups candidates, provisionally ranks directions and ideas, and allocates finite follow-up work; no implementation or experiments are required. Complete with a registered IdeaPortfolio file and selected_candidate_artifact_ids pointing to nonempty IdeaCard files, or stop with a reason. Keep the pool map and comparison rationale in files, with idea_pool_artifact_id and round_index in the checkpoint when useful.
+9. Export the ledger as a process/file index. Write a self-contained researcher handoff when needed, preserving a durable project path.
+
+Breadth exploration adapts the organizing, ordinal selection and two-level explore/exploit ideas from [AIM](https://arxiv.org/abs/2609.38445). It uses literature and independent reviews as provisional guidance; AIM's experimental gains do not transfer automatically to this ideation-only mode. See the [breadth workflow](resources/skills/idea-spark-usage/references/modes/breadth-exploration.md) for the complete policy. Load only the selected mode and role instructions.
 
 Explicit tool-mode parent flow:
 

@@ -4,7 +4,7 @@ Use this reference for the parent that orchestrates a room. The parent must keep
 
 ## Mode and task ownership
 
-Create the room with `workflow_mode=open_discussion` or `deep_exploration`; default and legacy rooms use open discussion. Read the selected [open](modes/open-discussion.md) or [deep](modes/deep-exploration.md) workflow. The host owns native launches, follow-ups, waits and cancellation. The parent owns scientific decisions, room metadata and collection.
+Create the room with `workflow_mode=open_discussion`, `deep_exploration` or `breadth_exploration`; default and legacy rooms use open discussion. Read the selected [open](modes/open-discussion.md), [deep](modes/deep-exploration.md) or [breadth](modes/breadth-exploration.md) workflow. The host owns native launches, follow-ups, waits and cancellation. The parent owns scientific decisions, room metadata and collection.
 
 Record current phase, relevant artifact IDs, candidate label, next action, input artifact IDs and pending receipt paths with `workflow checkpoint`. Record the task's actual budget in that checkpoint when useful; numeric counters are explicit values, not automatically incremented by delivery retries.
 
@@ -40,5 +40,7 @@ When both the file and full native reply are unusable, retry a critical role onc
 Open discussion records `idea_spark_gate_record(close_room=true)`; confirm `has_terminal_gate=true`.
 
 Deep exploration saves `status=completed` with an already registered ResearchProposal file, or `status=stopped` with a nonempty stop_reason and any available stage report. Confirm `is_terminal=true`. Neither outcome asserts that experiments succeeded. Stop/cancel outstanding native workers through the host and record actual outcomes.
+
+Breadth exploration saves `status=completed` with an already registered IdeaPortfolio index and `selected_candidate_artifact_ids` for the selected IdeaCard files. For resumption, `idea_pool_artifact_id` can identify a collected direction-map snapshot and `round_index` records the current round. Stop with a reason and any usable stage file when the budget is spent. This mode produces ideas only; no implementation, experiment or acceptance gate is required.
 
 The deterministic export is not automatically suitable as a human handoff report. Use [handoff-report](handoff-report.md) when needed.

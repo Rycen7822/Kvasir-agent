@@ -7,6 +7,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import pytest
+
 from idea_spark.tools import (
     idea_spark_artifact_create,
     idea_spark_gate_record,
@@ -24,12 +26,16 @@ def call(handler, payload):
     return result
 
 
-def test_deep_snapshot_uses_parent_phase_and_refreshes_checkpoint_only_changes(temp_idea_spark_db, tmp_path):
+@pytest.mark.parametrize(("mode", "final_type"), [
+    ("deep_exploration", "ResearchProposal"), ("breadth_exploration", "IdeaPortfolio"),
+])
+def test_exploration_snapshot_uses_parent_phase_and_refreshes_checkpoint_only_changes(temp_idea_spark_db, tmp_path, mode, final_type):
     from idea_spark.dashboard import DashboardReader
     from idea_spark.workflow import save_checkpoint
 
-    room_id = call(idea_spark_room_create, {"title": "Deep", "topic": "Mechanism", "workflow_mode": "deep_exploration"})["room_id"]
+    room_id = call(idea_spark_room_create, {"title": "Explore", "topic": "Mechanism", "workflow_mode": mode})["room_id"]
     reader = DashboardReader(temp_idea_spark_db)
+    assert reader.room_snapshot(room_id)["current_phase"] == "framing"
     save_checkpoint(room_id, {"phase": "review", "candidate_label": "C1"})
     before = reader.room_snapshot(room_id)
     save_checkpoint(room_id, {"phase": "write", "next_action": "write_proposal"})
@@ -39,14 +45,21 @@ def test_deep_snapshot_uses_parent_phase_and_refreshes_checkpoint_only_changes(t
     assert after["current_phase"] == "write"
     path = tmp_path / "proposal.md"
     path.write_text("# Proposal\nExperiments have not run.", encoding="utf-8")
-    proposal = call(idea_spark_artifact_create, {"room_id": room_id, "type": "ResearchProposal", "title": "Final proposal",
+    proposal = call(idea_spark_artifact_create, {"room_id": room_id, "type": final_type, "title": "Final delivery",
         "file_path": str(path), "producer_agent": "writer"})
-    save_checkpoint(room_id, {"status": "completed", "final_artifact_id": proposal["artifact_id"]})
+    completion = {"status": "completed", "final_artifact_id": proposal["artifact_id"]}
+    if mode == "breadth_exploration":
+        card_path = tmp_path / "idea.md"
+        card_path.write_text("# Idea\nMechanism and assumptions; not experimentally tested.")
+        card = call(idea_spark_artifact_create, {"room_id": room_id, "type": "IdeaCard", "title": "Idea",
+            "file_path": str(card_path), "producer_agent": "ideator"})
+        completion["selected_candidate_artifact_ids"] = [card["artifact_id"]]
+    save_checkpoint(room_id, completion)
     call(idea_spark_artifact_create, {"room_id": room_id, "type": "PriorArtEvidence", "title": "Late reader",
         "content": "Method details", "metadata": {"phase": "reading"}, "producer_agent": "reader"})
     final = reader.room_snapshot(room_id, limit=1)
     assert final["current_phase"] == "completed"
-    assert final["workflow_mode"] == "deep_exploration"
+    assert final["workflow_mode"] == mode
     assert final["final_artifact"]["file_path"] == str(path)
     assert final["artifacts"][0]["artifact_id"] != proposal["artifact_id"]
     assert reader.list_rooms()[0]["is_terminal"] is True

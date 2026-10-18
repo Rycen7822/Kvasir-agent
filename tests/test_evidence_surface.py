@@ -283,8 +283,9 @@ def test_delphi_handoffs_recovery_followup_and_incremental_status(tmp_path, work
         assert call("update", {"op": "record_message", "handoff_id": peer["handoff_id"], "status": "queued"})["ok"]
 
 
-def test_delphi_deep_exploration_rejects_peer_review_exchange(tmp_path):
-    call = _delphi_session(tmp_path, "idea_spark", mode="deep_exploration")
+@pytest.mark.parametrize("mode", ["deep_exploration", "breadth_exploration"])
+def test_delphi_exploration_rejects_peer_review_exchange(tmp_path, mode):
+    call = _delphi_session(tmp_path, "idea_spark", mode=mode)
     batch = call("update", {"op": "batch_prepare", "items": [{"id": name, "agent_id": name,
                            "task": "Independent review"} for name in ("a", "b")]})
     assert batch["ok"], batch

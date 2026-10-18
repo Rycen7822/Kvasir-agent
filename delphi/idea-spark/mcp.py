@@ -12,11 +12,22 @@ from .file_delivery import collect_files, prepare_file
 from .schemas import ARTIFACT_TYPES
 from .store import IdeaSparkStore
 from . import tools
-from .workflow import DEEP_EXPLORATION, MODE_REFERENCES, OPEN_DISCUSSION, WORKFLOW_MODES, save_checkpoint, workflow_mode
+from .workflow import BREADTH_EXPLORATION, DEEP_EXPLORATION, MODE_REFERENCES, OPEN_DISCUSSION, WORKFLOW_MODES, save_checkpoint, workflow_mode
 
 _REFERENCES = Path(__file__).parent / "resources/skills/idea-spark-usage/references"
-_ROLE_FILES = {"gapfinder": "gap-finder.md", "innovator": "innovator.md", "reviewer": "reviewer.md",
-               "reader": "reader.md", "proposalwriter": "proposal-writer.md"}
+_ROLE_FILES = {
+    DEEP_EXPLORATION: {"gapfinder": "gap-finder.md", "innovator": "innovator.md", "reviewer": "reviewer.md",
+                       "reader": "reader.md", "proposalwriter": "proposal-writer.md"},
+    BREADTH_EXPLORATION: {"ideator": "breadth-ideator.md", "innovator": "breadth-ideator.md",
+                          "reviewer": "breadth-reviewer.md", "reader": "reader.md",
+                          "portfoliowriter": "portfolio-writer.md"},
+}
+_BREADTH_BOUNDARY = (
+    "Workflow: breadth_exploration. Produce research ideas and literature/review files only. "
+    "Do not implement candidate methods, run experiments or claim measured performance. "
+    "Rankings are provisional judgments; keep assumptions and unanswered questions explicit. "
+    "Use the assigned task budget; unresolved uncertainty is allowed in a completed delivery."
+)
 
 
 def _call(handler, payload: dict) -> dict:
@@ -78,9 +89,13 @@ def _contracts(room_id: str, mode: str) -> dict:
     finish = ({"gate_type": "overall", "decision": "needs_more_evidence", "rationale": "Parent decision",
                "input_artifact_ids": [], "created_by": "parent"}
               if mode == OPEN_DISCUSSION else {"status": "stopped", "stop_reason": "Parent stop reason"})
+    prepare = {"task": "Focused research task", "title": "Complete report", "artifact_type": "MetaReview",
+               "inputs": [], "phase": "review", "round_id": "r1"}
+    if mode == BREADTH_EXPLORATION:
+        prepare.update(task="Develop one distinct research mechanism for the assigned direction; ideas only, no experiments",
+                       title="Candidate idea", artifact_type="IdeaCard", phase="ideate")
     return templates(_directory(room_id), {
-        "prepare": {"task": "Focused research task", "title": "Complete report", "artifact_type": "MetaReview",
-                    "inputs": [], "phase": "review", "round_id": "r1"},
+        "prepare": prepare,
         "update": {"checkpoint": {"phase": "review", "next_action": "Parent's next decision"}},
         "finish": finish,
     })
@@ -108,6 +123,10 @@ def _status(args: dict) -> dict:
                for key, value in state.items() if key in {
                    "phase", "candidate_label", "next_action", "revision_count", "pending_receipts", "next_inputs",
                    "active_gap_artifact_id", "active_candidate_artifact_id", "final_artifact_id", "stop_reason"}}
+    for key in ("idea_pool_artifact_id", "round_index", "selected_candidate_artifact_ids"):
+        if key in state:
+            value = state[key]
+            visible[key] = value[:limit] if isinstance(value, list) else value
     selected = [{**item, "title": (item["title"] or "")[:160], "producer_agent": item["producer_agent"][:160]}
                 for item in artifacts[:limit]]
     final = next((x["file_path"] for x in artifacts if x["artifact_id"] == state.get("final_artifact_id")), None)
@@ -142,10 +161,11 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
                           "Read the complete selected policy and referenced role instructions. "
                           "Parent decisions and native completion are separate; finite budgets permit stopping.\n",
                           encoding="utf-8")
+        worker = {"agent_id": "ideator-1", "role": "Ideator"} if args["mode"] == BREADTH_EXPLORATION else {"agent_id": "reviewer-1"}
         return {"room_id": room_id, "mode": args["mode"], "status": "open", "supported_modes": list(WORKFLOW_MODES), "default_mode": OPEN_DISCUSSION,
                 "instruction_path": str(policy), "input_templates": paths,
                 "instruction": "Read instruction_path, edit the prepare template, then use next_call. Read only selected role references.",
-                "next_call": next_call(bound, "prepare", agent_id="reviewer-1", input_path=paths["prepare"], request_id="req_" + uuid.uuid4().hex)}
+                "next_call": next_call(bound, "prepare", **worker, input_path=paths["prepare"], request_id="req_" + uuid.uuid4().hex)}
     if action == "status":
         return _status(args)
     mode = workflow_mode(json.loads(_room(args["room_id"])["metadata_json"]))
@@ -158,8 +178,11 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         instructions = f"Role: {args.get('role', args['agent_id'])}\nTask: {payload['task']}\nInput files: {json.dumps(inputs)}"
         role_key = args.get("role", "").lower().replace(" ", "").replace("_", "").replace("-", "")
         role_template = payload.get("role_text", f"Role: {args.get('role', args['agent_id'])}")
-        if mode == DEEP_EXPLORATION and role_key in _ROLE_FILES and not payload.get("role_text"):
-            role_template = (_REFERENCES / "roles" / _ROLE_FILES[role_key]).read_text(encoding="utf-8")
+        role_files = _ROLE_FILES.get(mode, {})
+        if role_key in role_files and not payload.get("role_text"):
+            role_template = (_REFERENCES / "roles" / role_files[role_key]).read_text(encoding="utf-8")
+        if mode == BREADTH_EXPLORATION and not role_template.startswith(_BREADTH_BOUNDARY):
+            role_template = _BREADTH_BOUNDARY + "\n\n" + role_template
         instructions = role_template + "\n\n" + instructions
         scratch = Path(args["project"]) / ".work/delphi" / receipt["artifact_id"]
         return {"room_id": args["room_id"], "artifact_id": receipt["artifact_id"], "receipt_path": receipt["receipt_path"],

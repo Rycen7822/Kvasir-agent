@@ -2,9 +2,9 @@ import json
 from typing import Any
 
 try:
-    from .workflow import DEEP_EXPLORATION, workflow_summary
+    from .workflow import BREADTH_EXPLORATION, DEEP_EXPLORATION, workflow_summary
 except ImportError:
-    from workflow import DEEP_EXPLORATION, workflow_summary
+    from workflow import BREADTH_EXPLORATION, DEEP_EXPLORATION, workflow_summary
 
 REPORT_HEADINGS = [
     "Executive verdict",
@@ -27,6 +27,19 @@ DEEP_REPORT_HEADINGS = [
     "Literature and mechanism sources",
     "Adversarial reviews",
     "Research proposal",
+    "Unverified questions and next steps",
+    "Artifact index",
+    "Full transcript appendix",
+]
+
+BREADTH_REPORT_HEADINGS = [
+    "Workflow outcome",
+    "Research goal and challenge",
+    "Idea pool and direction map",
+    "Selected ideas",
+    "Candidate history",
+    "Literature and mechanism sources",
+    "Adversarial reviews",
     "Unverified questions and next steps",
     "Artifact index",
     "Full transcript appendix",
@@ -146,7 +159,7 @@ def render_markdown(
     }
 
     headings = REPORT_HEADINGS
-    if workflow["workflow_mode"] == DEEP_EXPLORATION:
+    if workflow["workflow_mode"] in {DEEP_EXPLORATION, BREADTH_EXPLORATION}:
         state = workflow["workflow_state"]
         candidate_lines = _render_artifact_lines(_artifacts_of(artifacts, "IdeaCard"))
         for link in links or []:
@@ -177,6 +190,26 @@ def render_markdown(
             "Artifact index": _render_artifact_lines(artifacts),
         }
         headings = DEEP_REPORT_HEADINGS
+        if workflow["workflow_mode"] == BREADTH_EXPLORATION:
+            selected_ids = set(state.get("selected_candidate_artifact_ids", []))
+            sections["Workflow outcome"] = [
+                f"- Status: {room.get('status', 'open')}; terminal={workflow['is_terminal']}",
+                f"- Phase: {state.get('phase') or '-'}; round: {state.get('round_index', '-')}",
+                f"- Final portfolio: {workflow['final_artifact_id'] or '-'}",
+                "- Completion records idea delivery. Rankings and reviewer agreement are not experimental validation.",
+            ]
+            if state.get("stop_reason"):
+                sections["Workflow outcome"].append(f"- Stop reason: {state['stop_reason']}")
+            sections["Idea pool and direction map"] = _render_artifact_lines(_artifacts_of(artifacts, "IdeaPortfolio"))
+            sections["Selected ideas"] = _render_artifact_lines(
+                [artifact for artifact in artifacts if artifact["artifact_id"] in selected_ids]
+            )
+            sections["Unverified questions and next steps"] = [
+                f"- Next action: {state.get('next_action') or '-'}",
+                "- Read the portfolio and IdeaCard files for mechanisms, sources, alternatives and unresolved assumptions.",
+                "- No implementations or experiments are required by this mode.",
+            ] + _render_need_lines(open_needs)
+            headings = BREADTH_REPORT_HEADINGS
 
     for heading in headings:
         lines.append(f"## {heading}")

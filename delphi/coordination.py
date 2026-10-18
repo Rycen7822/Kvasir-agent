@@ -448,7 +448,7 @@ def execute(args: dict, payload: dict, invoke) -> dict:
             if args["workflow"] == "idea_spark":
                 import importlib
                 adapter = importlib.import_module("delphi.idea-spark.mcp")
-                independent = json.loads(adapter._room(args["room_id"])["metadata_json"]).get("workflow_mode") == "deep_exploration"
+                independent = json.loads(adapter._room(args["room_id"])["metadata_json"]).get("workflow_mode", "open_discussion") != "open_discussion"
             if sender and independent and (sender.get("independent_locked") or receiver.get("independent_locked")
                     or sender["phase"] not in COLLABORATIVE or receiver["phase"] not in COLLABORATIVE):
                 raise ValueError("Independent review does not allow peer messaging; use the parent or a later synthesis/revision delivery")

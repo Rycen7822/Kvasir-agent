@@ -1,6 +1,6 @@
 ---
 name: idea-spark-usage
-description: Run open research discussions or IdeaScientist-inspired deep exploration using native agents and durable file delivery.
+description: Run open discussion, deep proposal exploration or AIM-inspired breadth ideation using native agents and durable file delivery.
 version: 0.3.0
 license: MIT
 metadata:
@@ -28,6 +28,7 @@ Default delivery uses **skill + CLI**. Resolve the absolute prefix from the [hos
 | --- | --- | --- |
 | `open_discussion` | Review an existing idea through independent review, rebuttal, re-review and a recorded gate | [Open discussion](references/modes/open-discussion.md) |
 | `deep_exploration` | Find a methodological gap, develop one sourced mechanism candidate, review/revise it and write a proposal | [Deep exploration](references/modes/deep-exploration.md) |
+| `breadth_exploration` | Organize, compare and combine multiple research ideas without implementation or experiments | [Breadth exploration](references/modes/breadth-exploration.md) |
 
 Use an explicit user choice. With no choice, create an open_discussion room; old rooms without mode metadata also resolve to this mode. `idea_spark_room_create` accepts `workflow_mode` and stores it in room metadata. Read an existing room's mode from `idea_spark_room_status`. To change modes after starting, create another room and pass relevant files with origin room/artifact references.
 
@@ -37,7 +38,7 @@ Do not follow this section from a subagent prompt unless explicitly assigned to 
 
 Read room status, `workflow_state`, pending receipts and the input files for `next_action`. Save phase, active candidate and next action through `workflow checkpoint` before launching more work. Temporary notes stay in the project's `.work`; room metadata is the shared checkpoint used by the dashboard and resumed parent.
 
-Refresh the relevant role or mode instruction only when needed. Open discussion follows its r1–r4 contract. Deep exploration follows its current research decision and budget; it can finish as completed or stopped without a terminal gate.
+Refresh the relevant role or mode instruction only when needed. Open discussion follows its r1–r4 contract. Deep and breadth exploration follow the current research decision and budget; they can finish as completed or stopped without a terminal gate. Breadth delivers an IdeaPortfolio index and selected IdeaCard files, with rankings and uncertainty kept separate from experimental validation.
 
 ## Hard boundary: [PARENT-ONLY] vs [SUBAGENT-ONLY]
 

@@ -24,6 +24,7 @@ ARTIFACT_TYPES = {
     "GapAnalysis",
     "ResearchProposal",
     "IdeaCard",
+    "IdeaPortfolio",
     "EvaluationRubric",
     "AtomicClaim",
     "Assumption",

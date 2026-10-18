@@ -13,7 +13,12 @@ except ImportError:  # source-root script execution
 
 OPEN_DISCUSSION = "open_discussion"
 DEEP_EXPLORATION = "deep_exploration"
-MODE_REFERENCES = {OPEN_DISCUSSION: "open-discussion.md", DEEP_EXPLORATION: "deep-exploration.md"}
+BREADTH_EXPLORATION = "breadth_exploration"
+MODE_REFERENCES = {
+    OPEN_DISCUSSION: "open-discussion.md",
+    DEEP_EXPLORATION: "deep-exploration.md",
+    BREADTH_EXPLORATION: "breadth-exploration.md",
+}
 WORKFLOW_MODES = tuple(MODE_REFERENCES)
 TERMINAL_STATUSES = {"gated", "completed", "stopped"}
 
@@ -70,16 +75,15 @@ def save_checkpoint(room_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         value = patch.get(key)
         if value is not None and not isinstance(value, str):
             raise ValueError(f"{key} must be a string or null")
-    for key in ("next_inputs", "pending_receipts"):
+    for key in ("next_inputs", "pending_receipts", "selected_candidate_artifact_ids"):
         if key in patch and (
             not isinstance(patch[key], list)
             or any(not isinstance(value, str) or not value.strip() for value in patch[key])
         ):
             raise ValueError(f"{key} must be a list of nonempty strings")
-    if "revision_count" in patch and (
-        type(patch["revision_count"]) is not int or patch["revision_count"] < 0
-    ):
-        raise ValueError("revision_count must be a nonnegative integer")
+    for key in ("revision_count", "round_index"):
+        if key in patch and (type(patch[key]) is not int or patch[key] < 0):
+            raise ValueError(f"{key} must be a nonnegative integer")
     store = IdeaSparkStore()
     store.initialize()
 
@@ -98,8 +102,8 @@ def save_checkpoint(room_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                 if status != room["status"]:
                     raise ValueError("open_discussion closes through gate_record, not workflow checkpoint")
             elif not isinstance(status, str) or status not in {"open", "completed", "stopped"}:
-                raise ValueError("deep_exploration status must be open, completed or stopped")
-            if mode == DEEP_EXPLORATION and status in {"completed", "stopped"}:
+                raise ValueError(f"{mode} status must be open, completed or stopped")
+            if mode != OPEN_DISCUSSION and status in {"completed", "stopped"}:
                 if "phase" not in patch:
                     state["phase"] = status
                 state["next_action"] = None
@@ -109,18 +113,29 @@ def save_checkpoint(room_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             for key, artifact_type in (
                 ("active_gap_artifact_id", "GapAnalysis"),
                 ("active_candidate_artifact_id", "IdeaCard"),
+                ("idea_pool_artifact_id", "IdeaPortfolio"),
                 ("final_artifact_id", None),
             ):
                 if state.get(key) is not None:
                     _artifact(conn, room_id, state[key], artifact_type)
             for artifact_id in state.get("next_inputs", []):
                 _artifact(conn, room_id, artifact_id)
+            selected = [_artifact(conn, room_id, artifact_id, "IdeaCard")
+                        for artifact_id in state.get("selected_candidate_artifact_ids", [])]
             if status == "completed":
+                final_type = "IdeaPortfolio" if mode == BREADTH_EXPLORATION else "ResearchProposal"
                 if not state.get("final_artifact_id"):
-                    raise ValueError("completed requires final_artifact_id for a registered ResearchProposal file")
-                final = _artifact(conn, room_id, state.get("final_artifact_id"), "ResearchProposal")
+                    raise ValueError(f"completed requires final_artifact_id for a registered {final_type} file")
+                final = _artifact(conn, room_id, state.get("final_artifact_id"), final_type)
                 if not final["file_path"]:
-                    raise ValueError("completed requires a ResearchProposal file")
+                    raise ValueError(f"completed requires a {final_type} file")
+                if mode == BREADTH_EXPLORATION:
+                    if not selected:
+                        raise ValueError("completed requires selected_candidate_artifact_ids for IdeaCard files")
+                    for candidate in selected:
+                        path = Path(candidate["file_path"]) if candidate["file_path"] else None
+                        if path is None or not path.is_file() or path.stat().st_size == 0:
+                            raise ValueError("selected IdeaCard file is missing or empty")
             if status == "stopped" and not str(state.get("stop_reason") or "").strip():
                 raise ValueError("stopped requires a stop_reason")
             if status in {"completed", "stopped"} and state.get("final_artifact_id"):

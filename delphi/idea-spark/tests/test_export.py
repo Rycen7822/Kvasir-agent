@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from idea_spark.tools import (
     idea_spark_artifact_create,
     idea_spark_artifact_link,
@@ -62,10 +64,14 @@ def export_markdown(room_id):
     return exported
 
 
-def test_deep_export_records_lineage_and_proposal_file_without_acceptance_gate(temp_idea_spark_db, tmp_path):
+@pytest.mark.parametrize(("mode", "final_type", "heading"), [
+    ("deep_exploration", "ResearchProposal", "Research proposal"),
+    ("breadth_exploration", "IdeaPortfolio", "Selected ideas"),
+])
+def test_exploration_export_records_lineage_and_files_without_acceptance_gate(temp_idea_spark_db, tmp_path, mode, final_type, heading):
     from idea_spark.workflow import save_checkpoint
 
-    room_id = call(idea_spark_room_create, {"title": "Deep", "topic": "Method gap", "workflow_mode": "deep_exploration"})["room_id"]
+    room_id = call(idea_spark_room_create, {"title": "Explore", "topic": "Method gap", "workflow_mode": mode})["room_id"]
     create_artifact(room_id, "GapAnalysis", {"gap": "A mechanism limitation"})
     first = create_artifact(room_id, "IdeaCard", {"intuition": "C1"})
     revised = create_artifact(room_id, "IdeaCard", {"intuition": "C2"})
@@ -73,12 +79,20 @@ def test_deep_export_records_lineage_and_proposal_file_without_acceptance_gate(t
         "target_artifact_id": first["artifact_id"], "relation": "evolves_from"})["success"] is True
     path = tmp_path / "proposal.md"
     path.write_text("# Proposal\nPredictions are unverified.", encoding="utf-8")
-    proposal = call(idea_spark_artifact_create, {"room_id": room_id, "type": "ResearchProposal", "title": "Proposal", "file_path": str(path), "producer_agent": "writer"})
-    save_checkpoint(room_id, {"status": "completed", "final_artifact_id": proposal["artifact_id"]})
+    proposal = call(idea_spark_artifact_create, {"room_id": room_id, "type": final_type, "title": "Research handoff", "file_path": str(path), "producer_agent": "writer"})
+    completion = {"status": "completed", "final_artifact_id": proposal["artifact_id"]}
+    if mode == "breadth_exploration":
+        card_path = tmp_path / "idea.md"
+        card_path.write_text("# Idea\nUnverified mechanism with explicit assumptions.")
+        card = call(idea_spark_artifact_create, {"room_id": room_id, "type": "IdeaCard", "title": "Idea",
+            "file_path": str(card_path), "producer_agent": "ideator"})
+        completion["selected_candidate_artifact_ids"] = [card["artifact_id"]]
+    save_checkpoint(room_id, completion)
     exported = export_markdown(room_id)
     text = exported["markdown"]
-    assert "## Methodological gaps" in text
-    assert "## Research proposal" in text
+    assert f"## {heading}" in text
+    if mode == "breadth_exploration":
+        assert str(card_path) in text
     assert str(path) in text
     assert f"`{revised['artifact_id']}` evolves_from `{first['artifact_id']}`" in text
     assert "Status: completed" in text
