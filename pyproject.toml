@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "kvasir-agent"
 version = "0.3.0"
-description = "Research runs and project-local evidence for Codex and Pi."
+description = "Python research engine for the Kvasir Pi plugin."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Kvasir-agent Hermes adaptation" }]
@@ -22,11 +22,14 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["kvasir_agent", "delphi"]
-exclude = ["delphi/*/tests/**", "delphi/*/worknotes/**", "delphi/*/reference/**", "delphi/tmp/**", "delphi/**/.noemaloom/**"]
+exclude = ["delphi/*/tests/**", "delphi/*/worknotes/**", "delphi/*/reference/**", "delphi/tmp/**", "delphi/**/.noemaloom/**", "delphi/**/.kvasir/**", "delphi/**/.pytest_cache/**", "delphi/**/__pycache__/**", "delphi/**/benchmarks/**", "delphi/*/scripts/**"]
 
 [tool.hatch.build.targets.wheel.force-include]
-".codex-plugin" = ".codex-plugin"
-".mcp.json" = ".mcp.json"
+"package.json" = "package.json"
+"extensions" = "extensions"
+"src" = "src"
+"resources" = "resources"
+"policies" = "policies"
 "docs" = "docs"
 "scripts" = "scripts"
 "skills" = "skills"

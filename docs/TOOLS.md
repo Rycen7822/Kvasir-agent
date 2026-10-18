@@ -1,6 +1,6 @@
-# Research MCP
+# Pi native tools
 
-The bundled stdio server is `scripts/ka_mcp.py`. Standard discovery exposes exactly four tools in one server. Delphi has one aggregated entrypoint; low-level ledger operations are not individual MCP tools.
+The Pi extension registers four ordinary domain tools. `/research start` temporarily activates `ka_research_step` and `read` for the main Actor; the fresh Executor receives the four domain tools and file/code tools. Stopping or finishing restores the previous tool set. Delphi keeps one aggregated entrypoint.
 
 | Tool | Required inputs | Behavior |
 | --- | --- | --- |
@@ -9,15 +9,15 @@ The bundled stdio server is `scripts/ka_mcp.py`. Standard discovery exposes exac
 | `ka_evidence` | project, action, spec_path | check: save an evidence report; import: preserve external artifacts and unverified provenance. |
 | `ka_delphi` | project, workflow, action; action-specific identity and file arguments | Prepare native research, collect complete files and query bounded Delphi state. |
 
-`action` is required and has no default. Experiment actions are `run` and `stop`; evidence actions are `check` and `import`. The public schema is flat; the server checks action-specific required and unused fields before opening project services. Stop calls omit `spec_path` and `idempotency_key`; run calls omit `run_id`. Both evidence actions use `spec_path`, pointing to the existing CheckSpec or import manifest respectively. File formats and saved state are unchanged.
+`action` is required and has no default. Experiment actions are `run` and `stop`; evidence actions are `check` and `import`. The public schema is flat; the local API checks action-specific required and unused fields before opening project services. Stop calls omit `spec_path` and `idempotency_key`; run calls omit `run_id`. Both evidence actions use `spec_path`, pointing to the existing CheckSpec or import manifest respectively. File formats and saved state are unchanged.
 
-`project` is an explicit absolute directory. Evidence specifications are project-contained; contracts and examples are in [EVIDENCE_SPECS.md](EVIDENCE_SPECS.md). Missing evidence state returns a short error without creating directories. Delphi open explicitly creates its own workflow state under `<project>/.kvasir/delphi`; other calls require an existing room/run. Old method names are rejected without dispatching to legacy handlers. Routine files, plans, literature, logs and research prose use Codex/Pi native tools.
+`project` is an explicit absolute directory. Evidence specifications are project-contained; contracts and examples are in [EVIDENCE_SPECS.md](EVIDENCE_SPECS.md). Missing evidence state returns a short error without creating directories. Delphi open explicitly creates its own workflow state under `<project>/.kvasir/delphi`; other calls require an existing room/run. Old method names are rejected without dispatching to legacy handlers. Routine files, plans, literature, logs and research prose use Pi native tools.
 
 ## Delphi
 
 Use `workflow=idea_spark` with open/status/prepare/collect/update/finish. Open defaults to `mode=open_discussion`; choose `deep_exploration` for proposal development or `breadth_exploration` for an AIM-inspired portfolio of ideas without implementation or experiments. Use `workflow=ponder_forge` with open/status/plan/prepare/record/collect/update/verify/finish. Ponder open defaults to `effort=max`; high retains the complete high strategy. Mode is checked by the selected engine, so additional supported research modes reuse the tool.
 
-Open requires goal and request_id. Prepare and verify also require request_id; new allocations get new IDs, retries reuse the original ID and input. Allocation reservations preserve identities across interrupted responses; changed inputs are rejected. Open returns instruction_path, editable input_templates and a complete next_call. Read the selected controller once. Prepare returns complete worker instructions, input/output/scratch paths and receipt identity; the MCP does not create native agents.
+Open requires goal and request_id. Prepare and verify also require request_id; new allocations get new IDs, retries reuse the original ID and input. Allocation reservations preserve identities across interrupted responses; changed inputs are rejected. Open returns instruction_path, editable input_templates and a complete next_call. Read the selected controller once. Prepare returns complete worker instructions, input/output/scratch paths and receipt identity; the tool does not create native agents.
 
 Use native launch/wait/follow-up/cancellation tools. For Ponder, record a confirmed start with task_id, status=started and host_agent_id; record confirmed cancellation with status=cancelled. Workers deliver complete UTF-8 reports and return paths; writing failure returns the complete body for parent recovery. Collect uses receipt_paths; Ponder also accepts task_id + file_path with optional metadata input_path/status. Each batch entry gets its own result. Different reviewer identities retain identical prose independently; no content hash is used.
 
@@ -37,6 +37,10 @@ The parent collects receipt_paths after actual completion. A batch retry preserv
 
 Gestalt create/reserve accept optional depends_on task IDs. Task batch inputs resolve logical item IDs atomically; dependencies updates are parent-owned and require a queued task. Cycles, self references and foreign/missing tasks are rejected. Task views expose ready/missing_inputs and ready_task_ids; claim/reserve reject unfinished dependencies. Existing databases receive an additive dependency table, leaving original tasks ready by default.
 
-MCP results contain `content`, `structuredContent` and `isError`; business data is not repeated at the protocol top level. Both structured/text representations contain only the bounded receipt. Complete requests, artifacts and reports stay on disk. Only status is annotated read-only. Experiment declares destructive side effects and conservatively uses `idempotentHint=false` and `openWorldHint=true` for the combined capability. Matching run keys still reuse saved requests and repeated stop still preserves terminal facts. Evidence check writes its report; imports remain externally unverified.
+## Research decision tool
 
-Use `python3 scripts/ka_mcp.py --stdio-smoke tools/list` for local discovery. A process start receipt is not evidence of success. Inspect saved terminal status, evidence status and referenced report files. Invalid arguments and unknown tools do not write project state.
+`ka_research_step` is inactive during ordinary chat. During an explicitly started cycle, use `action=execute` with `work_order`, or `action=finish` with `summary`. Each execute saves the work order before opening a fresh Pi SDK session and saves the full reply, artifact path and actual run receipts before advancing. The read-only Critic advises once; it does not approve scientific claims. See [RESEARCH_CYCLE.md](RESEARCH_CYCLE.md).
+
+Native results contain text and `details` with a bounded business receipt. Errors are normal Pi tool errors. Complete requests, artifacts and reports stay on disk. Only status is annotated read-only. A process start receipt is not evidence of success; inspect terminal state and referenced reports. Invalid arguments and unknown tools do not write project state.
+
+`python3 scripts/doctor.py` checks native resources and lists the four domain tools. `scripts/ka_backend.py` is a private one-request JSON stdin/stdout bridge, not a server or a generic shell dispatcher.

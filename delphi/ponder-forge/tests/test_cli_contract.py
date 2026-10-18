@@ -5,7 +5,7 @@ import cli
 
 @pytest.fixture
 def invoke(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DELPHI_HOME", str(tmp_path / "home"))
     def call(*args):
         code = cli.main(list(args))
         output = json.loads(capsys.readouterr().out)

@@ -3,17 +3,13 @@ name: idea-spark-usage
 description: Run open discussion, deep proposal exploration or AIM-inspired breadth ideation using native agents and durable file delivery.
 version: 0.3.0
 license: MIT
-metadata:
-  hosts: [codex, pi, hermes-agent]
-  hermes:
-    tags: [idea-spark, multi-agent, research-review, research-proposal]
 ---
 
 # Idea-Spark Usage
 
 Idea-Spark provides a shared SQLite ledger and complete-file delivery. The host owns models, tools and native agent lifetimes. The parent interprets research outputs and decides the next action.
 
-Default delivery uses **skill + CLI**. Resolve the absolute prefix from the [host contract](../../../../HOSTS.md): `python3 <plugin-root>/delphi/cli.py --state-dir <project>/.kvasir/delphi idea-spark`. Below, `idea-spark` abbreviates that prefix. Hermes also supplies its registered component CLI and explicitly enabled tool-mode.
+Pi uses the root Delphi skill and aggregated ka_delphi tool; this internal reference also documents CLI delivery. Resolve the absolute prefix from the [host contract](../../../../HOSTS.md): `python3 <plugin-root>/delphi/cli.py --state-dir <project>/.kvasir/delphi idea-spark`. Below, `idea-spark` abbreviates that prefix.
 
 ## Role routing — choose exactly one lane first
 

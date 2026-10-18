@@ -20,7 +20,7 @@ Do not call `skill_manage`, spawn agents, manage the room or export the final ha
 
 ## Native tools
 
-Codex/Pi workers use their actual native terminal/file tools and the absolute CLI prefix supplied by the parent. Hermes CLI-first workers use `toolsets=["terminal", "file", "skills"]`. Add outside research capabilities only when the role needs them. Optional Hermes explicit tool-mode remains available after configuration and a session reset; it does not change the default file delivery contract.
+Pi workers use their actual native file/terminal tools and the absolute CLI prefix supplied by the parent. Supply only the capabilities needed for the assigned role. Default delivery requires a complete file rather than ledger writes.
 
 ## Artifact expectations by common role
 

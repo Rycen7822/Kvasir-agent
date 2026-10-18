@@ -5,7 +5,7 @@ description: Run research experiments and inspect project-local evidence with Kv
 
 # Research evidence
 
-Use the three research tools when the task needs managed experiments or recorded evidence. Codex handles research reasoning, literature searches, document editing, code, tests, Git, and task coordination through its native capabilities. A recorded result is not a scientifically validated conclusion.
+Use the three research tools when the task needs managed experiments or recorded evidence. Pi handles research reasoning, literature searches, document editing, code, tests, Git, and task coordination through its native capabilities. A recorded result is not a scientifically validated conclusion.
 
 ## Choose an operation
 
@@ -25,7 +25,7 @@ Read [file contracts](../../docs/EVIDENCE_SPECS.md) when preparing a run, check 
 
 Use a stable `idempotency_key` for the same RunSpec. Repeating it returns the saved run and original snapshots, even after separate input documents are edited. Deliberately running again requires a new key. A start receipt does not prove completion. Read status after useful work or with a reasonable polling interval. If a wrapper is interrupted, report that uncertainty; do not automatically launch a replacement.
 
-The process receives `KVASIR_RUN_DIR`, `KVASIR_RUN_ID` and `KVASIR_SEED`. Store declared outputs under that run directory. The wrapper writes logs, parses the metric and records completion even after MCP disconnects. It does not repeatedly hash inputs or outputs.
+The process receives `KVASIR_RUN_DIR`, `KVASIR_RUN_ID` and `KVASIR_SEED`. Store declared outputs under that run directory. The wrapper writes logs, parses the metric and records completion after the calling Pi request ends. It does not repeatedly hash inputs or outputs.
 
 ## Evidence interpretation
 

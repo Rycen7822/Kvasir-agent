@@ -1,6 +1,6 @@
 # Native coordination and file handoffs
 
-These operations use the existing `ka_delphi` tool for all three workflows. They prepare instructions and save observed facts; Codex, Pi or Hermes owns agent execution, waiting, messages and cancellation. Read the selected workflow policy first. Ponder's complete high/max strategies and independent verification remain authoritative.
+These operations use the existing `ka_delphi` tool for all three workflows. They prepare instructions and save observed facts; Pi owns agent execution, waiting, messages and cancellation. Read the selected workflow policy first. Ponder's complete high/max strategies and independent verification remain authoritative.
 
 Open returns `coordination_templates` alongside the selected mode's templates. Use a template only when its operation is needed. Shared mutations use `action=update`, the existing room_id/run_id, input_path and request_id. New intent needs a new request ID; uncertain retries keep the original ID and input. Operations never dispatch a model.
 
@@ -70,7 +70,7 @@ Delivery metadata and cursors are scoped by workflow and room/run under `<projec
 
 ## Common CLI fallback
 
-Write the complete ka_delphi arguments to a JSON file, then call the same bridge without an MCP connection:
+Write the complete ka_delphi arguments to a JSON file, then call the same bridge without the native tool:
 
 ```sh
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi call --json-file /absolute/project/call.json

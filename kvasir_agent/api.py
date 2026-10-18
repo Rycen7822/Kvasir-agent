@@ -2,9 +2,16 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from jsonschema import Draft202012Validator
-from .public_tools import DEFINITIONS, PUBLIC_NAMES, definition
-from ..services.evidence import EvidenceService
-from ..services.evidence_contracts import EvidenceError
+import json
+from pathlib import Path
+
+DEFINITIONS = json.loads((Path(__file__).resolve().parents[1] / "resources/tools.json").read_text())
+PUBLIC_NAMES = frozenset(item["name"] for item in DEFINITIONS)
+
+def definition(name):
+    return next(item for item in DEFINITIONS if item["name"] == name)
+from .services.evidence import EvidenceService
+from .services.evidence_contracts import EvidenceError
 
 @dataclass(frozen=True)
 class ToolSpec:
@@ -21,18 +28,18 @@ def list_tool_specs():
 def tools_list_payload(args=None):
     return {"tools": [spec.as_dict() for spec in list_tool_specs()]}
 
-def public_mcp_tool_names(args=None):
+def public_tool_names(args=None):
     return set(PUBLIC_NAMES)
 
-def is_tool_registered_for_mcp(name, args=None):
+def is_tool_registered(name, args=None):
     return name in PUBLIC_NAMES
 
-def mcp_tool_not_registered_payload(name):
+def unknown_tool_payload(name):
     return {"ok": False, "error_type": "tool_not_registered", "error": "Unknown tool."}
 
 def call_tool(name, args=None):
     if name not in PUBLIC_NAMES:
-        return mcp_tool_not_registered_payload(name)
+        return unknown_tool_payload(name)
     args = {} if args is None else args
     error = next(Draft202012Validator(definition(name)["inputSchema"]).iter_errors(args), None)
     if error:
@@ -45,7 +52,7 @@ def call_tool(name, args=None):
             return {"ok": False, "error_type": "invalid_arguments", "error": "Invalid tool arguments (additionalProperties)."}
     try:
         if name == "ka_delphi":
-            from ..services.delphi import call_delphi
+            from .services.delphi import call_delphi
             return call_delphi(args)
         service = EvidenceService(args["project"])
         if name == "ka_research_status":

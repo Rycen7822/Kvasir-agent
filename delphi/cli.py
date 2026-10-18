@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
         call.add_argument("--json-file", required=True)
         request = call.parse_args(args.args)
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-        from delphi.mcp import dispatch_checked
+        from delphi.api import dispatch_checked
         os.environ["DELPHI_HOME"] = str(state)
         try:
             result = dispatch_checked(json.loads(Path(request.json_file).read_text(encoding="utf-8")))

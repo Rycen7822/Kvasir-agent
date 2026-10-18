@@ -114,7 +114,7 @@ def dispatch_call(args: dict) -> dict:
     payload = read_input(args)
     component = {"idea_spark": "idea-spark", "ponder_forge": "ponder-forge",
                  "gestalt_work": "gestalt-work"}[args["workflow"]]
-    adapter = importlib.import_module(f"delphi.{component}.mcp")
+    adapter = importlib.import_module(f"delphi.{component}.api")
     if args["action"] == "update" and payload.get("op") in coordination.OPERATIONS:
         adapter.validate({**args, "action": "status"}, {})
         result = coordination.execute(args, payload, dispatch_call)
@@ -142,7 +142,7 @@ def dispatch_call(args: dict) -> dict:
 
 def dispatch_checked(args: dict) -> dict:
     from jsonschema import Draft202012Validator
-    from kvasir_agent.mcp.public_tools import definition
+    from kvasir_agent.api import definition
     from kvasir_agent.services.delphi import validate_arguments
 
     error = next(Draft202012Validator(definition("ka_delphi")["inputSchema"]).iter_errors(args), None)

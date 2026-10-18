@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def run_case(case: dict, directory: Path) -> dict:
     directory.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "HERMES_HOME": str(directory / "state")}
+    env = {**os.environ, "DELPHI_HOME": str(directory / "state")}
     def invoke(*args):
         result = subprocess.run([sys.executable, str(ROOT / "cli.py"), *args],
                                 env=env, text=True, capture_output=True, check=False)

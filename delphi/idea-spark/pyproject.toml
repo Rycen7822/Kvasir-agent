@@ -23,7 +23,6 @@ include-package-data = true
 
 [tool.setuptools.package-data]
 idea_spark = [
-  "plugin.yaml",
   "migrations/*.sql",
   "resources/skills/idea-spark-usage/*.md",
   "resources/skills/idea-spark-usage/references/*.md",

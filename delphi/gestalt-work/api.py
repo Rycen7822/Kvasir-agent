@@ -7,7 +7,7 @@ import re
 import sys
 import uuid
 
-from delphi.mcp import check_fields, next_call, templates, text
+from delphi.api import check_fields, next_call, templates, text
 from .store import GestaltStore
 
 
@@ -168,7 +168,7 @@ def _instructions(args: dict, worker: dict, inputs: dict) -> str:
             + f"\nInitial direction: {directions[worker['ordinal'] - 1]} This is a starting direction, not a permanent role.\n"
             + f"\nShared source project: {args['project']}\nPrivate workspace: {worker['workspace']}\n"
             + f"Scratch notes: {worker['scratch']}\nComplete contribution: {worker['file_path']}\n"
-            + f"\nMCP mutation example: {json.dumps(call, ensure_ascii=False)}\n"
+            + f"\nNative tool mutation example: {json.dumps(call, ensure_ascii=False)}\n"
             + f"Input templates directory: {Path(inputs['note']).parent}\n"
             + f"Template files: {', '.join(Path(path).name for path in inputs.values())}\n"
             + "Use status on the same project/workflow/run. For incremental reads or expansion, use the read/expand template as input_path. "
@@ -211,14 +211,14 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         inputs = _contracts(store, run_id, args["agent_id"])
         cli_input = Path(worker["receipt_path"]).with_name("call.json")
         if not cli_input.exists():
-            from delphi.mcp import write_json
+            from delphi.api import write_json
             write_json(cli_input, {"project": args["project"], "workflow": "gestalt_work", "run_id": run_id,
                                   "action": "update", "request_id": uuid.uuid4().hex, "input_path": inputs["note"]})
         root = Path(__file__).resolve().parents[1]
         command = [sys.executable, str(root / "cli.py"), "--state-dir", str(store.root.parent),
                    "gestalt-work", "call", "--json-file", str(cli_input)]
         instructions = (_instructions(args, worker, inputs)
-                        + f"\nCLI fallback argv: {json.dumps(command)}. Edit {cli_input} with the same MCP arguments, including a fresh request_id for new changes.\n")
+                        + f"\nCLI fallback argv: {json.dumps(command)}. Edit {cli_input} with the same tool arguments, including a fresh request_id for new changes.\n")
         if payload.get("task"):
             instructions += "\nCurrent focused contribution: " + payload["task"] + "\n"
         role_template = payload.get("role_text", POLICY.read_text(encoding="utf-8"))

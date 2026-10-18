@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from delphi.mcp import check_fields, next_call, templates, text, worker_delivery, write_json
+from delphi.api import check_fields, next_call, templates, text, worker_delivery, write_json
 from .delegation import prepare_delegations, record_dispatch, report_content
 from .planner import plan_run
 from .profiles import select_profile
@@ -188,7 +188,7 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         bound = {**args, "run_id": run["run_id"]}
         policy = store.run_dir(run["run_id"]) / "controller.md"
         policy.parent.mkdir(parents=True, exist_ok=True)
-        policy.write_text(coordinator_prompt(run, mcp_project=args["project"]), encoding="utf-8")
+        policy.write_text(coordinator_prompt(run, tool_project=args["project"]), encoding="utf-8")
         paths = _contracts(run["run_id"])
         return {"run_id": run["run_id"], "status": run["status"], "effort": team_effort(run), "profile": run["profile"],
                 "instruction_path": str(policy), "input_templates": paths,

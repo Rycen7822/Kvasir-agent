@@ -1,1 +1,1 @@
-"""Kvasir-agent: project research evidence for Codex and Pi."""
+"""Research and Delphi domain engine for the Kvasir-agent Pi plugin."""

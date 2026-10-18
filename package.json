@@ -1,0 +1,60 @@
+{
+  "name": "@rycen7822/kvasir-agent",
+  "version": "0.3.0",
+  "description": "Pi-native research tools, Delphi workflows and bounded experiment cycles.",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "research"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/kvasir.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "files": [
+    "extensions",
+    "src",
+    "resources",
+    "policies",
+    "skills",
+    "manual",
+    "kvasir_agent",
+    "scripts",
+    "delphi",
+    "docs",
+    "pyproject.toml",
+    "README.md",
+    "README.zh-CN.md",
+    "!**/__pycache__/**",
+    "!**/tests/**",
+    "!**/worknotes/**",
+    "!delphi/tmp/**",
+    "!**/.kvasir/**",
+    "!**/.pytest_cache/**",
+    "!**/*.pyc",
+    "!**/benchmarks/**",
+    "!delphi/*/scripts/**"
+  ],
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.3.0",
+    "@earendil-works/pi-ai": "1.3.0",
+    "@types/node": "^22.20.2",
+    "typebox": "1.3.27",
+    "typescript": "5.9.3"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.3.0",
+    "typebox": "^1.3.27"
+  }
+}

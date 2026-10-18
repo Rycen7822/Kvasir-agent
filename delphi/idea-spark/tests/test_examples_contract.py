@@ -24,24 +24,6 @@ NON_TOOL_IDEA_SPARK_NAMES = {
     "idea_spark_handoffs",
 }
 
-README_SECTIONS = [
-    "## What Idea-Spark is",
-    "## What it is not",
-    "## Default CLI-first mode",
-    "## Explicit tool-mode",
-    "## Tool list",
-    "## Data model",
-    "## Install",
-    "## Enable and restart",
-    "## CLI quick smoke test",
-    "## Realtime browser dashboard",
-    "## Parent protocol",
-    "## Child protocol",
-    "## Failure modes",
-    "## Safety boundary",
-    "## Development and tests",
-    "## Phase locks",
-]
 
 
 def read_text(path):
@@ -80,25 +62,6 @@ def test_examples_include_gate_decision_before_final_consensus_rule():
     assert "message-only gate is not final" in text
 
 
-def test_readme_documents_default_cli_first_and_config_gated_tools():
-    text = read_text("README.md")
-
-    assert "Default CLI-first mode" in text
-    assert "does **not** register the 14 `idea_spark_*` tools by default" in text
-    assert "$HERMES_HOME/idea-spark/config.json" in text
-    assert "hermes idea-spark config set-tools true" in text
-    assert "hermes idea-spark config set-tools false" in text
-    assert "fresh Hermes process or session reset" in text
-    assert "platform_toolsets" in text
-    assert "tools.enabled=true" in text
-    assert "hermes plugins enable idea-spark" in text
-    assert "$HERMES_HOME/idea-spark/idea_spark.sqlite3" in text
-    assert "IDEA_SPARK_DB" in text
-    assert "IDEA_SPARK_EXPORT_DIR" in text
-    for forbidden in ["cli" + "-version", "toolset" + "-version"]:
-        assert forbidden not in text
-
-
 def test_readme_and_bundled_skill_document_realtime_dashboard():
     readme = read_text("README.md")
     skill = read_text("resources/skills/idea-spark-usage/SKILL.md")
@@ -130,32 +93,11 @@ def test_examples_do_not_document_legacy_aliases_or_internal_execution():
         assert forbidden not in text
 
 
-def test_readme_sections_are_complete_and_ordered():
-    text = read_text("README.md")
-
-    positions = [text.index(section) for section in README_SECTIONS]
-    assert positions == sorted(positions)
-
-
-def test_bundled_skill_requires_skills_toolset_and_explicit_tool_mode_for_tools():
-    skill = read_text("resources/skills/idea-spark-usage/SKILL.md")
-    cli_dashboard = read_text("resources/skills/idea-spark-usage/references/cli-dashboard.md")
-    subagent_contract = read_text("resources/skills/idea-spark-usage/references/subagent-contract.md")
-    combined = f"{skill}\n{cli_dashboard}\n{subagent_contract}"
-
-    assert 'toolsets=["terminal", "file", "skills"]' in combined
-    assert 'toolsets=["idea_spark", "skills"]' in combined
-    assert "hermes idea-spark config set-tools true" in combined
-    assert "Do not call `skill_manage`" in combined or "not to call `skill_manage`" in combined
-
-
 def test_readme_and_prompt_document_discussion_until_gate_without_scheduler_claims():
     readme = read_text("README.md")
     prompt = read_text("examples/ml_idea_review_prompt.md")
     combined = f"{readme}\n{prompt}".lower()
 
-    assert 'toolsets=["terminal", "file", "skills"]' in readme
-    assert 'toolsets=["idea_spark", "skills"]' in readme
     assert "local management dashboard" in readme
     assert "room_delete_enabled" in readme
     assert "purely read-only" not in readme.lower()
@@ -182,9 +124,6 @@ def test_discussion_until_gate_template_is_valid_cli_first_and_bounded():
     combined = f"{data['goal']}\n{data['context']}"
 
     assert data["role"] == "orchestrator"
-    assert data["toolsets"] == ["terminal", "file", "skills"]
-    assert "hermes idea-spark call" in combined
-    assert 'toolsets=["idea_spark", "skills"]' in combined
     for phase in [
         "r0/seed",
         "r1/review",

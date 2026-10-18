@@ -23,7 +23,7 @@ EXPECTED_TABLES = {
 
 
 def _import_store(monkeypatch, tmp_path):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("DELPHI_HOME", str(tmp_path))
     sys.path.insert(0, str(ROOT))
     try:
         sys.modules.pop("store", None)
@@ -32,7 +32,7 @@ def _import_store(monkeypatch, tmp_path):
         sys.path.remove(str(ROOT))
 
 
-def test_store_initializes_schema_under_hermes_home(tmp_path, monkeypatch):
+def test_store_initializes_schema_under_delphi_home(tmp_path, monkeypatch):
     store_module = _import_store(monkeypatch, tmp_path)
     store = store_module.PonderForgeStore()
 

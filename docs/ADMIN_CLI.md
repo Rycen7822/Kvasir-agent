@@ -1,6 +1,6 @@
 # Manual maintenance
 
-These commands are for an explicit terminal action or a user-supplied manual. They are not MCP tools, default skill dependencies, startup hooks or error-retry instructions. No operation edits AGENTS.md or creates a Codex project note.
+These commands are for an explicit terminal action or a user-supplied manual. They are not model tools, default skill dependencies, startup hooks or error-retry instructions. No operation edits AGENTS.md or creates a Codex project note.
 
 ## Create minimal state
 
@@ -8,7 +8,7 @@ These commands are for an explicit terminal action or a user-supplied manual. Th
 PYTHONDONTWRITEBYTECODE=1 python3 /absolute/plugin/path/scripts/ka_admin.py init --project /absolute/existing/project
 ```
 
-The manual is `manual/init/SKILL.md`, outside the registered `skills/` root. Users may supply that path explicitly if they want Codex to perform the command. It is not a discoverable `$skill` entry. Direct terminal execution uses no model context; explicitly reading the manual uses context in that conversation. Repeating initialization leaves the stable identity and file mtimes unchanged. `scripts/init_project.sh /absolute/project` delegates to the same CLI and creates no model instructions.
+The manual is `manual/init/SKILL.md`, outside the registered `skills/` root. Users may supply that path explicitly if they want Pi to perform the command. It is not a discoverable `$skill` entry. Direct terminal execution uses no model context; explicitly reading the manual uses context in that conversation. Repeating initialization leaves the stable identity and file mtimes unchanged. `scripts/init_project.sh /absolute/project` delegates to the same CLI and creates no model instructions.
 
 ## Migrate older state
 
@@ -30,7 +30,7 @@ python3 /absolute/plugin/path/scripts/ka_admin.py repair-events --project /absol
 python3 /absolute/plugin/path/scripts/ka_admin.py reconcile --project /absolute/project --run-id RECORDED_ID
 ```
 
-Event repair preserves a backup and removes invalid lines only when explicitly invoked. Reconcile retries result/event derivation after a run ends; interrupted runs stay interrupted. Running processes are not silently restarted. Generic `ka_native_cli.py` and `kactl.py` handler dispatch has been retired and returns a structured error.
+Event repair preserves a backup and removes invalid lines only when explicitly invoked. Reconcile retries result/event derivation after a run ends; interrupted runs stay interrupted. Running processes are not silently restarted. The obsolete generic handler dispatch scripts have been removed.
 
 ## Research material and history
 

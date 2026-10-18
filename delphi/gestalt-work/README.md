@@ -1,8 +1,8 @@
 # Gestalt-Work
 
-DeLM v3-style asynchronous cooperation for research investigation, reproduction, prototypes and artifact production. It is a Delphi workflow using native Codex/Pi/Hermes agents. The host owns execution and cancellation; the parent owns the goal, budget and one assembled delivery.
+DeLM v3-style asynchronous cooperation for research investigation, reproduction, prototypes and artifact production. It is a Delphi workflow using Pi and its installed native agent capability. The host owns execution and cancellation; the parent owns the goal, budget and one assembled delivery.
 
-Start with `$kvasir-agent:delphi-gestalt-work`, or `ka_delphi(project=absolute_project, workflow="gestalt_work", action="open", goal=..., request_id=...)`. Default mode is `async_collaboration`, with two execution workers; an optional input file `{"worker_count":4}` selects four. Read the returned policy once and prepare distinct worker identities. All workers receive the original goal and complementary starting directions, then may pursue any required work.
+Start with `/skill:delphi-gestalt-work`, or `ka_delphi(project=absolute_project, workflow="gestalt_work", action="open", goal=..., request_id=...)`. Default mode is `async_collaboration`, with two execution workers; an optional input file `{"worker_count":4}` selects four. Read the returned policy once and prepare distinct worker identities. All workers receive the original goal and complementary starting directions, then may pursue any required work.
 
 ## Parent loop
 
@@ -49,7 +49,7 @@ Routine status excludes full report bodies and clips task descriptions/output-sc
 
 State lives in `<project>/.kvasir/delphi/gestalt-work`, with notes/workspaces in `<project>/.work/gestalt-work/<run>/<worker>`. Publications snapshot selected project/state files, including binary artifacts; stable files must be finished before publication. Workspace/project relative directory layouts are preserved so related source and resource files can be reused together. The API never edits an earlier snapshot. Apply always creates a new destination and never overwrites the original project or existing worker edits. The parent prepares coding worktrees when needed and explicitly integrates source changes.
 
-The CLI fallback uses the same contracts and an explicit state directory. Edit the prepared call.json with complete MCP arguments, then use the returned cli_command. For a manual call:
+The CLI fallback uses the same contracts and an explicit state directory. Edit the prepared call.json with complete tool arguments, then use the returned cli_command. For a manual call:
 
 ```sh
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work call --json-file /absolute/project/call.json

@@ -1,8 +1,8 @@
-# CLI, Tool Mode, Dashboard, and Ledger Reference
+# CLI, Dashboard, and Ledger Reference
 
 Use this reference when you need exact Idea-Spark command mechanics, dashboard handling, artifact types, or safety boundaries.
 
-On Codex/Pi, `idea-spark` below abbreviates the complete project-state CLI prefix from the [native host contract](../../../../../HOSTS.md). On Hermes use `hermes idea-spark`. Do not run a Hermes command in Codex or change to the plugin cache to store research files. Query `idea-spark schema OPERATION` for payload fields.
+`idea-spark` below abbreviates the complete project-state CLI prefix from the [Pi host contract](../../../../../HOSTS.md). Use ka_delphi for normal Pi calls; query `idea-spark schema OPERATION` for maintenance payload fields. Keep research files in the research project.
 
 ## Default CLI-first operations
 
@@ -34,23 +34,6 @@ DELPHI_HOME=/absolute/project/.kvasir/delphi python3 /absolute/plugin/root/delph
 ```
 
 The dashboard is localhost-only by default. It shows rooms, joined subagents, missing expected agents, messages, artifacts, gate decisions, and open needs. It is a monitor, not an agent launcher.
-
-## Optional tool-mode
-
-Default mode is skill + CLI. Direct `idea_spark_*` Hermes tools are not registered unless plugin config explicitly enables them and the Hermes session has been restarted/reset.
-
-```bash
-hermes idea-spark config set-tools true
-# then start a fresh Hermes process or session reset
-```
-
-Disable tool-mode with:
-
-```bash
-hermes idea-spark config set-tools false
-```
-
-When explicit tool-mode is active, narrow ledger-only child roles can use `toolsets=["idea_spark", "skills"]`. Otherwise use CLI-first `toolsets=["terminal", "file", "skills"]`.
 
 ## Workflow modes and checkpoint
 

@@ -1,0 +1,79 @@
+import { readFile } from "node:fs/promises";
+import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Backend, domainTools, type RunTracker } from "../backend.ts";
+
+export interface WorkerResult { text: string; evidence: string; sessionFile?: string; usage: { input: number; output: number } }
+export type Worker = (role: "critic" | "executor", prompt: string, options: {
+  ctx: ExtensionContext; project: string; deadline: number; signal: AbortSignal;
+  tracker?: RunTracker; sessionDir?: string;
+}) => Promise<WorkerResult>;
+
+export function sdkWorker(backend: Backend): Worker {
+  return async (role, prompt, options) => {
+    if (!options.ctx.model) throw new Error("Select a Pi model before starting research");
+    if (options.signal.aborted) throw new Error("Research cancelled");
+    const systemPrompt = await readFile(new URL(`../../policies/${role}.md`, import.meta.url), "utf8");
+    const loader = new DefaultResourceLoader({
+      cwd: options.project, agentDir: getAgentDir(), systemPrompt,
+      noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
+      noContextFiles: role === "critic",
+    });
+    await loader.reload();
+    const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false });
+    // ModelRegistry is the host's public facade, not a ModelRuntime instance.
+    // Reuse registered provider implementations/configuration through public APIs.
+    for (const id of options.ctx.modelRegistry.getRegisteredProviderIds()) {
+      const config = options.ctx.modelRegistry.getRegisteredProviderConfig(id);
+      const native = options.ctx.modelRegistry.getRegisteredNativeProvider(id);
+      if (config) modelRuntime.registerProvider(id, config);
+      if (native) modelRuntime.registerNativeProvider(native);
+    }
+    // Preserve a host --api-key/runtime override without writing credentials to disk.
+    if (!options.ctx.modelRegistry.isUsingOAuth(options.ctx.model)) {
+      const key = await options.ctx.modelRegistry.getApiKeyForProvider(options.ctx.model.provider);
+      if (key) await modelRuntime.setRuntimeApiKey(options.ctx.model.provider, key, { signal: options.signal });
+    }
+    const { session } = await createAgentSession({
+      cwd: options.project, model: options.ctx.model, modelRuntime,
+      thinkingLevel: options.ctx.thinkingLevel, resourceLoader: loader,
+      sessionManager: options.sessionDir ? SessionManager.create(options.project, options.sessionDir) : SessionManager.inMemory(options.project),
+      tools: role === "critic" ? ["read", "grep", "find", "ls"] : ["read", "bash", "edit", "write", ...domainTools(backend).map(tool => tool.name)],
+      customTools: role === "executor" ? domainTools(backend, options.tracker) : [],
+    });
+    let evidence = "";
+    const calls = new Map<string, string>();
+    const unsubscribe = session.subscribe(event => {
+      if (event.type === "tool_execution_start" && event.toolName === "read") calls.set(event.toolCallId, JSON.stringify(event.args));
+      if (event.type === "tool_execution_end" && calls.has(event.toolCallId) && !event.isError && evidence.length < 16_000) {
+        const content = event.result.content as Array<{ type: string; text?: string }>;
+        const text = content.filter(item => item.type === "text").map(item => item.text || "").join("\n");
+        evidence += `\n### Original read ${calls.get(event.toolCallId)}\n${text.slice(0, 4000)}\n`;
+      }
+    });
+    let interrupted = false;
+    const abort = () => { interrupted = true; void session.abort(); };
+    const timeout = setTimeout(abort, Math.max(1, Math.min(options.deadline - Date.now(), role === "critic" ? 120_000 : 2_147_483_647)));
+    options.signal.addEventListener("abort", abort, { once: true });
+    try {
+      if (options.signal.aborted) throw new Error("Research cancelled");
+      await session.prompt(prompt);
+      if (options.signal.aborted || interrupted) throw new Error("Research cancelled or timed out");
+      const last = session.messages.findLast(message => message.role === "assistant");
+      if (last?.role === "assistant" && ["error", "aborted"].includes(last.stopReason)) {
+        throw new Error(last.errorMessage || `${role} response ${last.stopReason}`);
+      }
+      const text = session.getLastAssistantText() || "";
+      if (!text.trim()) throw new Error(`${role} did not return a completed text result`);
+      const usage = { input: 0, output: 0 };
+      for (const message of session.messages) if (message.role === "assistant") {
+        usage.input += message.usage.input; usage.output += message.usage.output;
+      }
+      return { text, evidence, sessionFile: session.sessionFile, usage };
+    } catch (error) {
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { partialText: session.getLastAssistantText() || "" });
+    } finally {
+      clearTimeout(timeout); options.signal.removeEventListener("abort", abort); unsubscribe(); session.dispose();
+    }
+  };
+}

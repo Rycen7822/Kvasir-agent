@@ -7,10 +7,10 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .config import config_path, load_config, set_tools_enabled
+    from .config import config_path, load_config
     from .tools import HANDLERS, schema_for
 except ImportError:  # source-root script execution
-    from config import config_path, load_config, set_tools_enabled
+    from config import config_path, load_config
     from tools import HANDLERS, schema_for
 
 
@@ -48,8 +48,6 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     config = sub.add_parser("config", help="Show or update Idea-Spark plugin config.")
     config_sub = config.add_subparsers(dest="config_command", required=True)
     config_sub.add_parser("show", help="Print the active Idea-Spark plugin config as JSON.")
-    set_tools = config_sub.add_parser("set-tools", help="Explicitly enable or disable Hermes tool registration.")
-    set_tools.add_argument("enabled", choices=["true", "false"], help="Whether to register idea_spark_* tools on plugin load.")
 
     call = sub.add_parser("call", help="Dispatch an Idea-Spark ledger operation by canonical tool name.")
     call.add_argument("operation", help="Canonical operation name, e.g. idea_spark_room_create.")
@@ -105,10 +103,6 @@ def main_from_args(args: argparse.Namespace) -> int:
         return _print_json({"success": True, "schema": schema_for(args.operation)})
     if args.command == "config" and args.config_command == "show":
         return _print_json({"success": True, "path": str(config_path()), "config": load_config()})
-    if args.command == "config" and args.config_command == "set-tools":
-        enabled = args.enabled == "true"
-        path = set_tools_enabled(enabled)
-        return _print_json({"success": True, "path": str(path), "tools_enabled": enabled})
     if args.command == "call":
         try:
             payload = _load_payload(args)
@@ -118,10 +112,6 @@ def main_from_args(args: argparse.Namespace) -> int:
             return _print_json({"success": False, "error": "payload must be a JSON object", "operation": args.operation})
         return _dispatch_operation(args.operation, payload)
     return _print_json({"success": False, "error": "unknown command"})
-
-
-def hermes_main_from_args(args: argparse.Namespace) -> None:
-    raise SystemExit(main_from_args(args))
 
 
 def build_parser() -> argparse.ArgumentParser:

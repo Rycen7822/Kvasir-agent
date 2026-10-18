@@ -23,7 +23,7 @@ def team_effort(run: dict) -> str:
     return value if value in ("high", "max") else "high"
 
 
-def coordinator_prompt(run: dict, *, mcp_project: str | None = None) -> str:
+def coordinator_prompt(run: dict, *, tool_project: str | None = None) -> str:
     cli = f"python3 {shlex.quote(str(Path(__file__).resolve().parent / 'cli.py'))}"
     if os.getenv("DELPHI_HOME"):
         cli = f"DELPHI_HOME={shlex.quote(os.environ['DELPHI_HOME'])} {cli}"
@@ -51,8 +51,8 @@ it does not run models or supervise processes. Map the strategy's tool names as 
   {cli} finalize --run-id {rid} --file draft.md.
   On budget exhaustion or interruption, use --partial --reason REASON to save a partial result.
 """
-    if mcp_project is not None:
-        base = json.dumps({"project": mcp_project, "workflow": "ponder_forge", "run_id": run["run_id"]})
+    if tool_project is not None:
+        base = json.dumps({"project": tool_project, "workflow": "ponder_forge", "run_id": run["run_id"]})
         tools = f"""# Available operations on this host
 Use ka_delphi with common arguments {base} and explicit action. Native host tools own agent execution.
 - add_task / update_task: action=plan, input_path=board.json. The supplied template contains

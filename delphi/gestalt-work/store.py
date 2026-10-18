@@ -11,7 +11,7 @@ import sqlite3
 import time
 import uuid
 
-from delphi.mcp import write_json
+from delphi.api import write_json
 
 
 TERMINAL_WORKERS = {"ended", "failed", "cancelled", "not_started"}

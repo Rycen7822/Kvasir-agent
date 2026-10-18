@@ -57,7 +57,7 @@ CheckSpec v2 adds:
 - `target: comparison`, `protocol_path`: inspect every managed attempt under that protocol ID/version. Different seeds may reference distinct baseline IDs. Missing/ambiguous pairs, failed attempts, unit/selection/seed/budget mismatches stay explicit; there is no automatic best-run selection.
 - `target: research`, `record_ids`: check research revisions and dependencies; see [research records](RESEARCH_RECORDS.md).
 
-Checks separate execution, comparability, statistical support and review, and retain scientific_validity=not_assessed. Byte integrity is `not_assessed` and integrity_check is `not_performed`. New successful metric records use `evidence_status=recorded`; old `verified` labels remain readable without implying fresh integrity verification. Run checks reparse saved metrics and detect missing outputs or mismatched metric values, without hashing every artifact. Idempotent imports check saved mapping, availability and metric consistency rather than overwrite their copies. Details remain in report files; MCP summaries are bounded.
+Checks separate execution, comparability, statistical support and review, and retain scientific_validity=not_assessed. Byte integrity is `not_assessed` and integrity_check is `not_performed`. New successful metric records use `evidence_status=recorded`; old `verified` labels remain readable without implying fresh integrity verification. Run checks reparse saved metrics and detect missing outputs or mismatched metric values, without hashing every artifact. Idempotent imports check saved mapping, availability and metric consistency rather than overwrite their copies. Details remain in report files; tool summaries are bounded.
 
 ## Advisory progress and cost
 

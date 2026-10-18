@@ -18,26 +18,16 @@ def _write_json(path: Path, payload: dict) -> Path:
     return path
 
 
-def test_cli_config_show_and_set_tools(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+def test_cli_config_show(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DELPHI_HOME", str(tmp_path))
 
     assert cli.main(["config", "show"]) == 0
     shown = _read_stdout_json(capsys)
     assert shown == {
         "success": True,
         "path": str(config_path()),
-        "config": {"tools": {"enabled": False}},
+        "config": {},
     }
-
-    assert cli.main(["config", "set-tools", "true"]) == 0
-    enabled = _read_stdout_json(capsys)
-    assert enabled["success"] is True
-    assert enabled["tools_enabled"] is True
-    assert json.loads(config_path().read_text(encoding="utf-8")) == {"tools": {"enabled": True}}
-
-    assert cli.main(["config", "set-tools", "false"]) == 0
-    disabled = _read_stdout_json(capsys)
-    assert disabled["tools_enabled"] is False
 
 
 def test_cli_rejects_invalid_json_payload_file(tmp_path, capsys):
@@ -63,17 +53,6 @@ def test_cli_rejects_non_object_stdin_payload(monkeypatch, capsys):
 
 def test_cli_rejects_unknown_operation(capsys):
     assert cli.main(["call", "idea_spark_nope"]) == 1
-    result = _read_stdout_json(capsys)
-    assert result == {"success": False, "error": "unknown operation", "operation": "idea_spark_nope"}
-
-
-def test_hermes_cli_wrapper_propagates_failure_exit_code(capsys):
-    args = cli.build_parser().parse_args(["call", "idea_spark_nope"])
-
-    with pytest.raises(SystemExit) as exc:
-        cli.hermes_main_from_args(args)
-
-    assert exc.value.code == 1
     result = _read_stdout_json(capsys)
     assert result == {"success": False, "error": "unknown operation", "operation": "idea_spark_nope"}
 

@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import { test, type TestContext } from 'node:test';
+import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ExtensionAPI, ExtensionCommandContext, TurnEndEvent } from '@earendil-works/pi-coding-agent';
+import { Backend, type Payload } from '../src/backend.ts';
+import { ResearchCycle } from '../src/research/cycle.ts';
+import { CycleStore } from '../src/research/store.ts';
+import type { Worker } from '../src/research/worker.ts';
+
+class RecordedBackend extends Backend {
+  runs = new Map<string, Payload>();
+  keys = new Map<string, string>();
+  stops: string[] = [];
+  override async call(name: string, args: Payload) {
+    if (name === 'ka_research_status') return args.run_id ? {ok:true, ...this.runs.get(args.run_id)} : {ok:true, runs:[]};
+    assert.equal(name, 'ka_experiment'); assert.equal(args.action, 'stop');
+    this.stops.push(args.run_id); this.runs.set(args.run_id, {run_id:args.run_id, status:'cancelled'});
+    return {ok:true, run_id:args.run_id, status:'cancelled'};
+  }
+  override async lookup(_project: string, key: string) { return {ok:true, run:this.runs.get(this.keys.get(key) || '') || null}; }
+}
+const reply = (text: string) => ({text, evidence:'Original selected source line.', usage:{input:3, output:2}});
+function boundary() { return {message:{role:'assistant',content:[{type:'toolCall',name:'ka_research_step'}]},messageEntryId:'assistant-entry'} as TurnEndEvent; }
+async function setup(t: TestContext, worker: Worker) {
+  const project=await mkdtemp(join(tmpdir(),'kvasir-cycle-'));
+  let active=['read','bash','ka_experiment'];
+  const pi={getAllTools:()=>[{name:'read'}],getActiveTools:()=>active,setActiveTools:(tools:string[])=>{active=[...tools];},sendMessage:()=>{}} as unknown as ExtensionAPI;
+  const ctx={cwd:project,sessionManager:{getSessionFile:()=>'/session/main.jsonl'}} as unknown as ExtensionCommandContext;
+  const backend=new RecordedBackend(); const cycle=new ResearchCycle(pi,backend,worker);
+  t.after(async()=>{await cycle.shutdown();await rm(project,{recursive:true,force:true});});
+  return {project,ctx,backend,cycle,active:()=>active};
+}
+
+test('each decision retains constraints and real handovers while replacing old conversation history',async t=>{
+  let investigations=0;
+  const {cycle,ctx,active}=await setup(t,async(role,_prompt,options)=>{
+    if(role==='critic') return reply('Advisory: inspect the original result once.');
+    investigations++; await mkdir(options.sessionDir!,{recursive:true});
+    return reply('Full negative result: hypothesis inconclusive; no improvement measured.');
+  });
+  await cycle.start(ctx,'Preserve dataset A',{rounds:3,minutes:5,launches:2});
+  assert.deepEqual(active(),['ka_research_step','read']);
+  const marker={role:'custom',customType:'kvasir-research-start'};
+  const first=cycle.context([{role:'user',content:'OLD_HISTORY'},marker]);
+  assert.ok(!JSON.stringify(first).includes('OLD_HISTORY'));
+  await cycle.input({source:'interactive',text:'Also preserve seed 7'});
+  await cycle.beforeStart({messageType:'user'},ctx);
+  await cycle.decision('execute','Inspect the frozen candidate only',ctx);
+  const checkpoint=await cycle.boundary(boundary(),ctx);
+  const text=JSON.stringify(checkpoint);
+  assert.ok(text.includes('Full negative result'));assert.ok(text.includes('Also preserve seed 7'));
+  assert.equal(checkpoint?.continue,true);assert.equal(investigations,1);
+  const completed=await cycle.decision('finish','No improvement is a valid result.',ctx);
+  assert.equal(completed.status,'completed');assert.deepEqual(active(),['read','bash','ka_experiment']);
+  assert.equal(await readFile(completed.report_path!,'utf8'),'No improvement is a valid result.');
+});
+
+test('pause waits for the current investigation, then restores ordinary tools',async t=>{
+  let started!:()=>void, release!:()=>void;
+  const begun=new Promise<void>(resolve=>{started=resolve;});
+  const pending=new Promise<void>(resolve=>{release=resolve;});
+  const {cycle,ctx,active}=await setup(t,async role=>{
+    if(role==='executor'){started();await pending;}
+    return reply('Complete handover');
+  });
+  await cycle.start(ctx,'Bounded task',{rounds:3,minutes:5,launches:1});
+  const investigation=cycle.decision('execute','One investigation',ctx);await begun;
+  await cycle.pause();assert.equal(cycle.active,true);release();await investigation;
+  await cycle.boundary(boundary(),ctx);
+  assert.equal(cycle.status().status,'paused');assert.deepEqual(active(),['read','bash','ka_experiment']);
+});
+
+test('stop cancels the executor and cleans up only owned experiment identities',async t=>{
+  let started!:()=>void;const begun=new Promise<void>(resolve=>{started=resolve;});
+  const fixture=await setup(t,async(role,_prompt,options)=>{
+    if(role==='critic') return reply('Advisory');
+    const args={project:fixture.project,idempotency_key:`${fixture.cycle.store!.state.id}-run`};
+    await options.tracker!.before(args);
+    fixture.backend.runs.set('owned',{run_id:'owned',status:'running'});
+    fixture.backend.runs.set('unrelated',{run_id:'unrelated',status:'running'});
+    await options.tracker!.after(args,{ok:true,run_id:'owned'});started();
+    await new Promise<void>((_resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('Cancelled')),{once:true}));
+    return reply('Unreachable');
+  });
+  await fixture.cycle.start(fixture.ctx,'Stop task',{rounds:3,minutes:5,launches:1});
+  const investigation=fixture.cycle.decision('execute','Run once',fixture.ctx);await begun;
+  await fixture.cycle.stop();const result=await investigation;
+  assert.equal(result.outcome,'partial');assert.equal(fixture.cycle.status().status,'stopped');
+  assert.ok(fixture.backend.stops.length>0);assert.ok(fixture.backend.stops.every(id=>id==='owned'));
+  assert.equal(fixture.backend.runs.get('unrelated')?.status,'running');
+  assert.deepEqual(fixture.active(),['read','bash','ka_experiment']);
+});
+
+test('resume recovers a pre-saved launch outside project summaries without rerunning it',async t=>{
+  let executors=0;
+  const {cycle,ctx,project,backend}=await setup(t,async role=>{if(role==='executor')executors++;return reply('Inspect recovered state before acting.');});
+  const store=await CycleStore.create(project,'Original constraints',{rounds:3,minutes:5,launches:1},['read']);
+  store.state.status='interrupted';store.state.phase='executing';store.state.round=1;store.state.launches=1;
+  const key=`${store.state.id}-original`;store.state.requests=[{key}];await store.save();await store.release();
+  backend.keys.set(key,'old-run');backend.runs.set('old-run',{run_id:'old-run',status:'completed',metrics:{score:0.2}});
+  await cycle.resume(ctx,store.state.id);
+  assert.equal(cycle.store!.state.requests[0].runId,'old-run');assert.equal(executors,0);
+  assert.equal(cycle.store!.state.round,1);assert.equal(cycle.store!.state.deadline,store.state.deadline);
+  assert.ok((await readFile(cycle.store!.state.observation!,'utf8')).includes('old-run'));
+});
+
+test('launch retries reuse one budget identity and new requests cannot exceed the limit',async t=>{
+  const fixture=await setup(t,async(role,_prompt,options)=>{
+    if(role==='critic')return reply('Advisory');
+    const args={project:fixture.project,idempotency_key:`${fixture.cycle.store!.state.id}-same`};
+    await options.tracker!.before(args);await options.tracker!.before(args);
+    await assert.rejects(options.tracker!.before({...args,idempotency_key:`${fixture.cycle.store!.state.id}-new`}),/budget exhausted/);
+    return reply('No run was started by the failed service request.');
+  });
+  await fixture.cycle.start(fixture.ctx,'Bound launch count',{rounds:3,minutes:5,launches:1});
+  await fixture.cycle.decision('execute','Attempt one request',fixture.ctx);
+  assert.equal(fixture.cycle.store!.state.launches,1);assert.equal(fixture.cycle.store!.state.requests.length,1);
+  fixture.cycle.store!.state.deadline=Date.now()-1;await fixture.cycle.boundary(boundary(),fixture.ctx);
+  assert.equal(fixture.cycle.status().status,'limited');
+});
+
+test('a handover write failure interrupts instead of leaving research tools stuck active',async t=>{
+  const {cycle,ctx,active}=await setup(t,async(role,_prompt,options)=>{
+    if(role==='executor')await mkdir(join(options.sessionDir!,'../result.md'),{recursive:true});
+    return reply('Full reply');
+  });
+  await cycle.start(ctx,'File failure',{rounds:3,minutes:5,launches:1});
+  await assert.rejects(cycle.decision('execute','Save handover',ctx));
+  assert.equal(cycle.status().status,'interrupted');assert.deepEqual(active(),['read','bash','ka_experiment']);
+});
+
+test('cycle state has one writer and rejects corrupted state and escaping paths',async t=>{
+  const {project}=await setup(t,async()=>reply('Unused'));
+  const store=await CycleStore.create(project,'Task',{rounds:1,minutes:1,launches:1},['read']);
+  const second=await CycleStore.load(project,store.state.id);
+  await assert.rejects(second.acquire(),/already owned/);
+  await assert.rejects(store.file('../outside','invalid'),/Invalid research path/);
+  await store.release();await second.acquire();await second.release();
+  store.state.maxRounds=0;await store.save();
+  await assert.rejects(CycleStore.load(project,store.state.id),/Invalid research state/);
+});
+
+
+test('provider failure interrupts without inventing a missing-decision error or retrying',async t=>{
+  const {cycle,ctx,active}=await setup(t,async()=>reply('Advisory'));
+  await cycle.start(ctx,'A bounded task',{rounds:3,minutes:5,launches:1});
+  const event={message:{role:'assistant',content:[],stopReason:'error',errorMessage:'Provider request timed out'},messageEntryId:'failed-entry'} as unknown as TurnEndEvent;
+  await cycle.boundary(event,ctx);
+  assert.equal(cycle.status().status,'interrupted');assert.equal(cycle.store!.state.error,'Provider request timed out');
+  assert.equal(cycle.store!.state.round,0);assert.deepEqual(active(),['read','bash','ka_experiment']);
+});

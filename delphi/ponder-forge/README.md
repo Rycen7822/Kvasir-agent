@@ -2,7 +2,7 @@
 
 FrontierAgent Apodex 1.1 **high/max** strategies for a host's native agent team. Default: max. This plugin supplies strategy and research state; the host runs models.
 
-Codex discovers the root Ponder skill and uses the [Delphi CLI and host contract](../HOSTS.md). Pass an explicit project state directory to the common CLI; direct Hermes component commands keep their original defaults when `DELPHI_HOME` is unset.
+Pi discovers `/skill:delphi-ponder-forge` and uses native ka_delphi; see the [host contract](../HOSTS.md). Pass an explicit project state directory to the maintenance CLI. Direct CLI defaults to the current project `.kvasir/delphi`; DELPHI_HOME selects another root.
 
 ## Start
 
@@ -27,7 +27,6 @@ Core templates and `render_team_effort` in frontier_prompts.py come unchanged fr
 ```sh
 pytest -q tests
 python3 scripts/run_mini_benchmark.py --output /tmp/ponder-offline/summary.json
-python3 scripts/copy_install_smoke.py --target /tmp/ponder-copy/ponder_forge
 ```
 
-The mini script exercises offline fixtures and CLI state transitions, not model research quality. Copy installation verifies packaging and registration; real native agent execution requires a separate live run.
+The mini script exercises offline fixtures and CLI state transitions, not model research quality. Native Pi installation and execution are verified separately from these engine checks.

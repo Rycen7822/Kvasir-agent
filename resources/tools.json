@@ -1,0 +1,260 @@
+[
+  {
+    "name": "ka_research_status",
+    "description": "Read bounded project or run status and evidence paths without filesystem writes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Absolute research project directory.",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "run_id": {
+          "type": "string",
+          "description": "Recorded run identifier.",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[A-Za-z0-9_-]{1,80}$"
+        }
+      },
+      "required": [
+        "project"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ka_experiment",
+    "description": "Run: validate a file specification and start a managed run; require spec_path and idempotency_key. Matching run keys reuse recorded requests. Stop: require run_id. Omit unused fields.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Absolute research project directory.",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "spec_path": {
+          "type": "string",
+          "description": "Path to a versioned JSON specification; validated before any operation.",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "run",
+            "stop"
+          ]
+        },
+        "run_id": {
+          "type": "string",
+          "description": "Recorded run identifier.",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[A-Za-z0-9_-]{1,80}$"
+        }
+      },
+      "required": [
+        "project",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "ka_evidence",
+    "description": "Check: inspect evidence and save a report. Import: preserve external artifacts and unverified origin. spec_path selects the action-specific JSON file.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Absolute research project directory.",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "spec_path": {
+          "type": "string",
+          "description": "Path to a versioned JSON specification; validated before any operation.",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "check",
+            "import"
+          ]
+        }
+      },
+      "required": [
+        "project",
+        "action",
+        "spec_path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ka_delphi",
+    "description": "Native-agent research: idea_spark modes, ponder_forge high/max, or gestalt_work asynchronous cooperation. Return instructions, templates and file receipts; host owns agents, parent owns decisions. Allocations and Gestalt mutations require request_id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Absolute research project directory.",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "workflow": {
+          "type": "string",
+          "enum": [
+            "idea_spark",
+            "ponder_forge",
+            "gestalt_work"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "status",
+            "plan",
+            "prepare",
+            "record",
+            "collect",
+            "update",
+            "verify",
+            "finish"
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Workflow mode; open returns supported names/default."
+        },
+        "effort": {
+          "type": "string",
+          "enum": [
+            "high",
+            "max"
+          ]
+        },
+        "room_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50000
+        },
+        "input_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "file_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "host_agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "receipt_paths": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 20
+        }
+      },
+      "required": [
+        "project",
+        "workflow",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  }
+]

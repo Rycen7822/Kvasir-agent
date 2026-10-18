@@ -32,8 +32,15 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q kvasir_agent scripts tests
 
-      - name: Smoke-test MCP initialize
-        run: python scripts/ka_mcp.py --stdio-smoke initialize
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+          cache: npm
 
-      - name: Smoke-test MCP tool list
-        run: python scripts/ka_mcp.py --stdio-smoke tools/list
+      - name: Check native Pi extension and research lifecycle
+        run: |
+          npm ci
+          npm run check
+          npm test
+          python scripts/doctor.py

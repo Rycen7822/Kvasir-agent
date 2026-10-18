@@ -10,7 +10,7 @@ import re
 import sqlite3
 import uuid
 
-from delphi.mcp import check_fields, text, write_json
+from delphi.api import check_fields, text, write_json
 
 OPERATIONS = {"batch_prepare", "followup", "record_delivery", "message", "record_message", "recover_delivery"}
 TERMINAL = {"ended", "failed", "cancelled", "not_started"}
@@ -447,7 +447,7 @@ def execute(args: dict, payload: dict, invoke) -> dict:
             independent = args["workflow"] == "ponder_forge"
             if args["workflow"] == "idea_spark":
                 import importlib
-                adapter = importlib.import_module("delphi.idea-spark.mcp")
+                adapter = importlib.import_module("delphi.idea-spark.api")
                 independent = json.loads(adapter._room(args["room_id"])["metadata_json"]).get("workflow_mode", "open_discussion") != "open_discussion"
             if sender and independent and (sender.get("independent_locked") or receiver.get("independent_locked")
                     or sender["phase"] not in COLLABORATIVE or receiver["phase"] not in COLLABORATIVE):
@@ -499,7 +499,7 @@ def execute(args: dict, payload: dict, invoke) -> dict:
 
 
 def contracts(args: dict) -> dict:
-    from delphi.mcp import templates
+    from delphi.api import templates
     journal = Handoffs(args)
     directory = journal.directory / "contracts" / args["workflow"] / identifier(scope(args), "scope")
     return templates(directory, {

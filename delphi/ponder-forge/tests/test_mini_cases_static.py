@@ -50,7 +50,6 @@ def test_bundled_skill_is_cli_first_and_has_no_direct_tool_guidance():
 
     assert "cli.py" in text
     assert "submit-report --file" in text
-    assert "delegate_task" in text
     assert "--team-effort high" in text
     assert "complete" in text and "draft" in text
     assert "--partial --reason" in text

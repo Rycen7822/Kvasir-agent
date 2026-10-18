@@ -1,32 +1,30 @@
-# Migration from the earlier 24-tool interface
+# Pi native migration
 
-| Earlier responsibility | Current owner |
+Kvasir-agent now targets Pi only. The root `package.json` declares its thin extension and skills using the same package layout as metis-pi. Codex manifests, stdio server, MCP installer and generic retired dispatch scripts have been removed. Python remains an internal domain engine and maintenance CLI.
+
+| Previous entry | Current entry |
 | --- | --- |
-| Project/resume/checkpoint/context packing | `ka_research_status` plus native file reads and handoff notes |
-| Requirements, memory, literature, outlines, analysis documents | Native Codex file/research tools |
-| Environment registration and formal command bookkeeping | RunSpec/environment snapshot validated by `ka_experiment(action=run)` |
-| Trajectory, method results and experiment registration | Automatic per-run result and terminal event |
-| Claim/material checks | `ka_evidence(action=check)` over actual run evidence |
-| External results | `ka_evidence(action=import)`, always preserving unverified origin |
-| Stop/cancel | `ka_experiment(action=stop)` |
-| Profiles, hidden executor aliases and generic CLI handler calls | Removed from public execution |
-| Project creation and old state migration | Explicit human maintenance; see [ADMIN_CLI.md](ADMIN_CLI.md) |
+| Codex plugin | Pi project-local package; no Codex compatibility entry |
+| Four MCP tools | The same four names and file contracts as Pi native tools |
+| Codex `$kvasir-agent:...` skill names | Pi `/skill:NAME`, including the three Delphi skills |
+| Pi MCP installation | `scripts/install_pi.sh /absolute/project`, using native `pi install -l` |
+| Autonomous research/context packing | Explicit `/research` commands and a temporarily active `ka_research_step` |
+| Generic memory/context-pack services | Removed; research files and explicit indexes remain |
+| Init, migration, repair and reconcile | Explicit maintenance CLI outside automatic skill discovery |
 
-There are three evidence MCP tools plus one ka_delphi workflow tool, with one research skill and three Delphi entry skills. Old names fail closed, including schema lookup aliases. State v3 uses stable identity and explicit migration. Existing v2/quest data is never implicitly converted on a read or first evidence write. Scientific judgment, novelty analysis and prose review belong to the host parent; previous file-presence heuristics are not a scientific approval gate.
+No evidence/Delphi data migration is required for this transport change. Existing run identities, request keys, file snapshots and wrappers remain valid. The old `.kvasir/delphi/mcp/` ledger directory name is retained to preserve allocation/handoff identities; it is not an active protocol server. Do not delete it during an upgrade.
 
-General memory cleanup also removes the internal `ka_memory_search/read/list_recent/write` implementations and `ContextPackService`. There is no replacement memory switch or automatic memory injection. The retired runtime/vendor, auto controllers and old internal service APIs are removed from the package. Paper/idea documents, history, negative results and trajectory files remain accessible through ordinary files and the explicit research index, as are the three evidence tools. Existing files are not erased or automatically migrated.
+The project installer removes only the local `kvasir-agent` MCP registration; remove any old global registration explicitly. Uninstall the retired Codex plugin through its host manager. Open a new Pi process after installation. No global instructions are edited.
 
-## Migration from the five-tool interface
+## Earlier API consolidation
 
-| Previous call | Current call |
+| Earlier responsibility/call | Current owner |
 | --- | --- |
-| `ka_experiment_run` | `ka_experiment(action=run)`, with the same project, spec_path and idempotency_key |
-| `ka_experiment_stop` | `ka_experiment(action=stop)`, with the same project and run_id |
-| `ka_evidence_check` | `ka_evidence(action=check)`, with the same project and spec_path |
-| `ka_evidence_import` | `ka_evidence(action=import)`, passing the former manifest_path as spec_path |
+| Requirements, memory, literature, analysis and prose | Pi file/research tools and explicit research files |
+| `ka_experiment_run` / `ka_experiment_stop` | `ka_experiment(action=run|stop)` |
+| `ka_evidence_check` / `ka_evidence_import` | `ka_evidence(action=check|import)`; imports use `spec_path` |
+| Experiment identity/environment/config/seed/metric/artifacts | Existing RunSpec and automatic saved run/terminal records |
+| Delphi modes and coordination | One `ka_delphi`, complete-file handovers and actual native agent execution |
+| Project init and old v2/quest conversion | [Manual maintenance](ADMIN_CLI.md), never implicit |
 
-The previous names are not aliases and are no longer advertised or dispatched. Update clients and reload the MCP connection to discover the merged evidence catalog. This interface change requires no migration of existing runs, evidence files or project state. Already-running wrappers retain their recorded identities and retry behavior.
-
-## Delphi entrypoint
-
-ka_delphi adds one aggregated tool to the same server, giving four tools total. Existing Idea-Spark/Ponder CLI data and workflows remain usable. Gestalt-Work adds workflow=gestalt_work to the same tool with separate state, task claims and early publication; no existing data migration is required. The three entry skills prefer MCP; fallback CLI remains for maintenance and hosts without the connection. Open creates only the selected Delphi workflow and does not replace manual evidence-project init. See [MCP.md](MCP.md#delphi).
+Retired names are not aliases. Scientific judgment, novelty and interpretation remain the host's responsibility. Checks provide relevant evidence without a compulsory scientific approval gate. Existing historical data is not erased or automatically reinterpreted.

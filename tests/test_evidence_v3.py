@@ -10,8 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from kvasir_agent.mcp.server import handle_jsonrpc_message
-from kvasir_agent.mcp.tool_registry import call_tool, tools_list_payload
+from kvasir_agent.api import call_tool, tools_list_payload
 from kvasir_agent.services.evidence import EvidenceService
 from kvasir_agent.services.evidence_contracts import EvidenceError
 from kvasir_agent.services.explicit_migration import Migration
@@ -178,13 +177,12 @@ def test_process_status_and_evidence_are_separate(project, mode, expected):
 
 def test_connection_exit_does_not_prevent_completion(project):
     root, state, _ = project
-    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ka_experiment",
-               "arguments": {"project": str(root), "action": "run", "spec_path": "run.json", "idempotency_key": "disconnect"}}}
-    output = subprocess.run([sys.executable, str(ROOT / "scripts/ka_mcp.py")], input=json.dumps(request) + "\n",
+    request = {"name": "ka_experiment", "args": {"project": str(root), "action": "run", "spec_path": "run.json", "idempotency_key": "disconnect"}}
+    output = subprocess.run([sys.executable, str(ROOT / "scripts/ka_backend.py")], input=json.dumps(request) + "\n",
                             capture_output=True, text=True, timeout=10, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
-    result = json.loads(output.stdout)["result"]
-    assert set(result) == {"structuredContent", "content", "isError"}
-    run_id = result["structuredContent"]["run_id"]
+    result = json.loads(output.stdout)
+    assert result["ok"]
+    run_id = result["run_id"]
     assert finish(state, run_id)["evidence_status"] == "recorded"
 
 
@@ -284,7 +282,7 @@ def test_migration_resume_after_copy_interruption(tmp_path, monkeypatch):
     assert not state.path("migrations/pending.json").exists()
 
 
-def test_bounded_errors_and_invalid_rpc_arguments(tmp_path):
+def test_bounded_errors_and_invalid_tool_arguments(tmp_path):
     before = snapshot(tmp_path)
     cases = [
         ("ka_research_status", "x" * 100000),
@@ -304,11 +302,10 @@ def test_bounded_errors_and_invalid_rpc_arguments(tmp_path):
     for name, args in cases:
         if isinstance(args, dict):
             args = {"project": str(tmp_path), **args}
-        response = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                          "params": {"name": name, "arguments": args}})
+        response = call_tool(name, args)
         assert len(json.dumps(response)) < 1000
-        assert response["result"]["isError"], args
-        assert response["result"]["structuredContent"]["error_type"] == "invalid_arguments", args
+        assert not response["ok"], args
+        assert response["error_type"] == "invalid_arguments", args
     assert snapshot(tmp_path) == before
 
 

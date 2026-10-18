@@ -1,28 +1,32 @@
-# Kvasir-agent for Codex and Pi
+# Kvasir-agent for Pi
 
-[中文](README.zh-CN.md) · [Install](docs/INSTALL.md) · [Usage](docs/USAGE.md) · [MCP](docs/MCP.md)
+[中文](README.zh-CN.md) · [Install](docs/INSTALL.md) · [Usage](docs/USAGE.md) · [Tools](docs/TOOLS.md) · [Research loop](docs/RESEARCH_CYCLE.md)
 
-A compact research plugin: **four MCP tools in one server**, the research skill and three Delphi workflow skills, explicit project state and automatic experiment records. Codex/Pi handles planning, files, literature, code, native agents and research interpretation.
+A Pi-native research plugin: four ordinary domain tools, five optional skills, managed experiment records and an explicitly started sequential research loop. Pi owns the interactive agent; the plugin adds research methods and durable handovers, without a standalone harness or policy training.
 
 | Tool | Purpose |
 | --- | --- |
 | `ka_research_status` | Read bounded project/run state without writes |
-| `ka_experiment` | `action=run` starts a managed run; `action=stop` stops a recorded run and preserves terminal facts |
-| `ka_evidence` | `action=check` checks evidence and saves a report; `action=import` preserves external results and unverified origin |
-| `ka_delphi` | Idea-Spark modes, Ponder high/max and Gestalt-Work asynchronous cooperation: prepare native work, collect complete files and query state |
+| `ka_experiment` | Run/stop managed experiments with identity, environment, seeds, metrics, artifacts, timeout and cleanup |
+| `ka_evidence` | Check relevant evidence or import external results with unverified provenance |
+| `ka_delphi` | Idea-Spark's three modes, Ponder's complete high/max strategies and Gestalt-Work cooperation |
+| `ka_research_step` | Execute one fresh investigation or finish; inactive outside an explicitly started research cycle |
 
-Specifications are versioned files, loaded only as needed. Runs retain declared inputs, metrics, logs and request snapshots; a detached wrapper completes recording even after MCP disconnects. Ordinary research needs no hash identifiers or repeated byte checks. Research versions use automatic `v1`, `v2`, etc. and retain material copies. Execution, available evidence and scientific validity remain separate.
+`/research start [--rounds N --minutes N --launches N] GOAL` uses MIRA-inspired context reconstruction, one advisory read-only Critic and fresh Pi SDK execution. AI-Scientist-v3-inspired work orders separate completion, hypothesis support and improvement; preserve comparison conditions and negative results; and support limited confirmation or analysis of a fixed candidate. Actor/Critic use the selected model without training. The loop is separate from Delphi.
 
 ## Start
 
-Follow [installation](docs/INSTALL.md), then explicitly create project state using the [manual maintenance command](docs/ADMIN_CLI.md). Initialization has no MCP tool and its independent manual is outside automatic skill discovery. It does not generate AGENTS.md or Codex project notes.
+Follow [installation](docs/INSTALL.md), explicitly create project state through [manual maintenance](docs/ADMIN_CLI.md), then open Pi. Installation does not initialize research state or change global instructions. Init has no model tool and its manual stays outside automatic skill discovery.
 
-Read [file contracts](docs/EVIDENCE_SPECS.md) for a managed run, paired comparison or saved-version check. Use [research records](docs/RESEARCH_RECORDS.md) for papers, ideas, history and reviews. Old v2/quest state requires reviewed plan/apply migration; ordinary calls never create, migrate or repair state. The [migration table](docs/TOOL_MIGRATION.md) describes replacements for the earlier 24-tool API.
+Use `/skill:kvasir-agent` for experiments, `/skill:research-cycle` for the research method, and `/skill:delphi-idea-spark`, `/skill:delphi-ponder-forge` or `/skill:delphi-gestalt-work` for Delphi. Delphi uses the host's installed delegation facilities and collects complete files. Read [file contracts](docs/EVIDENCE_SPECS.md), [research records](docs/RESEARCH_RECORDS.md) and [migration notes](docs/TOOL_MIGRATION.md) when needed.
+
+Experiment wrappers continue recording after a calling request ends. Ordinary research does not require content hashes or repeated byte checks. Scientific validity stays distinct from process completion. The package layout follows [metis-pi](https://github.com/Rycen7822/metis-pi): root npm package, thin extension entry, TypeScript modules and optional skills; Python preserves the existing research/Delphi engine. Codex and MCP entrypoints are retired.
 
 ## Foundation and References
 
 
-This project is primarily a secondary development and Codex-oriented adaptation based on [DeepScientist](https://github.com/ResearAI/DeepScientist). The `Kvasir-agent` naming in this repository refers to this Codex plugin adaptation layer rather than a claim of an independent upstream origin.
+
+This project is primarily a secondary development and research plugin development based on [DeepScientist](https://github.com/ResearAI/DeepScientist). The `Kvasir-agent` naming in this repository refers to this plugin adaptation layer rather than a claim of an independent upstream origin.
 
 The design and implementation also reference or draw inspiration from:
 
@@ -33,3 +37,5 @@ The design and implementation also reference or draw inspiration from:
 - [AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2)
 - [AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory)
 - [ml-intern](https://github.com/huggingface/ml-intern)
+
+The research loop additionally references [MIRA](https://arxiv.org/abs/2610.02525) and [The Agentic Scientist / AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3). Their model-training and standalone orchestration machinery are not included.

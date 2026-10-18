@@ -98,7 +98,7 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
             "execution_owner": "native_host",
             "remaining_queued_tasks": max(0, len(queued) - len(selected)),
             "instruction": "Pass each assignment's full system_prompt and prompt together to the native host agent. "
-                "On Hermes, map prompt to delegate_task goal and system_prompt to context. "
+                "Use the actual delegation tool exposed by the Pi installation. "
                 "Reuse a host agent for serial follow-ups. Record actual launches with delegations --started, "
                 "then collect full replies and submit-report. Preparation alone is not a launch receipt; "
                 "do not redispatch a task already running on the host."}

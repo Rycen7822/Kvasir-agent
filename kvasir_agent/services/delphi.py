@@ -70,7 +70,7 @@ def call_delphi(args: dict) -> dict:
            "PYTHONPATH": str(root) + os.pathsep + os.environ.get("PYTHONPATH", ""),
            "PYTHONDONTWRITEBYTECODE": "1"}
     try:
-        proc = subprocess.run([sys.executable, "-m", "delphi.mcp"],
+        proc = subprocess.run([sys.executable, "-m", "delphi.api"],
                               input=json.dumps({**args, "project": str(project)}),
                               cwd=project, env=env, capture_output=True, text=True, timeout=60)
         if proc.returncode:

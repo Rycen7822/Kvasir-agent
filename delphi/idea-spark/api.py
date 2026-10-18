@@ -1,4 +1,4 @@
-"""Idea-Spark's file-first operations on the shared Delphi MCP entrypoint."""
+"""Idea-Spark file operations on the shared local Delphi API."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ import sqlite3
 from types import SimpleNamespace
 import uuid
 
-from delphi.mcp import check_fields, next_call, templates, text, worker_delivery, write_json
+from delphi.api import check_fields, next_call, templates, text, worker_delivery, write_json
 from .file_delivery import collect_files, prepare_file
 from .schemas import ARTIFACT_TYPES
 from .store import IdeaSparkStore
@@ -154,7 +154,7 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         policy.write_text((_REFERENCES / "modes" / MODE_REFERENCES[args["mode"]]).read_text(encoding="utf-8")
                           .replace("../roles/", str(_REFERENCES / "roles") + "/")
                           .replace("`idea_spark_gate_record`", "`ka_delphi(action=finish)`")
-                          + "\n\n# MCP operations\nUse ka_delphi with workflow=idea_spark. "
+                          + "\n\n# Pi tool operations\nUse ka_delphi with workflow=idea_spark. "
                           "Prepare complete files, launch/wait through native host tools, collect receipt_paths, "
                           "then update parent checkpoints. Finish uses the supplied mode-specific input template. "
                           "Open discussion's gate_record is performed by action=finish. "
