@@ -30,6 +30,10 @@ function restoreEnv(t: { after: (fn: () => void) => void }, name: string, value:
 }
 
 test("the package publishes deferred read-only research MCP registrations", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "kvasir-mcp-registration-"));
+  restoreEnv(t, "PI_CODING_AGENT_DIR", process.env.PI_CODING_AGENT_DIR);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  process.env.PI_CODING_AGENT_DIR = dir;
   restoreEnv(t, "HF_TOKEN", process.env.HF_TOKEN);
   restoreEnv(t, "ALPHAXIV_API_KEY", process.env.ALPHAXIV_API_KEY);
   delete process.env.HF_TOKEN;
@@ -40,6 +44,10 @@ test("the package publishes deferred read-only research MCP registrations", asyn
       registrations.push({ name, config });
     },
   } as unknown as ExtensionAPI;
+  const latest = () => registrations.at(-1)!.config;
+  const storeAlphaKey = (key: string) => writeFile(join(dir, "auth.json"), JSON.stringify({
+    alphaxiv: { type: "api_key", key },
+  }));
 
   huggingfaceMcp(pi);
   paperswithcodeMcp(pi);
@@ -59,12 +67,21 @@ test("the package publishes deferred read-only research MCP registrations", asyn
   const alphaExposure = byName.get(ALPHAXIV_MCP_NAME)?.toolExposure as Record<string, string>;
   for (const tool of ALPHAXIV_HIDDEN_TOOLS) assert.equal(alphaExposure[tool], "hidden");
 
+  await storeAlphaKey("  stored-alpha-key  ");
+  alphaxivMcp(pi);
+  assert.deepEqual(latest().headers, { Authorization: "Bearer stored-alpha-key" });
+
   process.env.HF_TOKEN = "  test-token  ";
   huggingfaceMcp(pi);
-  assert.deepEqual(registrations[3].config.headers, { Authorization: "Bearer test-token" });
+  assert.deepEqual(latest().headers, { Authorization: "Bearer test-token" });
   process.env.ALPHAXIV_API_KEY = "  alpha-key  ";
   alphaxivMcp(pi);
-  assert.deepEqual(registrations[4].config.headers, { Authorization: "Bearer alpha-key" });
+  assert.deepEqual(latest().headers, { Authorization: "Bearer alpha-key" });
+
+  delete process.env.ALPHAXIV_API_KEY;
+  await storeAlphaKey("!printf should-not-be-sent");
+  alphaxivMcp(pi);
+  assert.equal(latest().headers, undefined);
 
   const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   assert.ok(manifest.pi.extensions.includes("./mcp/huggingface.ts"));

@@ -28,7 +28,15 @@ The package also registers `https://paperswithcode.co/mcp` as `paperswithcode` w
 
 ## alphaXiv MCP
 
-The package registers `https://api.alphaxiv.org/mcp/v1` as `alphaxiv`. Unlike the other research servers, alphaXiv requires authentication. Set `ALPHAXIV_API_KEY` before starting Pi for headless or SDK worker use, or use the client's interactive OAuth flow. KV does not write the key to disk. Only the documented read-only research, researcher, library and notes tools are exposed through deferred discovery; follow, library mutation, metadata editing, upload and publishing tools stay hidden by default. Package updates and user `mcp.json` overrides follow the same lifecycle as the other MCP registrations.
+The package registers `https://api.alphaxiv.org/mcp/v1` as `alphaxiv`. Unlike the other research servers, alphaXiv requires authentication. Set `ALPHAXIV_API_KEY` before starting Pi for headless or SDK worker use, or use the client's interactive OAuth flow. You can instead merge a literal key into `~/.pi/agent/auth.json`; the environment variable takes precedence:
+
+```json
+{
+  "alphaxiv": { "type": "api_key", "key": "<your-key>" }
+}
+```
+
+Keep this file private and do not commit it. KV reads but never writes the key. Only the documented read-only research, researcher, library and notes tools are exposed through deferred discovery; follow, library mutation, metadata editing, upload and publishing tools stay hidden by default. Package updates and user `mcp.json` overrides follow the same lifecycle as the other MCP registrations.
 
 ## Project creation and old installations
 
