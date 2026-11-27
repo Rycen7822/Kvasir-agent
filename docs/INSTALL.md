@@ -16,6 +16,12 @@ The installer uses `pi install -l --approve` (trusting project-local files for t
 
 Open a new Pi process after installation or update. Four domain tools are available normally; the research decision tool is inactive until `/research start`. Use `/skill:kvasir-agent`, `/skill:research-cycle`, `/skill:delphi-idea-spark`, `/skill:delphi-ponder-forge` or `/skill:delphi-gestalt-work` as needed. Delphi uses the native delegation capability installed in the host; this package does not install another agent harness.
 
+## Hugging Face MCP
+
+The package registers the official `https://huggingface.co/mcp?bouquet=files` server with deferred exposure. Metis/Pi supplies MCP, `tool_search` and `codemode` in the main session; research executors load the same registration explicitly while critics remain read-only. The `files` preset supports anonymous public reads with rate limits. Set `HF_TOKEN` in the environment before starting Pi for authenticated Hub reads; KV does not write the token to disk or start a local server.
+
+The registration is shipped as `mcp/huggingface.ts`, so normal package installation and `pi update --extensions` update it together with KV. For a project-local installation, run `pi update --extensions --approve` so Pi includes the trusted local package. Open a new Pi process after updating. No install script edits `mcp.json` or OAuth credentials. A user or project `mcp.json` entry named `huggingface` takes precedence, allowing an explicit OAuth or tool-selection policy without being overwritten by KV updates.
+
 ## Project creation and old installations
 
 Installation creates no evidence project, starts no research, and adds no AGENTS.md or global prompt. Create evidence state explicitly using the [manual command](ADMIN_CLI.md), then use `/research start` if a bounded research loop is desired. Delphi's explicit open operation can create its own separate workflow ledger.

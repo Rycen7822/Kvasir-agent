@@ -1,6 +1,10 @@
 import { readFile } from "node:fs/promises";
-import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+  createAgentSession, createCodemodeExtension, createMcpExtension, createToolSearchExtension,
+  DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import huggingfaceMcp from "../../mcp/huggingface.ts";
 import { Backend, domainTools, type RunTracker } from "../backend.ts";
 
 export interface WorkerResult { text: string; evidence: string; sessionFile?: string; usage: { input: number; output: number } }
@@ -18,6 +22,12 @@ export function sdkWorker(backend: Backend): Worker {
       cwd: options.project, agentDir: getAgentDir(), systemPrompt,
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
       noContextFiles: role === "critic",
+      extensionFactories: role === "executor" ? [
+        { name: "codemode", factory: createCodemodeExtension({ models: false }) },
+        { name: "tool-search", factory: createToolSearchExtension() },
+        { name: "mcp", factory: createMcpExtension() },
+        { name: "kvasir-huggingface-mcp", factory: huggingfaceMcp },
+      ] : [],
     });
     await loader.reload();
     const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false });
@@ -34,12 +44,16 @@ export function sdkWorker(backend: Backend): Worker {
       const key = await options.ctx.modelRegistry.getApiKeyForProvider(options.ctx.model.provider);
       if (key) await modelRuntime.setRuntimeApiKey(options.ctx.model.provider, key, { signal: options.signal });
     }
+    const executorTools = role === "executor" ? domainTools(backend, options.tracker) : [];
     const { session } = await createAgentSession({
       cwd: options.project, model: options.ctx.model, modelRuntime,
       thinkingLevel: options.ctx.thinkingLevel, resourceLoader: loader,
       sessionManager: options.sessionDir ? SessionManager.create(options.project, options.sessionDir) : SessionManager.inMemory(options.project),
-      tools: role === "critic" ? ["read", "grep", "find", "ls"] : ["read", "bash", "edit", "write", ...domainTools(backend).map(tool => tool.name)],
-      customTools: role === "executor" ? domainTools(backend, options.tracker) : [],
+      tools: role === "critic" ? ["read", "grep", "find", "ls"] : [
+        "read", "bash", "edit", "write", "codemode", "tool_search", "mcp__huggingface__*",
+        ...executorTools.map(tool => tool.name),
+      ],
+      customTools: executorTools,
     });
     let evidence = "";
     const calls = new Map<string, string>();
@@ -57,6 +71,7 @@ export function sdkWorker(backend: Backend): Worker {
     options.signal.addEventListener("abort", abort, { once: true });
     try {
       if (options.signal.aborted) throw new Error("Research cancelled");
+      await session.bindExtensions({});
       await session.prompt(prompt);
       if (options.signal.aborted || interrupted) throw new Error("Research cancelled or timed out");
       const last = session.messages.findLast(message => message.role === "assistant");
@@ -73,7 +88,9 @@ export function sdkWorker(backend: Backend): Worker {
     } catch (error) {
       throw Object.assign(error instanceof Error ? error : new Error(String(error)), { partialText: session.getLastAssistantText() || "" });
     } finally {
-      clearTimeout(timeout); options.signal.removeEventListener("abort", abort); unsubscribe(); session.dispose();
+      clearTimeout(timeout); options.signal.removeEventListener("abort", abort); unsubscribe();
+      try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
+      finally { session.dispose(); }
     }
   };
 }

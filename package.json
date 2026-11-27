@@ -12,7 +12,8 @@
   },
   "pi": {
     "extensions": [
-      "./extensions/kvasir.ts"
+      "./extensions/kvasir.ts",
+      "./mcp/huggingface.ts"
     ],
     "skills": [
       "./skills"
@@ -20,6 +21,7 @@
   },
   "files": [
     "extensions",
+    "mcp",
     "src",
     "resources",
     "policies",
