@@ -6,6 +6,11 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import alphaxivMcp, {
+  ALPHAXIV_MCP_NAME,
+  ALPHAXIV_MCP_URL,
+  ALPHAXIV_HIDDEN_TOOLS,
+} from "../mcp/alphaxiv.ts";
 import huggingfaceMcp, {
   HUGGINGFACE_MCP_NAME,
   HUGGINGFACE_MCP_URL,
@@ -26,7 +31,9 @@ function restoreEnv(t: { after: (fn: () => void) => void }, name: string, value:
 
 test("the package publishes deferred read-only research MCP registrations", async t => {
   restoreEnv(t, "HF_TOKEN", process.env.HF_TOKEN);
+  restoreEnv(t, "ALPHAXIV_API_KEY", process.env.ALPHAXIV_API_KEY);
   delete process.env.HF_TOKEN;
+  delete process.env.ALPHAXIV_API_KEY;
   const registrations: Array<{ name: string; config: Record<string, unknown> }> = [];
   const pi = {
     registerMcpServer(name: string, config: Record<string, unknown>) {
@@ -36,7 +43,8 @@ test("the package publishes deferred read-only research MCP registrations", asyn
 
   huggingfaceMcp(pi);
   paperswithcodeMcp(pi);
-  assert.equal(registrations.length, 2);
+  alphaxivMcp(pi);
+  assert.equal(registrations.length, 3);
   const byName = new Map(registrations.map(registration => [registration.name, registration.config]));
   assert.equal(byName.get(HUGGINGFACE_MCP_NAME)?.url, HUGGINGFACE_MCP_URL);
   assert.match(HUGGINGFACE_MCP_URL, /[?&]bouquet=files(?:&|$)/);
@@ -45,14 +53,23 @@ test("the package publishes deferred read-only research MCP registrations", asyn
   assert.equal(byName.get(PAPERSWITHCODE_MCP_NAME)?.url, PAPERSWITHCODE_MCP_URL);
   assert.equal(byName.get(PAPERSWITHCODE_MCP_NAME)?.exposure, "deferred");
   assert.equal(byName.get(PAPERSWITHCODE_MCP_NAME)?.headers, undefined);
+  assert.equal(byName.get(ALPHAXIV_MCP_NAME)?.url, ALPHAXIV_MCP_URL);
+  assert.equal(byName.get(ALPHAXIV_MCP_NAME)?.exposure, "deferred");
+  assert.equal(byName.get(ALPHAXIV_MCP_NAME)?.headers, undefined);
+  const alphaExposure = byName.get(ALPHAXIV_MCP_NAME)?.toolExposure as Record<string, string>;
+  for (const tool of ALPHAXIV_HIDDEN_TOOLS) assert.equal(alphaExposure[tool], "hidden");
 
   process.env.HF_TOKEN = "  test-token  ";
   huggingfaceMcp(pi);
-  assert.deepEqual(registrations[2].config.headers, { Authorization: "Bearer test-token" });
+  assert.deepEqual(registrations[3].config.headers, { Authorization: "Bearer test-token" });
+  process.env.ALPHAXIV_API_KEY = "  alpha-key  ";
+  alphaxivMcp(pi);
+  assert.deepEqual(registrations[4].config.headers, { Authorization: "Bearer alpha-key" });
 
   const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   assert.ok(manifest.pi.extensions.includes("./mcp/huggingface.ts"));
   assert.ok(manifest.pi.extensions.includes("./mcp/paperswithcode.ts"));
+  assert.ok(manifest.pi.extensions.includes("./mcp/alphaxiv.ts"));
   assert.ok(manifest.files.includes("mcp"));
 });
 
@@ -60,9 +77,11 @@ test("executor discovers and calls research MCP servers through codemode and too
   const dir = await mkdtemp(join(tmpdir(), "kvasir-research-mcp-"));
   restoreEnv(t, "PI_CODING_AGENT_DIR", process.env.PI_CODING_AGENT_DIR);
   restoreEnv(t, "HF_TOKEN", process.env.HF_TOKEN);
+  restoreEnv(t, "ALPHAXIV_API_KEY", process.env.ALPHAXIV_API_KEY);
   t.after(() => rm(dir, { recursive: true, force: true }));
   process.env.PI_CODING_AGENT_DIR = dir;
   delete process.env.HF_TOKEN;
+  delete process.env.ALPHAXIV_API_KEY;
 
   const log = join(dir, "calls.log");
   const fixture = fileURLToPath(new URL("fixtures/research-mcp.mjs", import.meta.url));
@@ -72,7 +91,7 @@ test("executor discovers and calls research MCP servers through codemode and too
     env: { KVASIR_TEST_MCP_LOG: log },
     exposure: "deferred",
   };
-  const serverNames = [HUGGINGFACE_MCP_NAME, PAPERSWITHCODE_MCP_NAME];
+  const serverNames = [ALPHAXIV_MCP_NAME, HUGGINGFACE_MCP_NAME, PAPERSWITHCODE_MCP_NAME];
   await writeFile(join(dir, "mcp.json"), JSON.stringify({
     mcpServers: Object.fromEntries(serverNames.map(name => [name, server])),
   }));
@@ -90,15 +109,15 @@ test("executor discovers and calls research MCP servers through codemode and too
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
   const code =
-    'const found=await searchTools("echo",{limit:2});' +
-    'for(const name of ["mcp__huggingface__echo","mcp__paperswithcode__echo"]){' +
-    'if(!found.some(tool=>tool.name===name))throw new Error("codemode discovery failed: "+name);}' +
-    'const hf=await tools.mcp__huggingface__echo({value:"huggingface-codemode"});' +
-    'const pwc=await tools.mcp__paperswithcode__echo({value:"paperswithcode-codemode"});' +
-    'text(hf.structuredContent.value);text(pwc.structuredContent.value);';
+    `const servers=${JSON.stringify(serverNames)};` +
+    'const found=await searchTools("echo",{limit:servers.length});' +
+    'for(const server of servers){const name=`mcp__${server}__echo`;' +
+    'if(!found.some(tool=>tool.name===name))throw new Error("codemode discovery failed: "+name);' +
+    'const result=await tools[name]({value:`${server}-codemode`});' +
+    'text(result.structuredContent.value);}';
   const calls: AssistantMessage["content"][] = [
     [{ type: "toolCall", id: "codemode-call", name: "codemode", arguments: { code } }],
-    [{ type: "toolCall", id: "search-call", name: "tool_search", arguments: { query: "echo", limit: 2 } }],
+    [{ type: "toolCall", id: "search-call", name: "tool_search", arguments: { query: "echo", limit: serverNames.length } }],
     serverNames.map(name => ({
       type: "toolCall" as const,
       id: `${name}-direct`,

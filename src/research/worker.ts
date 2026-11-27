@@ -4,6 +4,7 @@ import {
   DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import alphaxivMcp from "../../mcp/alphaxiv.ts";
 import huggingfaceMcp from "../../mcp/huggingface.ts";
 import paperswithcodeMcp from "../../mcp/paperswithcode.ts";
 import { Backend, domainTools, type RunTracker } from "../backend.ts";
@@ -27,6 +28,7 @@ export function sdkWorker(backend: Backend): Worker {
         { name: "codemode", factory: createCodemodeExtension({ models: false }) },
         { name: "tool-search", factory: createToolSearchExtension() },
         { name: "mcp", factory: createMcpExtension() },
+        { name: "kvasir-alphaxiv-mcp", factory: alphaxivMcp },
         { name: "kvasir-huggingface-mcp", factory: huggingfaceMcp },
         { name: "kvasir-paperswithcode-mcp", factory: paperswithcodeMcp },
       ] : [],
@@ -53,7 +55,7 @@ export function sdkWorker(backend: Backend): Worker {
       sessionManager: options.sessionDir ? SessionManager.create(options.project, options.sessionDir) : SessionManager.inMemory(options.project),
       tools: role === "critic" ? ["read", "grep", "find", "ls"] : [
         "read", "bash", "edit", "write", "codemode", "tool_search",
-        "mcp__huggingface__*", "mcp__paperswithcode__*",
+        "mcp__alphaxiv__*", "mcp__huggingface__*", "mcp__paperswithcode__*",
         ...executorTools.map(tool => tool.name),
       ],
       customTools: executorTools,

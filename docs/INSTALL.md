@@ -26,6 +26,10 @@ The registration is shipped as `mcp/huggingface.ts`, so normal package installat
 
 The package also registers `https://paperswithcode.co/mcp` as `paperswithcode` with deferred exposure. It provides anonymous read-only access to papers, implementations, tasks, methods, conferences, organizations, frameworks and benchmarks; no token is required. It follows the same package install/update lifecycle and main-session/executor discovery model as Hugging Face, while critics remain read-only.
 
+## alphaXiv MCP
+
+The package registers `https://api.alphaxiv.org/mcp/v1` as `alphaxiv`. Unlike the other research servers, alphaXiv requires authentication. Set `ALPHAXIV_API_KEY` before starting Pi for headless or SDK worker use, or use the client's interactive OAuth flow. KV does not write the key to disk. Only the documented read-only research, researcher, library and notes tools are exposed through deferred discovery; follow, library mutation, metadata editing, upload and publishing tools stay hidden by default. Package updates and user `mcp.json` overrides follow the same lifecycle as the other MCP registrations.
+
 ## Project creation and old installations
 
 Installation creates no evidence project, starts no research, and adds no AGENTS.md or global prompt. Create evidence state explicitly using the [manual command](ADMIN_CLI.md), then use `/research start` if a bounded research loop is desired. Delphi's explicit open operation can create its own separate workflow ledger.

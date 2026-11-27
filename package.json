@@ -14,7 +14,8 @@
     "extensions": [
       "./extensions/kvasir.ts",
       "./mcp/huggingface.ts",
-      "./mcp/paperswithcode.ts"
+      "./mcp/paperswithcode.ts",
+      "./mcp/alphaxiv.ts"
     ],
     "skills": [
       "./skills"
