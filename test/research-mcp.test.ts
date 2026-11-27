@@ -10,6 +10,10 @@ import huggingfaceMcp, {
   HUGGINGFACE_MCP_NAME,
   HUGGINGFACE_MCP_URL,
 } from "../mcp/huggingface.ts";
+import paperswithcodeMcp, {
+  PAPERSWITHCODE_MCP_NAME,
+  PAPERSWITHCODE_MCP_URL,
+} from "../mcp/paperswithcode.ts";
 import { Backend } from "../src/backend.ts";
 import { sdkWorker } from "../src/research/worker.ts";
 
@@ -20,7 +24,7 @@ function restoreEnv(t: { after: (fn: () => void) => void }, name: string, value:
   });
 }
 
-test("the package publishes a deferred read-only Hugging Face registration", async t => {
+test("the package publishes deferred read-only research MCP registrations", async t => {
   restoreEnv(t, "HF_TOKEN", process.env.HF_TOKEN);
   delete process.env.HF_TOKEN;
   const registrations: Array<{ name: string; config: Record<string, unknown> }> = [];
@@ -31,24 +35,29 @@ test("the package publishes a deferred read-only Hugging Face registration", asy
   } as unknown as ExtensionAPI;
 
   huggingfaceMcp(pi);
-  assert.equal(registrations.length, 1);
-  assert.equal(registrations[0].name, HUGGINGFACE_MCP_NAME);
-  assert.equal(registrations[0].config.url, HUGGINGFACE_MCP_URL);
+  paperswithcodeMcp(pi);
+  assert.equal(registrations.length, 2);
+  const byName = new Map(registrations.map(registration => [registration.name, registration.config]));
+  assert.equal(byName.get(HUGGINGFACE_MCP_NAME)?.url, HUGGINGFACE_MCP_URL);
   assert.match(HUGGINGFACE_MCP_URL, /[?&]bouquet=files(?:&|$)/);
-  assert.equal(registrations[0].config.exposure, "deferred");
-  assert.equal(registrations[0].config.headers, undefined);
+  assert.equal(byName.get(HUGGINGFACE_MCP_NAME)?.exposure, "deferred");
+  assert.equal(byName.get(HUGGINGFACE_MCP_NAME)?.headers, undefined);
+  assert.equal(byName.get(PAPERSWITHCODE_MCP_NAME)?.url, PAPERSWITHCODE_MCP_URL);
+  assert.equal(byName.get(PAPERSWITHCODE_MCP_NAME)?.exposure, "deferred");
+  assert.equal(byName.get(PAPERSWITHCODE_MCP_NAME)?.headers, undefined);
 
   process.env.HF_TOKEN = "  test-token  ";
   huggingfaceMcp(pi);
-  assert.deepEqual(registrations[1].config.headers, { Authorization: "Bearer test-token" });
+  assert.deepEqual(registrations[2].config.headers, { Authorization: "Bearer test-token" });
 
   const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   assert.ok(manifest.pi.extensions.includes("./mcp/huggingface.ts"));
+  assert.ok(manifest.pi.extensions.includes("./mcp/paperswithcode.ts"));
   assert.ok(manifest.files.includes("mcp"));
 });
 
-test("executor discovers and calls Hugging Face through codemode and tool_search", { timeout: 20_000 }, async t => {
-  const dir = await mkdtemp(join(tmpdir(), "kvasir-hf-mcp-"));
+test("executor discovers and calls research MCP servers through codemode and tool_search", { timeout: 20_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "kvasir-research-mcp-"));
   restoreEnv(t, "PI_CODING_AGENT_DIR", process.env.PI_CODING_AGENT_DIR);
   restoreEnv(t, "HF_TOKEN", process.env.HF_TOKEN);
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -56,15 +65,17 @@ test("executor discovers and calls Hugging Face through codemode and tool_search
   delete process.env.HF_TOKEN;
 
   const log = join(dir, "calls.log");
-  const fixture = fileURLToPath(new URL("fixtures/hf-mcp.mjs", import.meta.url));
-  await writeFile(join(dir, "mcp.json"), JSON.stringify({ mcpServers: {
-    huggingface: {
-      command: process.execPath,
-      args: [fixture],
-      env: { KVASIR_TEST_MCP_LOG: log },
-      exposure: "deferred",
-    },
-  } }));
+  const fixture = fileURLToPath(new URL("fixtures/research-mcp.mjs", import.meta.url));
+  const server = {
+    command: process.execPath,
+    args: [fixture],
+    env: { KVASIR_TEST_MCP_LOG: log },
+    exposure: "deferred",
+  };
+  const serverNames = [HUGGINGFACE_MCP_NAME, PAPERSWITHCODE_MCP_NAME];
+  await writeFile(join(dir, "mcp.json"), JSON.stringify({
+    mcpServers: Object.fromEntries(serverNames.map(name => [name, server])),
+  }));
 
   const model = {
     id: "mcp-proof",
@@ -79,14 +90,21 @@ test("executor discovers and calls Hugging Face through codemode and tool_search
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
   const code =
-    'const found=await searchTools("echo",{limit:1});' +
-    'if(!found.some(tool=>tool.name==="mcp__huggingface__echo"))throw new Error("codemode discovery failed");' +
-    'const result=await tools.mcp__huggingface__echo({value:"codemode"});' +
-    'text(result.structuredContent.value);';
+    'const found=await searchTools("echo",{limit:2});' +
+    'for(const name of ["mcp__huggingface__echo","mcp__paperswithcode__echo"]){' +
+    'if(!found.some(tool=>tool.name===name))throw new Error("codemode discovery failed: "+name);}' +
+    'const hf=await tools.mcp__huggingface__echo({value:"huggingface-codemode"});' +
+    'const pwc=await tools.mcp__paperswithcode__echo({value:"paperswithcode-codemode"});' +
+    'text(hf.structuredContent.value);text(pwc.structuredContent.value);';
   const calls: AssistantMessage["content"][] = [
     [{ type: "toolCall", id: "codemode-call", name: "codemode", arguments: { code } }],
-    [{ type: "toolCall", id: "search-call", name: "tool_search", arguments: { query: "echo", limit: 1 } }],
-    [{ type: "toolCall", id: "direct-call", name: "mcp__huggingface__echo", arguments: { value: "tool_search" } }],
+    [{ type: "toolCall", id: "search-call", name: "tool_search", arguments: { query: "echo", limit: 2 } }],
+    serverNames.map(name => ({
+      type: "toolCall" as const,
+      id: `${name}-direct`,
+      name: `mcp__${name}__echo`,
+      arguments: { value: `${name}-tool-search` },
+    })),
   ];
   let turn = 0;
   const provider = {
@@ -141,5 +159,7 @@ test("executor discovers and calls Hugging Face through codemode and tool_search
 
   assert.equal(result.text, "Done");
   assert.equal(turn, 4);
-  assert.deepEqual(await readFile(log, "utf8"), "codemode\ntool_search\n");
+  const observed = (await readFile(log, "utf8")).trim().split("\n").sort();
+  const expected = serverNames.flatMap(name => [`${name}-codemode`, `${name}-tool-search`]).sort();
+  assert.deepEqual(observed, expected);
 });

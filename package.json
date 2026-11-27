@@ -13,7 +13,8 @@
   "pi": {
     "extensions": [
       "./extensions/kvasir.ts",
-      "./mcp/huggingface.ts"
+      "./mcp/huggingface.ts",
+      "./mcp/paperswithcode.ts"
     ],
     "skills": [
       "./skills"

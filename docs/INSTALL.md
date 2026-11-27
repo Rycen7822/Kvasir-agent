@@ -22,6 +22,10 @@ The package registers the official `https://huggingface.co/mcp?bouquet=files` se
 
 The registration is shipped as `mcp/huggingface.ts`, so normal package installation and `pi update --extensions` update it together with KV. For a project-local installation, run `pi update --extensions --approve` so Pi includes the trusted local package. Open a new Pi process after updating. No install script edits `mcp.json` or OAuth credentials. A user or project `mcp.json` entry named `huggingface` takes precedence, allowing an explicit OAuth or tool-selection policy without being overwritten by KV updates.
 
+## Papers with Code MCP
+
+The package also registers `https://paperswithcode.co/mcp` as `paperswithcode` with deferred exposure. It provides anonymous read-only access to papers, implementations, tasks, methods, conferences, organizations, frameworks and benchmarks; no token is required. It follows the same package install/update lifecycle and main-session/executor discovery model as Hugging Face, while critics remain read-only.
+
 ## Project creation and old installations
 
 Installation creates no evidence project, starts no research, and adds no AGENTS.md or global prompt. Create evidence state explicitly using the [manual command](ADMIN_CLI.md), then use `/research start` if a bounded research loop is desired. Delphi's explicit open operation can create its own separate workflow ledger.

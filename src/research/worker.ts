@@ -5,6 +5,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import huggingfaceMcp from "../../mcp/huggingface.ts";
+import paperswithcodeMcp from "../../mcp/paperswithcode.ts";
 import { Backend, domainTools, type RunTracker } from "../backend.ts";
 
 export interface WorkerResult { text: string; evidence: string; sessionFile?: string; usage: { input: number; output: number } }
@@ -27,6 +28,7 @@ export function sdkWorker(backend: Backend): Worker {
         { name: "tool-search", factory: createToolSearchExtension() },
         { name: "mcp", factory: createMcpExtension() },
         { name: "kvasir-huggingface-mcp", factory: huggingfaceMcp },
+        { name: "kvasir-paperswithcode-mcp", factory: paperswithcodeMcp },
       ] : [],
     });
     await loader.reload();
@@ -50,7 +52,8 @@ export function sdkWorker(backend: Backend): Worker {
       thinkingLevel: options.ctx.thinkingLevel, resourceLoader: loader,
       sessionManager: options.sessionDir ? SessionManager.create(options.project, options.sessionDir) : SessionManager.inMemory(options.project),
       tools: role === "critic" ? ["read", "grep", "find", "ls"] : [
-        "read", "bash", "edit", "write", "codemode", "tool_search", "mcp__huggingface__*",
+        "read", "bash", "edit", "write", "codemode", "tool_search",
+        "mcp__huggingface__*", "mcp__paperswithcode__*",
         ...executorTools.map(tool => tool.name),
       ],
       customTools: executorTools,
