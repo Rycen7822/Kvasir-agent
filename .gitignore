@@ -50,4 +50,7 @@ Thumbs.db
 
 CODEX_STATE.md
 .work/
+
+# Local reference projects
+/references/
 node_modules/
