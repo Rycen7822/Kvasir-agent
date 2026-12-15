@@ -43,6 +43,9 @@ ARTIFACT_TYPES = {
     "OpenNeed",
     "RegimeTransition",
     "MetaReview",
+    "ObjectionValidation",
+    "FeedbackAudit",
+    "ProposalAudit",
 }
 
 ARTIFACT_STATUSES = {"proposed", "accepted", "rejected", "superseded", "retracted", "stale"}
@@ -64,4 +67,7 @@ RELATIONS = {
     "introduced_by_transition",
     "transported_from_prior_schema",
     "decomposes",
+    "validates",
+    "audits",
+    "aliases",
 }

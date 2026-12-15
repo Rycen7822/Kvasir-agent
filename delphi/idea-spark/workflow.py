@@ -21,6 +21,18 @@ MODE_REFERENCES = {
 }
 WORKFLOW_MODES = tuple(MODE_REFERENCES)
 TERMINAL_STATUSES = {"gated", "completed", "stopped"}
+TERMINATION_REASONS = (
+    "all_scopes_reviewed",
+    "audited_rejection",
+    "budget_exhausted",
+    "review_inconclusive",
+    "execution_incomplete",
+)
+_CANDIDATE_TIER_KEYS = (
+    "selected_candidate_artifact_ids",
+    "uncertain_candidate_artifact_ids",
+    "eliminated_candidate_artifact_ids",
+)
 
 
 def workflow_mode(metadata: dict[str, Any]) -> str:
@@ -71,11 +83,15 @@ def save_checkpoint(room_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         if key in payload:
             raise ValueError(f"{key} cannot be changed here; pass checkpoint fields directly")
     patch = {key: value for key, value in payload.items() if key != "status"}
-    for key in ("phase", "next_action", "candidate_label", "stop_reason"):
+    for key in ("phase", "next_action", "candidate_label", "stop_reason", "termination_reason"):
         value = patch.get(key)
         if value is not None and not isinstance(value, str):
             raise ValueError(f"{key} must be a string or null")
-    for key in ("next_inputs", "pending_receipts", "selected_candidate_artifact_ids"):
+    if patch.get("termination_reason") is not None and patch["termination_reason"] not in TERMINATION_REASONS:
+        raise ValueError(f"termination_reason must be one of: {', '.join(TERMINATION_REASONS)}")
+    if "coverage_complete" in patch and patch["coverage_complete"] is not None and type(patch["coverage_complete"]) is not bool:
+        raise ValueError("coverage_complete must be a boolean or null")
+    for key in ("next_inputs", "pending_receipts", "audit_blocked_artifact_ids", *_CANDIDATE_TIER_KEYS):
         if key in patch and (
             not isinstance(patch[key], list)
             or any(not isinstance(value, str) or not value.strip() for value in patch[key])
@@ -118,10 +134,21 @@ def save_checkpoint(room_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             ):
                 if state.get(key) is not None:
                     _artifact(conn, room_id, state[key], artifact_type)
-            for artifact_id in state.get("next_inputs", []):
-                _artifact(conn, room_id, artifact_id)
-            selected = [_artifact(conn, room_id, artifact_id, "IdeaCard")
-                        for artifact_id in state.get("selected_candidate_artifact_ids", [])]
+            for key in ("next_inputs", "audit_blocked_artifact_ids"):
+                for artifact_id in state.get(key, []):
+                    _artifact(conn, room_id, artifact_id)
+            seen_tiers: dict[str, str] = {}
+            selected = []
+            for key in _CANDIDATE_TIER_KEYS:
+                rows = [_artifact(conn, room_id, artifact_id, "IdeaCard") for artifact_id in state.get(key, [])]
+                if key == "selected_candidate_artifact_ids":
+                    selected = rows
+                for artifact_id in state.get(key, []):
+                    if artifact_id in seen_tiers and seen_tiers[artifact_id] != key:
+                        raise ValueError(
+                            f"candidate IdeaCard cannot appear in both {seen_tiers[artifact_id]} and {key}: {artifact_id}"
+                        )
+                    seen_tiers[artifact_id] = key
             if status == "completed":
                 final_type = "IdeaPortfolio" if mode == BREADTH_EXPLORATION else "ResearchProposal"
                 if not state.get("final_artifact_id"):

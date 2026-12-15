@@ -7,6 +7,7 @@ Below, `idea-spark` abbreviates `python3 /absolute/plugin/root/delphi/cli.py --s
 ## 1. Mode & Ownership
 
 - Create the room with `workflow_mode` (`open_discussion` *(default/legacy)* | `deep_exploration` | `breadth_exploration`) and load ONLY the matching doc: [open-discussion.md](modes/open-discussion.md), [deep-exploration.md](modes/deep-exploration.md), or [breadth-exploration.md](modes/breadth-exploration.md).
+- For high-stakes criticism, rejection, or proposal verification, apply [verification-policy.md](verification-policy.md).
 - Native host owns launches, follow-ups, waits, and cancellation; parent owns scientific decisions, checkpoints, and collection.
 
 ## 2. Parent Phase Loop
@@ -26,7 +27,14 @@ Below, `idea-spark` abbreviates `python3 /absolute/plugin/root/delphi/cli.py --s
    ```sh
    idea-spark files collect /absolute/receipt-a.json /absolute/receipt-b.json
    ```
-6. `[DECIDE]` **Inspect & update**: Read complete files, optionally call `idea_spark_artifact_link` (`evolves_from`, `cites`, `critiques`), `idea_spark_message_post`, `idea_spark_need_create`, or `idea_spark_need_update` when useful (do not claim-split every sentence), update `workflow checkpoint`, and continue or finish.
+6. `[DECIDE]` **Inspect & update**: Read complete files, optionally call `idea_spark_artifact_link` (`evolves_from`, `cites`, `critiques`, `validates`, `audits`, `aliases`), `idea_spark_message_post`, `idea_spark_need_create`, or `idea_spark_need_update` when useful (do not claim-split every sentence), update `workflow checkpoint` (including `coverage_complete`, `termination_reason`, and `audit_blocked_artifact_ids` when applicable), and continue or finish.
+
+## 2.5 Priority Order, On-Demand Audit & Audited Early-Stop
+
+- **Scheduling priority**: Drain downstream verification before spawning more open-ended proposals — **`FeedbackAudit` (0) > `ObjectionValidation` (1) > Audited Deduplication (`aliases`) (2) > New Proposals / Ideation (3)**.
+- **On-demand verification trigger**: Do NOT run full 3-stage audit on every rough draft. Dispatch [Objection Validator](roles/objection-validator.md) → [Feedback Auditor](roles/feedback-auditor.md) before: (a) rejecting/abandoning a candidate route or eliminating a shortlisted breadth card, (b) a core-mechanism/scope revision, (c) Step 6.5 [Proposal Auditor](roles/proposal-auditor.md) before `deep_exploration` completion, or (d) blocking objections driving an `open_discussion` gate.
+- **Release & blocking rule**: Forward ONLY feedback texts approved verbatim by `FeedbackAuditor` (withheld optional `repair_suggestion` does not block an approved `diagnosis`; a withheld `diagnosis` or disputed audit blocks the bundle → record in `audit_blocked_artifact_ids`).
+- **Audited early-stop**: Once a `route_obstruction` passes both `ObjectionValidation` and `FeedbackAudit` (`route_rejection_upheld=true`), parent may cancel/skip remaining lower-priority checks on that candidate and record `coverage_complete: false` with `termination_reason: "audited_rejection"`. Unfinished searches, worker failures, or `audit_blocked_artifact_ids` NEVER authorize a clean `accepted` gate or clean `READY_FOR_HUMAN` handoff.
 
 ## 3. Recovery & Edge-Case Rules
 

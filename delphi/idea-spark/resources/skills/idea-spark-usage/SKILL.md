@@ -14,8 +14,8 @@ Shared SQLite ledger + complete-file delivery. The host owns models, tools, and 
 
 | Who You Are | Load These References ONLY |
 | --- | --- |
-| **`[PARENT-ONLY]` Parent / orchestrator** | Load [parent-controller.md](references/parent-controller.md), select ONE mode below, and load ONLY that mode doc. |
-| **`[SUBAGENT-ONLY]` Subagent / worker** | Load [subagent-contract.md](references/subagent-contract.md) and ONLY the single assigned role reference. Do NOT load parent docs. |
+| **`[PARENT-ONLY]` Parent / orchestrator** | Load [parent-controller.md](references/parent-controller.md), select ONE mode below, and load ONLY that mode doc (plus [verification-policy.md](references/verification-policy.md) for high-stakes review/audit). |
+| **`[SUBAGENT-ONLY]` Subagent / worker** | Load [subagent-contract.md](references/subagent-contract.md) and ONLY the single assigned role reference (plus [verification-policy.md](references/verification-policy.md) for review/audit roles). Do NOT load parent docs. |
 | **`[PARENT-ONLY]` Human handoff deliverable** | Load [handoff-report.md](references/handoff-report.md) on demand. |
 | **CLI / dashboard / enum lookup** | Load [cli-dashboard.md](references/cli-dashboard.md) on demand. |
 

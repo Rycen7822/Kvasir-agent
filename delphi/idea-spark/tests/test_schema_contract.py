@@ -30,7 +30,9 @@ def test_canonical_names_and_no_aliases():
     assert "needs_more_evidence" in schemas.GATE_DECISIONS
     assert "needs_more_evidence" not in schemas.ARTIFACT_STATUSES
     assert "decomposes" in schemas.RELATIONS
+    assert {"validates", "audits", "aliases"} <= schemas.RELATIONS
     assert "GateDecision" in schemas.ARTIFACT_TYPES
+    assert {"ObjectionValidation", "FeedbackAudit", "ProposalAudit"} <= schemas.ARTIFACT_TYPES
 
 
 def test_round_wait_schema_exposes_per_call_expected_agents():

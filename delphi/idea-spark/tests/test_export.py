@@ -277,3 +277,88 @@ def test_export_includes_discussion_trajectory_unresolved_needs_and_latest_gate(
     assert "resolved benchmark protocol" in markdown
     assert "status=resolved" in markdown
     assert "Latest gate requires stronger baseline evidence." in markdown
+
+
+def test_one_sided_verification_checkpoints_links_and_breadth_tiers_export(temp_idea_spark_db, tmp_path):
+    from idea_spark.workflow import save_checkpoint
+
+    room_id = call(
+        idea_spark_room_create,
+        {"title": "Breadth One-Sided", "topic": "Mechanism portfolio", "workflow_mode": "breadth_exploration"},
+    )["room_id"]
+    cards = {}
+    for label in ("ready", "uncertain", "eliminated"):
+        card_path = tmp_path / f"{label}.md"
+        card_path.write_text(f"# {label} idea\nMechanism details.\n", encoding="utf-8")
+        cards[label] = call(
+            idea_spark_artifact_create,
+            {
+                "room_id": room_id,
+                "type": "IdeaCard",
+                "title": f"{label} card",
+                "file_path": str(card_path),
+                "producer_agent": "ideator",
+            },
+        )
+    obj_a = create_artifact(room_id, "NoveltyObjection", {"issue": "exact overlap"}, "Overlap A")
+    obj_b = create_artifact(room_id, "NoveltyObjection", {"issue": "same overlap"}, "Overlap B")
+    val = create_artifact(room_id, "ObjectionValidation", {"assessment": "confirmed"}, "Validation")
+    aud = create_artifact(room_id, "FeedbackAudit", {"route_rejection_upheld": True}, "Audit")
+    for src, rel, dst in [
+        (obj_b, "aliases", obj_a),
+        (val, "validates", obj_a),
+        (aud, "audits", val),
+    ]:
+        assert call(
+            idea_spark_artifact_link,
+            {"room_id": room_id, "source_artifact_id": src["artifact_id"], "relation": rel, "target_artifact_id": dst["artifact_id"]},
+        )["success"] is True
+
+    with pytest.raises(ValueError, match="termination_reason"):
+        save_checkpoint(room_id, {"termination_reason": "bogus_reason"})
+    with pytest.raises(ValueError, match="coverage_complete"):
+        save_checkpoint(room_id, {"coverage_complete": "yes"})
+    with pytest.raises(ValueError, match="cannot appear in both"):
+        save_checkpoint(
+            room_id,
+            {
+                "selected_candidate_artifact_ids": [cards["ready"]["artifact_id"]],
+                "uncertain_candidate_artifact_ids": [cards["ready"]["artifact_id"]],
+            },
+        )
+
+    portfolio_path = tmp_path / "portfolio.md"
+    portfolio_path.write_text("# Portfolio\nTiered ideas.\n", encoding="utf-8")
+    portfolio = call(
+        idea_spark_artifact_create,
+        {
+            "room_id": room_id,
+            "type": "IdeaPortfolio",
+            "title": "Tiered portfolio",
+            "file_path": str(portfolio_path),
+            "producer_agent": "portfolio-writer",
+        },
+    )
+    saved = save_checkpoint(
+        room_id,
+        {
+            "status": "completed",
+            "final_artifact_id": portfolio["artifact_id"],
+            "selected_candidate_artifact_ids": [cards["ready"]["artifact_id"]],
+            "uncertain_candidate_artifact_ids": [cards["uncertain"]["artifact_id"]],
+            "eliminated_candidate_artifact_ids": [cards["eliminated"]["artifact_id"]],
+            "audit_blocked_artifact_ids": [obj_b["artifact_id"]],
+            "coverage_complete": False,
+            "termination_reason": "audited_rejection",
+        },
+    )
+    assert saved["is_terminal"] is True
+    markdown = export_markdown(room_id)["markdown"]
+    assert "Coverage complete: False" in markdown
+    assert "Termination reason: audited_rejection" in markdown
+    assert f"Audit-blocked artifacts: `{obj_b['artifact_id']}`" in markdown
+    assert "### Uncertain / needs targeted check" in markdown
+    assert "### Audited eliminations" in markdown
+    assert f"`{val['artifact_id']}` validates `{obj_a['artifact_id']}`" in markdown
+    assert f"`{aud['artifact_id']}` audits `{val['artifact_id']}`" in markdown
+    assert f"`{obj_b['artifact_id']}` aliases `{obj_a['artifact_id']}`" in markdown

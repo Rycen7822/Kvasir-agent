@@ -276,6 +276,104 @@ def test_delphi_exploration_rejects_peer_review_exchange(tmp_path, mode):
     assert call("update", {**payload, "from_delivery_id": "parent"})["ok"]
 
 
+def test_idea_spark_one_sided_verification_roles_links_and_checkpoint_status(tmp_path):
+    opened = call_tool(
+        "ka_delphi",
+        {
+            "project": str(tmp_path),
+            "workflow": "idea_spark",
+            "action": "open",
+            "mode": "deep_exploration",
+            "goal": "Audit a methodological research proposal",
+            "request_id": "open-deep",
+        },
+    )
+    assert opened["ok"], opened
+    controller = Path(opened["instruction_path"]).read_text(encoding="utf-8")
+    assert "../verification-policy.md" not in controller
+    assert "verification-policy.md" in controller
+    room_id = opened["room_id"]
+    delivered = {}
+    for role, artifact_type in (
+        ("ObjectionValidator", "ObjectionValidation"),
+        ("FeedbackAuditor", "FeedbackAudit"),
+        ("ProposalAuditor", "ProposalAudit"),
+    ):
+        brief = tmp_path / f"{role}.json"
+        brief.write_text(json.dumps({"task": f"Run {role}", "title": role, "artifact_type": artifact_type}))
+        prep = call_tool(
+            "ka_delphi",
+            {
+                "project": str(tmp_path),
+                "workflow": "idea_spark",
+                "action": "prepare",
+                "room_id": room_id,
+                "agent_id": role.lower(),
+                "role": role,
+                "input_path": str(brief),
+                "request_id": f"prep-{role}",
+            },
+        )
+        assert prep["ok"], prep
+        assert "../verification-policy.md" not in prep["instructions"]
+        assert "verification-policy.md" in prep["instructions"]
+        Path(prep["file_path"]).write_text(f"# {role}\nStructured verification output.\n", encoding="utf-8")
+        collected = call_tool(
+            "ka_delphi",
+            {
+                "project": str(tmp_path),
+                "workflow": "idea_spark",
+                "action": "collect",
+                "room_id": room_id,
+                "receipt_paths": [prep["receipt_path"]],
+                "request_id": f"collect-{role}",
+            },
+        )
+        assert collected["ok"], collected
+        delivered[role] = collected["deliveries"][0]["artifact_id"]
+
+    update_path = tmp_path / "update.json"
+    update_path.write_text(
+        json.dumps(
+            {
+                "links": [
+                    {
+                        "source_artifact_id": delivered["FeedbackAuditor"],
+                        "relation": "audits",
+                        "target_artifact_id": delivered["ObjectionValidator"],
+                    }
+                ],
+                "checkpoint": {
+                    "phase": "proposal_audit",
+                    "coverage_complete": False,
+                    "termination_reason": "review_inconclusive",
+                    "audit_blocked_artifact_ids": [delivered["ObjectionValidator"]],
+                },
+            }
+        )
+    )
+    updated = call_tool(
+        "ka_delphi",
+        {
+            "project": str(tmp_path),
+            "workflow": "idea_spark",
+            "action": "update",
+            "room_id": room_id,
+            "input_path": str(update_path),
+            "request_id": "update-audit",
+        },
+    )
+    assert updated["ok"], updated
+    status = call_tool(
+        "ka_delphi",
+        {"project": str(tmp_path), "workflow": "idea_spark", "action": "status", "room_id": room_id},
+    )
+    assert status["ok"], status
+    assert status["checkpoint"]["coverage_complete"] is False
+    assert status["checkpoint"]["termination_reason"] == "review_inconclusive"
+    assert status["checkpoint"]["audit_blocked_artifact_ids"] == [delivered["ObjectionValidator"]]
+
+
 def test_gestalt_claim_versions_and_publication_snapshots(tmp_path):
     call = _gestalt_session(tmp_path)
     for agent in ("a", "b"):

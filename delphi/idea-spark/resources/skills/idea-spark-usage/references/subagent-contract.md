@@ -29,8 +29,11 @@ Use ONLY inside a bounded native child worker. Parent orchestration belongs in `
 | `SchemaSurgeon` | `RevisionPlan` \| `RegimeTransition` |
 | `BaselineRepair` | `BenchmarkRequirement` \| `ReviewerRisk` |
 | `MetaReviewer` / `SkepticalAC` | `MetaReview` \| `ScoreCard` |
+| `ObjectionValidator` *(on-demand)* | `ObjectionValidation` *(links `validates`; follow [verification-policy.md](verification-policy.md))* |
+| `FeedbackAuditor` *(on-demand)* | `FeedbackAudit` *(links `audits` / optional `aliases` check; approve/withhold verbatim ONLY)* |
+| `ProposalAuditor` *(Step 6.5 / pre-gate)* | `ProposalAudit` *(links `audits`; 4-pillar full-context correctness check)* |
 | `Gatekeeper` | `MetaReview` (proposes final gate & scores; parent records `idea_spark_gate_record`) |
-| Deep exploration (`roles/*.md`) | `GapFinder` → `GapAnalysis`; `Innovator` → `IdeaCard`; `Reviewer` → `MetaReview`; `Reader` → `PriorArtEvidence`; `ProposalWriter` → `ResearchProposal` |
+| Deep exploration (`roles/*.md`) | `GapFinder` → `GapAnalysis`; `Innovator` → `IdeaCard`; `Reviewer` → `MetaReview`; `Reader` → `PriorArtEvidence`; `ProposalWriter` → `ResearchProposal`; `ProposalAuditor` → `ProposalAudit` |
 | Breadth exploration (`roles/*.md`) | `Ideator` → `IdeaCard`; `BreadthReviewer` → `MetaReview`; `Reader` → `PriorArtEvidence`; `PortfolioWriter` → `IdeaPortfolio` |
 
 ## 4. Parent-to-Child Prompt Checklist

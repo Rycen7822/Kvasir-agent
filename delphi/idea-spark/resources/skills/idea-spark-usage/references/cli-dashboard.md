@@ -25,10 +25,11 @@ idea-spark files collect /absolute/receipt-a.json /absolute/receipt-b.json
 ## 2. Valid Enums (Aligned with `schemas.py`)
 
 - **Artifact types**:
-  `ResearchGoal`, `GapAnalysis`, `ResearchProposal`, `IdeaCard`, `IdeaPortfolio`, `EvaluationRubric`, `AtomicClaim`, `Assumption`, `PriorArtEvidence`, `EvidenceLink`, `NoveltyObjection`, `FeasibilityObjection`, `ReviewerRisk`, `Rebuttal`, `RevisionPlan`, `ExperimentPlan`, `StressTest`, `BenchmarkRequirement`, `ScoreCard`, `GateDecision`, `OpenNeed`, `RegimeTransition`, `MetaReview`
+  `ResearchGoal`, `GapAnalysis`, `ResearchProposal`, `IdeaCard`, `IdeaPortfolio`, `EvaluationRubric`, `AtomicClaim`, `Assumption`, `PriorArtEvidence`, `EvidenceLink`, `NoveltyObjection`, `FeasibilityObjection`, `ReviewerRisk`, `Rebuttal`, `RevisionPlan`, `ExperimentPlan`, `StressTest`, `BenchmarkRequirement`, `ScoreCard`, `GateDecision`, `OpenNeed`, `RegimeTransition`, `MetaReview`, `ObjectionValidation`, `FeedbackAudit`, `ProposalAudit`
 - **Artifact statuses**: `proposed`, `accepted`, `rejected`, `superseded`, `retracted`, `stale`
 - **Gate decisions**: `accepted`, `rejected`, `superseded`, `retracted`, `needs_more_evidence`
-- **Artifact link relations**: `supports`, `contradicts`, `critiques`, `rebuts`, `supersedes`, `evolves_from`, `requires`, `assumes`, `cites`, `compares_against`, `fails_under`, `passes_gate`, `rejected_by_gate`, `introduced_by_transition`, `transported_from_prior_schema`, `decomposes`
+- **Artifact link relations**: `supports`, `contradicts`, `critiques`, `rebuts`, `supersedes`, `evolves_from`, `requires`, `assumes`, `cites`, `compares_against`, `fails_under`, `passes_gate`, `rejected_by_gate`, `introduced_by_transition`, `transported_from_prior_schema`, `decomposes`, `validates`, `audits`, `aliases`
+- **Checkpoint `termination_reason` values**: `all_scopes_reviewed`, `audited_rejection`, `budget_exhausted`, `review_inconclusive`, `execution_incomplete`
 
 ## 3. Room Create & Checkpoint JSON Payloads
 
@@ -47,7 +48,7 @@ Intermediate checkpoint (`idea-spark workflow checkpoint --room-id ROOM --json-f
   "pending_receipts": ["/absolute/project/receipt.json"]
 }
 ```
-*(Optional registered artifact pointers: `active_gap_artifact_id`, `active_candidate_artifact_id`, `idea_pool_artifact_id`, `selected_candidate_artifact_ids`, `round_index`, `next_inputs`.)*
+*(Optional registered artifact pointers & audit state: `active_gap_artifact_id`, `active_candidate_artifact_id`, `idea_pool_artifact_id`, `selected_candidate_artifact_ids`, `uncertain_candidate_artifact_ids`, `eliminated_candidate_artifact_ids`, `audit_blocked_artifact_ids`, `coverage_complete`, `termination_reason`, `round_index`, `next_inputs`.)*
 
 Terminal checkpoints *(idempotent on retry; terminal status cannot be reopened, though bookkeeping pointers may be updated)*:
 - **Deep completed** *(requires nonempty registered `ResearchProposal`; unverified hypotheses allowed)*:

@@ -17,11 +17,31 @@ from .workflow import BREADTH_EXPLORATION, DEEP_EXPLORATION, MODE_REFERENCES, OP
 _REFERENCES = Path(__file__).parent / "resources/skills/idea-spark-usage/references"
 _ROLE_FILES = {
     DEEP_EXPLORATION: {"gapfinder": "gap-finder.md", "innovator": "innovator.md", "reviewer": "reviewer.md",
-                       "reader": "reader.md", "proposalwriter": "proposal-writer.md"},
+                       "proposalwriter": "proposal-writer.md"},
     BREADTH_EXPLORATION: {"ideator": "breadth-ideator.md", "innovator": "breadth-ideator.md",
-                          "reviewer": "breadth-reviewer.md", "reader": "reader.md",
-                          "portfoliowriter": "portfolio-writer.md"},
+                          "reviewer": "breadth-reviewer.md", "portfoliowriter": "portfolio-writer.md"},
 }
+_SHARED_ROLE_FILES = {
+    "objectionvalidator": "objection-validator.md",
+    "feedbackauditor": "feedback-auditor.md",
+    "proposalauditor": "proposal-auditor.md",
+    "reader": "reader.md",
+}
+_VISIBLE_CHECKPOINT_KEYS = {
+    "phase", "candidate_label", "next_action", "revision_count", "pending_receipts", "next_inputs",
+    "active_gap_artifact_id", "active_candidate_artifact_id", "final_artifact_id", "stop_reason",
+    "idea_pool_artifact_id", "round_index", "selected_candidate_artifact_ids",
+    "uncertain_candidate_artifact_ids", "eliminated_candidate_artifact_ids",
+    "coverage_complete", "termination_reason", "audit_blocked_artifact_ids",
+}
+_RELATIVE_DOC_LINKS = ("verification-policy.md", "parent-controller.md", "handoff-report.md")
+
+
+def _resolve_reference_links(content: str) -> str:
+    resolved = content.replace("../roles/", str(_REFERENCES / "roles") + "/")
+    for name in _RELATIVE_DOC_LINKS:
+        resolved = resolved.replace(f"../{name}", str(_REFERENCES / name))
+    return resolved
 _BREADTH_BOUNDARY = (
     "Workflow: breadth_exploration. Produce research ideas and literature/review files only. "
     "Do not implement candidate methods, run experiments or claim measured performance. "
@@ -119,14 +139,11 @@ def _status(args: dict) -> dict:
     index = _directory(args["room_id"]) / "artifact-index.json"
     write_json(index, artifacts)
     state = metadata.get("workflow_state", {})
-    visible = {key: (value[:200] if isinstance(value, str) else value[:limit] if isinstance(value, list) else value)
-               for key, value in state.items() if key in {
-                   "phase", "candidate_label", "next_action", "revision_count", "pending_receipts", "next_inputs",
-                   "active_gap_artifact_id", "active_candidate_artifact_id", "final_artifact_id", "stop_reason"}}
-    for key in ("idea_pool_artifact_id", "round_index", "selected_candidate_artifact_ids"):
-        if key in state:
-            value = state[key]
-            visible[key] = value[:limit] if isinstance(value, list) else value
+    visible = {
+        key: (value[:200] if isinstance(value, str) else value[:limit] if isinstance(value, list) else value)
+        for key, value in state.items()
+        if key in _VISIBLE_CHECKPOINT_KEYS
+    }
     selected = [{**item, "title": (item["title"] or "")[:160], "producer_agent": item["producer_agent"][:160]}
                 for item in artifacts[:limit]]
     final = next((x["file_path"] for x in artifacts if x["artifact_id"] == state.get("final_artifact_id")), None)
@@ -151,9 +168,10 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         bound = {**args, "room_id": room_id}
         paths = _contracts(room_id, args["mode"])
         policy = _directory(room_id) / "controller.md"
-        policy.write_text((_REFERENCES / "modes" / MODE_REFERENCES[args["mode"]]).read_text(encoding="utf-8")
-                          .replace("../roles/", str(_REFERENCES / "roles") + "/")
-                          .replace("`idea_spark_gate_record`", "`ka_delphi(action=finish)`")
+        policy_text = _resolve_reference_links(
+            (_REFERENCES / "modes" / MODE_REFERENCES[args["mode"]]).read_text(encoding="utf-8")
+        ).replace("`idea_spark_gate_record`", "`ka_delphi(action=finish)`")
+        policy.write_text(policy_text
                           + "\n\n# Pi tool operations\nUse ka_delphi with workflow=idea_spark. "
                           "Prepare complete files, launch/wait through native host tools, collect receipt_paths, "
                           "then update parent checkpoints. Finish uses the supplied mode-specific input template. "
@@ -178,9 +196,9 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         instructions = f"Role: {args.get('role', args['agent_id'])}\nTask: {payload['task']}\nInput files: {json.dumps(inputs)}"
         role_key = args.get("role", "").lower().replace(" ", "").replace("_", "").replace("-", "")
         role_template = payload.get("role_text", f"Role: {args.get('role', args['agent_id'])}")
-        role_files = _ROLE_FILES.get(mode, {})
-        if role_key in role_files and not payload.get("role_text"):
-            role_template = (_REFERENCES / "roles" / role_files[role_key]).read_text(encoding="utf-8")
+        role_file = _ROLE_FILES.get(mode, {}).get(role_key) or _SHARED_ROLE_FILES.get(role_key)
+        if role_file and not payload.get("role_text"):
+            role_template = _resolve_reference_links((_REFERENCES / "roles" / role_file).read_text(encoding="utf-8"))
         if mode == BREADTH_EXPLORATION and not role_template.startswith(_BREADTH_BOUNDARY):
             role_template = _BREADTH_BOUNDARY + "\n\n" + role_template
         instructions = role_template + "\n\n" + instructions

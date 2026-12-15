@@ -46,6 +46,13 @@ BREADTH_REPORT_HEADINGS = [
 ]
 
 
+_AUDIT_TYPES = ("ObjectionValidation", "FeedbackAudit", "ProposalAudit")
+_EXTRA_BREADTH_TIERS = (
+    ("uncertain_candidate_artifact_ids", "### Uncertain / needs targeted check"),
+    ("eliminated_candidate_artifact_ids", "### Audited eliminations"),
+)
+
+
 def _content_text(content: Any) -> str:
     if isinstance(content, dict):
         return json.dumps(content, ensure_ascii=False, sort_keys=True)
@@ -101,12 +108,38 @@ def _titles(artifacts: list[dict[str, Any]]) -> str:
     return "; ".join(artifact.get("title") or artifact["artifact_id"] for artifact in artifacts)
 
 
+def _render_coverage_lines(state: dict[str, Any]) -> list[str]:
+    lines = []
+    if state.get("coverage_complete") is not None:
+        lines.append(f"- Coverage complete: {state['coverage_complete']}")
+    if state.get("termination_reason"):
+        lines.append(f"- Termination reason: {state['termination_reason']}")
+    blocked = state.get("audit_blocked_artifact_ids") or []
+    if blocked:
+        lines.append(f"- Audit-blocked artifacts: {', '.join(f'`{aid}`' for aid in blocked)}")
+    return lines
+
+
+def _render_verification_links(links: list[dict[str, Any]] | None) -> list[str]:
+    return [
+        f"- `{link['source_artifact_id']}` {link['relation']} `{link['target_artifact_id']}`"
+        for link in (links or [])
+        if link.get("relation") in {"validates", "audits", "aliases"}
+    ]
+
+
 def _render_discussion_trajectory(artifacts: list[dict[str, Any]], gates: list[dict[str, Any]], open_needs: list[dict[str, Any]]) -> list[str]:
     latest_gate = gates[-1] if gates else None
     unresolved = [need for need in open_needs if need.get("status") in {"open", "claimed"}]
     resolved = [need for need in open_needs if need.get("status") == "resolved"]
     lines = ["### Discussion trajectory"]
     lines.append(f"- Novelty attack: {_titles(_artifacts_of(artifacts, 'NoveltyObjection', 'PriorArtEvidence'))}")
+    validations = _artifacts_of(artifacts, "ObjectionValidation")
+    if validations:
+        lines.append(f"- Objection validations: {_titles(validations)}")
+    audits = _artifacts_of(artifacts, "FeedbackAudit", "ProposalAudit")
+    if audits:
+        lines.append(f"- Independent audits: {_titles(audits)}")
     lines.append(f"- Rebuttal: {_titles(_artifacts_of(artifacts, 'Rebuttal'))}")
     lines.append(f"- Improvement plan: {_titles(_artifacts_of(artifacts, 'RevisionPlan', 'ExperimentPlan'))}")
     lines.append(f"- Score cards: {_titles(_artifacts_of(artifacts, 'ScoreCard', 'MetaReview'))}")
@@ -142,8 +175,12 @@ def render_markdown(
     lines.append(f"Workflow mode: `{workflow['workflow_mode']}`")
     lines.append("")
 
+    state = workflow["workflow_state"]
+    coverage_lines = _render_coverage_lines(state)
+    verification_links = _render_verification_links(links)
+    review_risk_artifacts = _artifacts_of(artifacts, "ReviewerRisk", *_AUDIT_TYPES)
     sections = {
-        "Executive verdict": _render_gate_lines(gates),
+        "Executive verdict": _render_gate_lines(gates) + coverage_lines,
         "Idea card": _render_artifact_lines(_artifacts_of(artifacts, "IdeaCard")),
         "Claim-level novelty table": _render_artifact_lines(_artifacts_of(artifacts, "AtomicClaim", "PriorArtEvidence", "NoveltyObjection")),
         "Accepted / rejected / gate / claim summary": _render_gate_lines(gates)
@@ -152,7 +189,7 @@ def render_markdown(
         "Feasibility and experiment plan": _render_artifact_lines(
             _artifacts_of(artifacts, "FeasibilityObjection", "ExperimentPlan", "BenchmarkRequirement", "StressTest")
         ),
-        "Reviewer risks": _render_artifact_lines(_artifacts_of(artifacts, "ReviewerRisk")),
+        "Reviewer risks": _render_artifact_lines(review_risk_artifacts) + verification_links,
         "Artifact lifecycle": _render_artifact_lines(artifacts),
         "Schema transitions": _render_artifact_lines(_artifacts_of(artifacts, "RegimeTransition")),
         "Open needs": _render_need_lines(open_needs),
@@ -160,7 +197,6 @@ def render_markdown(
 
     headings = REPORT_HEADINGS
     if workflow["workflow_mode"] in {DEEP_EXPLORATION, BREADTH_EXPLORATION}:
-        state = workflow["workflow_state"]
         candidate_lines = _render_artifact_lines(_artifacts_of(artifacts, "IdeaCard"))
         for link in links or []:
             if link["relation"] == "evolves_from":
@@ -175,13 +211,15 @@ def render_markdown(
         ]
         if state.get("stop_reason"):
             outcome.append(f"- Stop reason: {state['stop_reason']}")
+        outcome.extend(coverage_lines)
+        review_artifacts = _artifacts_of(artifacts, "MetaReview", "ScoreCard", *_AUDIT_TYPES)
         sections = {
             "Workflow outcome": outcome,
             "Research goal and challenge": _render_artifact_lines(_artifacts_of(artifacts, "ResearchGoal")),
             "Methodological gaps": _render_artifact_lines(_artifacts_of(artifacts, "GapAnalysis")),
             "Candidate history": candidate_lines,
             "Literature and mechanism sources": _render_artifact_lines(_artifacts_of(artifacts, "PriorArtEvidence", "EvidenceLink")),
-            "Adversarial reviews": _render_artifact_lines(_artifacts_of(artifacts, "MetaReview", "ScoreCard")),
+            "Adversarial reviews": _render_artifact_lines(review_artifacts) + verification_links,
             "Research proposal": _render_artifact_lines(_artifacts_of(artifacts, "ResearchProposal")),
             "Unverified questions and next steps": [
                 f"- Next action: {state.get('next_action') or '-'}",
@@ -200,10 +238,19 @@ def render_markdown(
             ]
             if state.get("stop_reason"):
                 sections["Workflow outcome"].append(f"- Stop reason: {state['stop_reason']}")
+            sections["Workflow outcome"].extend(coverage_lines)
             sections["Idea pool and direction map"] = _render_artifact_lines(_artifacts_of(artifacts, "IdeaPortfolio"))
-            sections["Selected ideas"] = _render_artifact_lines(
+            selected_section = _render_artifact_lines(
                 [artifact for artifact in artifacts if artifact["artifact_id"] in selected_ids]
             )
+            for key, subheading in _EXTRA_BREADTH_TIERS:
+                tier_ids = set(state.get(key, []))
+                if tier_ids:
+                    selected_section.extend(["", subheading])
+                    selected_section.extend(
+                        _render_artifact_lines([artifact for artifact in artifacts if artifact["artifact_id"] in tier_ids])
+                    )
+            sections["Selected ideas"] = selected_section
             sections["Unverified questions and next steps"] = [
                 f"- Next action: {state.get('next_action') or '-'}",
                 "- Read the portfolio and IdeaCard files for mechanisms, sources, alternatives and unresolved assumptions.",
