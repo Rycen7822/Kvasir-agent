@@ -1,0 +1,15 @@
+{
+  "name": "kvasir-agent",
+  "displayName": "Kvasir Agent",
+  "version": "0.3.0",
+  "description": "MCP server bundle for Kvasir-agent (core experiment/evidence/Delphi/cycle tools plus Hugging Face, Papers with Code, and read-only alphaXiv discovery). Pair with project-local skills in .agents/skills/ or pass --global-skills.",
+  "repository": "https://github.com/Rycen7822/Kvasir-agent",
+  "suggestedPrompts": [
+    "Check Kvasir research status and evidence records in this project",
+    "Start a Delphi Idea-Spark or Ponder-Forge session on a research goal",
+    "Run a bounded Kvasir research cycle on our current experiment hypothesis"
+  ],
+  "author": {
+    "name": "Kvasir-agent (Antigravity adaptation)"
+  }
+}

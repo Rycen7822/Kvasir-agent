@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "core": {
+      "command": "{{KVASIR_PYTHON}}",
+      "args": [
+        "${PLUGIN_ROOT}/bin/kvasir_mcp.py"
+      ],
+      "env": {
+        "KVASIR_SOURCE_ROOT": "{{KVASIR_SOURCE_ROOT}}",
+        "PYTHONDONTWRITEBYTECODE": "1"
+      }
+    },
+    "huggingface": {
+      "url": "https://huggingface.co/mcp?bouquet=files"
+    },
+    "paperswithcode": {
+      "url": "https://paperswithcode.co/mcp"
+    },
+    "alphaxiv": {
+      "url": "https://api.alphaxiv.org/mcp/v1",
+      "disabledTools": [
+        "follow_researcher",
+        "unfollow_researcher",
+        "save_papers_to_folder",
+        "remove_papers_from_folder",
+        "move_papers_between_folders",
+        "create_folder",
+        "rename_folder",
+        "delete_folder",
+        "edit_private_paper_metadata",
+        "get_upload_instructions",
+        "publish_paper"
+      ]
+    }
+  }
+}

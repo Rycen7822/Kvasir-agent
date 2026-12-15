@@ -1,0 +1,236 @@
+"""Contract checks for Antigravity (AGY) plugin, installer, and stdio MCP adapter."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+AGY_ROOT = ROOT / "antigravity"
+INSTALL_SH = ROOT / "scripts" / "install_agy.sh"
+MCP_SCRIPT = AGY_ROOT / "plugin" / "bin" / "kvasir_mcp.py"
+EXPECTED_AGY_SKILLS = {
+    "kvasir-agent",
+    "research-cycle",
+    "research-search",
+    "delphi-idea-spark",
+    "delphi-ponder-forge",
+    "delphi-gestalt-work",
+}
+EXPECTED_TOOLS = {
+    "ka_research_status",
+    "ka_experiment",
+    "ka_evidence",
+    "ka_delphi",
+    "ka_research_cycle",
+}
+ALLOWED_PLUGIN_KEYS = {
+    "name",
+    "displayName",
+    "version",
+    "description",
+    "logo",
+    "suggestedPrompts",
+    "author",
+    "homepage",
+    "repository",
+    "disabled",
+}
+
+
+def test_antigravity_templates_have_no_personal_paths_or_secrets():
+    files = list(AGY_ROOT.rglob("*")) + [ROOT / "scripts" / "install_agy.py", INSTALL_SH, ROOT / "docs" / "INSTALL_AGY.md"]
+    for path in files:
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert "/home/" not in text, f"Hardcoded /home/ path in {path}"
+        assert "axv2_" not in text, f"Possible alphaXiv token in {path}"
+        if path.suffix == ".json":
+            assert "Bearer " not in text, f"Hardcoded Bearer header in {path}"
+
+    manifest = json.loads((AGY_ROOT / "plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert set(manifest.keys()) <= ALLOWED_PLUGIN_KEYS
+    assert manifest["name"] == "kvasir-agent"
+    assert len(manifest.get("suggestedPrompts", [])) <= 3
+
+    # antigravity/skills/ must only hold AGY-specific skills (never duplicate shared root skills/).
+    assert {p.parent.name for p in (AGY_ROOT / "skills").glob("*/SKILL.md")} == {"research-cycle", "research-search"}
+
+    # alphaXiv disabledTools must stay aligned with Pi's ALPHAXIV_HIDDEN_TOOLS.
+    pi_alpha = (ROOT / "mcp" / "alphaxiv.ts").read_text(encoding="utf-8")
+    match = re.search(r"ALPHAXIV_HIDDEN_TOOLS\s*=\s*\[(.*?)\]\s*as const", pi_alpha, re.S)
+    assert match
+    template = json.loads((AGY_ROOT / "plugin" / "mcp_config.template.json").read_text(encoding="utf-8"))
+    assert template["mcpServers"]["alphaxiv"]["disabledTools"] == re.findall(r'"([^"]+)"', match.group(1))
+
+
+def test_install_agy_project_scope_preserves_headers_and_unrelated_skills(tmp_path):
+    project = tmp_path / "research-proj"
+    project.mkdir()
+    unrelated_skill = project / ".agents" / "skills" / "docling" / "SKILL.md"
+    unrelated_skill.parent.mkdir(parents=True)
+    unrelated_skill.write_text("---\nname: docling\n---\nUnrelated skill.\n", encoding="utf-8")
+    plugin_dir = tmp_path / "agy-plugins" / "kvasir-agent"
+
+    base_env = {k: v for k, v in os.environ.items() if k not in {"ALPHAXIV_API_KEY", "HF_TOKEN", "AGY_PLUGIN_DIR"}}
+    base_env.update({"KVASIR_PYTHON": sys.executable, "PYTHONDONTWRITEBYTECODE": "1"})
+
+    def run_install(*args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(INSTALL_SH), *args],
+            env={**base_env, **(extra_env or {})},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    # 1. Fresh install with tokens in environment.
+    proc = run_install(
+        "--plugin-dir", str(plugin_dir), "--json", str(project),
+        extra_env={"ALPHAXIV_API_KEY": "test-alpha-token", "HF_TOKEN": "test-hf-token"},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    summary = json.loads(proc.stdout)
+    assert summary["ok"] is True
+    assert set(summary["skills"]) == EXPECTED_AGY_SKILLS
+    assert set(summary["tools"]) == EXPECTED_TOOLS
+    assert summary["auth_headers_configured"] == {"huggingface": True, "alphaxiv": True}
+
+    mcp_cfg_path = plugin_dir / "mcp_config.json"
+    assert stat.S_IMODE(mcp_cfg_path.stat().st_mode) == 0o600
+    mcp_cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+    assert mcp_cfg["mcpServers"]["core"]["command"] == sys.executable
+    assert mcp_cfg["mcpServers"]["core"]["env"]["KVASIR_SOURCE_ROOT"] == str(ROOT.resolve())
+    assert mcp_cfg["mcpServers"]["alphaxiv"]["headers"] == {"Authorization": "Bearer test-alpha-token"}
+    assert mcp_cfg["mcpServers"]["huggingface"]["headers"] == {"Authorization": "Bearer test-hf-token"}
+
+    assert unrelated_skill.read_text(encoding="utf-8") == "---\nname: docling\n---\nUnrelated skill.\n"
+    assert not (project / "Kvasir-agent").exists()
+    assert not (project / "AGENTS.md").exists()
+
+    agents_root = project / ".agents"
+    installed_md = [agents_root / "references" / "AGY_HOSTS.md"] + [
+        agents_root / "skills" / name / "SKILL.md" for name in EXPECTED_AGY_SKILLS
+    ]
+    for md_path in installed_md:
+        body = md_path.read_text(encoding="utf-8")
+        assert "{{KVASIR_SOURCE_ROOT}}" not in body
+        if md_path.parent.name in {"kvasir-agent", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work"}:
+            assert "Antigravity (AGY) Host Binding" in body
+            assert 'ServerName="kvasir-agent_core"' in body
+        for target in re.findall(r"\]\(([^)]+)\)", body):
+            if target.startswith("file://"):
+                assert Path(target.removeprefix("file://")).is_file(), f"Broken file:// link {target} in {md_path}"
+            elif not target.startswith(("http://", "https://", "customization://")):
+                assert (md_path.parent / target).resolve().is_file(), f"Broken relative link {target} in {md_path}"
+
+    # Installed kvasir_mcp.py resolves KVASIR_SOURCE_ROOT from sibling mcp_config.json without env override.
+    direct_env = {k: v for k, v in base_env.items() if k != "KVASIR_SOURCE_ROOT"}
+    direct = subprocess.run(
+        [sys.executable, str(plugin_dir / "bin" / "kvasir_mcp.py"), "--smoke", "tools/list"],
+        env=direct_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert direct.returncode == 0, direct.stdout + direct.stderr
+    assert {t["name"] for t in json.loads(direct.stdout)["tools"]} == EXPECTED_TOOLS
+
+    # 2. Upgrade WITHOUT env tokens preserves existing headers.
+    upgrade = run_install("--plugin-dir", str(plugin_dir), "--json", str(project))
+    assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+    upgraded_cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+    assert upgraded_cfg["mcpServers"]["alphaxiv"]["headers"] == {"Authorization": "Bearer test-alpha-token"}
+    assert upgraded_cfg["mcpServers"]["huggingface"]["headers"] == {"Authorization": "Bearer test-hf-token"}
+
+    # 3. Global skills mode + --no-remote-mcp.
+    global_plugin = tmp_path / "agy-global-plugin"
+    gproc = run_install("--plugin-dir", str(global_plugin), "--global-skills", "--no-remote-mcp", "--json")
+    assert gproc.returncode == 0, gproc.stdout + gproc.stderr
+    gsummary = json.loads(gproc.stdout)
+    assert gsummary["mcp_servers"] == ["core"] and gsummary["skills_scope"] == "global_plugin"
+    assert ((global_plugin / "skills" / "delphi-ponder-forge") / "../../references/AGY_HOSTS.md").resolve().is_file()
+
+    # 4. Dry-run writes nothing; invalid relative project fails closed.
+    dry_plugin = tmp_path / "dry-plugin"
+    dproc = run_install("--plugin-dir", str(dry_plugin), "--skip-alphaxiv", "--dry-run", str(project))
+    assert dproc.returncode == 0 and not dry_plugin.exists()
+    assert "alphaxiv" not in json.loads(dproc.stdout)["mcp_servers"]
+    assert run_install("--plugin-dir", str(dry_plugin), "relative/path").returncode != 0
+
+
+def test_kvasir_mcp_stdio_protocol_and_research_cycle_lifecycle(tmp_path):
+    project, uninit_project = tmp_path / "cycle-project", tmp_path / "uninitialized"
+    project.mkdir()
+    uninit_project.mkdir()
+    env = {**os.environ, "KVASIR_SOURCE_ROOT": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+
+    init = subprocess.run(["bash", str(ROOT / "scripts" / "init_project.sh"), str(project)], env=env, capture_output=True, text=True, timeout=15)
+    assert init.returncode == 0, init.stdout + init.stderr
+
+    def rpc(messages: list[dict]) -> list[dict]:
+        proc = subprocess.run(
+            [sys.executable, str(MCP_SCRIPT)],
+            input="\n".join(json.dumps(m) for m in messages) + "\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+
+    def call_tool_msg(mid: int, name: str, arguments: dict) -> dict:
+        return {"jsonrpc": "2.0", "id": mid, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+
+    responses = rpc(
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 4, "method": "unknown/method"},
+            call_tool_msg(5, "ka_research_status", {"project": str(uninit_project)}),
+            call_tool_msg(6, "ka_research_cycle", {"project": str(project), "action": "start", "goal": "Verify AGY cycle", "rounds": 2}),
+        ]
+    )
+    assert responses[0]["result"]["serverInfo"]["name"] == "kvasir-agent"
+    assert responses[1]["result"] == {}
+    assert {t["name"] for t in responses[2]["result"]["tools"]} == EXPECTED_TOOLS
+    assert responses[3]["error"]["code"] == -32601
+    assert responses[4]["result"]["isError"] is True and list(uninit_project.iterdir()) == []
+
+    started = responses[5]["result"]["structuredContent"]
+    assert started["ok"] is True
+    cycle_id = started["cycle_id"]
+    assert cycle_id.startswith("c_")
+
+    def cycle(mid: int, action: str, **extra) -> dict:
+        return call_tool_msg(mid, "ka_research_cycle", {"project": str(project), "action": action, "cycle_id": cycle_id, **extra})
+
+    followups = rpc(
+        [
+            cycle(10, "prepare_round"),
+            cycle(11, "record_round", summary="Bad prefix", request_keys=["wrong-prefix-1"]),
+            cycle(12, "record_round", summary="Round 1 completed cleanly.", request_keys=[f"{cycle_id}-r0001-exp1"]),
+            cycle(13, "pause"),
+            cycle(14, "resume"),
+            cycle(15, "finish", summary="All verification objectives satisfied."),
+        ]
+    )
+    assert followups[0]["result"]["structuredContent"]["request_key_prefix"] == f"{cycle_id}-r0001-"
+    assert followups[1]["result"]["isError"] is True
+    assert followups[2]["result"]["structuredContent"]["launches"] == 1
+    assert followups[3]["result"]["structuredContent"]["status"] == "paused"
+    assert followups[4]["result"]["structuredContent"]["status"] == "active"
+    finished = followups[5]["result"]["structuredContent"]
+    assert finished["ok"] is True and finished["status"] == "completed"
+
+    saved_state = json.loads((project / "Kvasir-agent" / "research" / "cycles" / cycle_id / "state.json").read_text(encoding="utf-8"))
+    assert saved_state["version"] == 1 and saved_state["id"] == cycle_id
+    assert saved_state["status"] == "completed" and saved_state["result"] == "report.md"
+    assert Path(finished["report_path"]).is_file()

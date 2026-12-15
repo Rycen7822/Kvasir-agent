@@ -52,4 +52,4 @@ python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasi
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work call --json-file /absolute/project/call.json
 ```
 
-Configuration, maintenance, and dashboard launch remain in CLI. Codex/MCP/Hermes registration is retired; component Python modules are internal engines and CLI implementations only.
+Configuration, maintenance, and dashboard launch remain in CLI. Codex and Hermes registrations are retired; for Antigravity (AGY) stdio MCP and native subagent mappings, see [antigravity/references/AGY_HOSTS.md](../antigravity/references/AGY_HOSTS.md) and [docs/INSTALL_AGY.md](../docs/INSTALL_AGY.md). Component Python modules remain internal engines and CLI implementations only.

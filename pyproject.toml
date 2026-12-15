@@ -33,6 +33,7 @@ exclude = ["delphi/*/tests/**", "delphi/*/worknotes/**", "delphi/*/reference/**"
 "docs" = "docs"
 "scripts" = "scripts"
 "skills" = "skills"
+"antigravity" = "antigravity"
 "manual" = "manual"
 
 [tool.pytest.ini_options]

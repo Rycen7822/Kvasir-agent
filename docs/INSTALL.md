@@ -1,6 +1,45 @@
 # Install for Pi
 
-Requires Pi 1.3.0 or newer, Node.js 22.19+, Linux, Python 3.10+, PyYAML and jsonschema. Python retains the existing process identity and file-lock implementation; Windows native execution is not supported. Run Python dependency installation with the interpreter selected by `KVASIR_PYTHON` (default `python3`).
+Requires Pi 1.3.0 or newer, Node.js 22.19+, Linux (or WSL2), Python 3.10+, PyYAML and jsonschema. Python retains the existing process identity and file-lock implementation; Windows native execution is not supported. Run Python dependency installation with the interpreter selected by `KVASIR_PYTHON` (default `python3`).
+
+For **Antigravity (AGY)** installation instead of Pi, see [INSTALL_AGY.md](INSTALL_AGY.md).
+
+---
+
+## Agent Install Runbook
+
+Follow these exact steps when a user asks you to install or update Kvasir-agent for Pi:
+
+1. **Locate or clone the repository to a permanent directory** (do **not** use `/tmp`, because Pi registers a project-local link to this checkout):
+   - If the user already has a local `Kvasir-agent` checkout, use that absolute path as `<KVASIR_SOURCE_ROOT>`.
+   - Otherwise ask where to place it (or default to a permanent local path such as `~/Kvasir-agent`) and run:
+     ```sh
+     git clone https://github.com/Rycen7822/Kvasir-agent.git <KVASIR_SOURCE_ROOT>
+     ```
+2. **Verify prerequisites** (`pi`, Node.js 22.19+, Python 3.10+ with `PyYAML` and `jsonschema`):
+   ```sh
+   command -v pi && node -v
+   python3 -c 'import sys, yaml, jsonschema; assert sys.version_info >= (3, 10)'
+   ```
+   If Python dependencies are missing, install into the interpreter selected by `KVASIR_PYTHON` (default `python3`):
+   ```sh
+   python3 -m pip install -e <KVASIR_SOURCE_ROOT>
+   ```
+3. **Register the Pi package in the target research project** (`<ABS_PROJECT>` must be an existing absolute directory):
+   ```sh
+   bash <KVASIR_SOURCE_ROOT>/scripts/install_pi.sh <ABS_PROJECT>
+   ```
+4. **Verify package health** (read-only; creates no project state):
+   ```sh
+   python3 <KVASIR_SOURCE_ROOT>/scripts/doctor.py
+   ```
+   Confirm `"ok": true` and all 4 domain tools (`ka_research_status`, `ka_experiment`, `ka_evidence`, `ka_delphi`) with `"problems": []`.
+5. **Respect the initialization boundary & hand back**:
+   - Do **not** run `scripts/init_project.sh` or create `<ABS_PROJECT>/Kvasir-agent/research.yaml` unless the user explicitly asks to initialize research state.
+   - Do **not** modify `AGENTS.md` or global Pi settings.
+   - Remind the user to open a new Pi process in `<ABS_PROJECT>` so Pi loads the registered extensions and skills.
+
+---
 
 ## Existing checkout
 
@@ -42,7 +81,7 @@ Keep this file private and do not commit it. KV reads but never writes the key. 
 
 Installation creates no evidence project, starts no research, and adds no AGENTS.md or global prompt. Create evidence state explicitly using the [manual command](ADMIN_CLI.md), then use `/research start` if a bounded research loop is desired. Delphi's explicit open operation can create its own separate workflow ledger.
 
-Codex plugin and MCP server entrypoints have been removed. Uninstall the old Codex plugin through Codex's plugin manager. For a previous global Pi MCP installation, explicitly run `pi mcp remove kvasir-agent`; the project installer does not edit global settings. The four tool names, existing experiment identities and Delphi data stay the same. See [migration](TOOL_MIGRATION.md).
+The retired Codex plugin and legacy Pi MCP server entrypoints have been removed. Uninstall the old Codex plugin through Codex's plugin manager. For a previous global Pi MCP installation, explicitly run `pi mcp remove kvasir-agent`; the project installer does not edit global settings. (Antigravity uses its own dedicated plugin adapter in `antigravity/`; see [INSTALL_AGY.md](INSTALL_AGY.md).) The four core tool names, existing experiment identities and Delphi data stay the same. See [migration](TOOL_MIGRATION.md).
 
 ## Development
 

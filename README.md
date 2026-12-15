@@ -1,30 +1,83 @@
-# Kvasir-agent for Pi
+# Kvasir-agent for Pi & Antigravity (AGY)
 
-[中文](README.zh-CN.md) · [Install](docs/INSTALL.md) · [Usage](docs/USAGE.md) · [Tools](docs/TOOLS.md) · [Research loop](docs/RESEARCH_CYCLE.md)
+[中文](README.zh-CN.md) · [Install (Pi)](docs/INSTALL.md) · [Install (Antigravity)](docs/INSTALL_AGY.md) · [Usage](docs/USAGE.md) · [Tools](docs/TOOLS.md) · [Research loop](docs/RESEARCH_CYCLE.md)
 
-A Pi-native research plugin: four ordinary domain tools, five optional skills, managed experiment records and an explicitly started sequential research loop. Pi owns the interactive agent; the plugin adds research methods and durable handovers, without a standalone harness or policy training.
+A research plugin for **Pi** and **Antigravity (AGY)**: four ordinary domain tools, optional workflow skills, managed experiment records, Delphi multi-agent workflows, read-only literature discovery MCPs, and an explicitly started bounded research cycle. The host (Pi or Antigravity) owns the interactive agent, models, files, and native subagent delegation; Python provides the shared research, experiment, and Delphi engine without a standalone harness or policy training.
 
 | Tool | Purpose |
 | --- | --- |
 | `ka_research_status` | Read bounded project/run state without writes |
 | `ka_experiment` | Run/stop managed experiments with identity, environment, seeds, metrics, artifacts, timeout and cleanup |
 | `ka_evidence` | Check relevant evidence or import external results with unverified provenance |
-| `ka_delphi` | Idea-Spark's three modes, Ponder's complete high/max strategies and Gestalt-Work cooperation |
-| `ka_research_step` | Execute one fresh investigation or finish; inactive outside an explicitly started research cycle |
+| `ka_delphi` | Idea-Spark's three modes, Ponder-Forge's complete high/max strategies, and Gestalt-Work cooperation |
+| `ka_research_step` *(Pi)* / `ka_research_cycle` *(AGY)* | Bounded sequential research cycle execution/state; inactive unless explicitly started |
 
-`/research start [--rounds N --minutes N --launches N] GOAL` uses MIRA-inspired context reconstruction, one advisory read-only Critic and fresh Pi SDK execution. AI-Scientist-v3-inspired work orders separate completion, hypothesis support and improvement; preserve comparison conditions and negative results; and support limited confirmation or analysis of a fixed candidate. Actor/Critic use the selected model without training. The loop is separate from Delphi.
+Both hosts also ship optional read-only literature discovery registrations for **Hugging Face Hub**, **Papers with Code**, and **alphaXiv**.
 
-## Start
+---
 
-Follow [installation](docs/INSTALL.md), explicitly create project state through [manual maintenance](docs/ADMIN_CLI.md), then open Pi. Installation does not initialize research state or change global instructions. Init has no model tool and its manual stays outside automatic skill discovery.
+## Install with an Agent (Recommended)
 
-Use `/skill:kvasir-agent` for experiments, `/skill:research-cycle` for the research method, and `/skill:delphi-idea-spark`, `/skill:delphi-ponder-forge` or `/skill:delphi-gestalt-work` for Delphi. Delphi uses the host's installed delegation facilities and collects complete files. Read [file contracts](docs/EVIDENCE_SPECS.md), [research records](docs/RESEARCH_RECORDS.md) and [migration notes](docs/TOOL_MIGRATION.md) when needed.
+Open your research project in **Pi** or **Antigravity (AGY)** and paste the matching prompt below. Each prompt points the agent directly to the repository's install runbook so it can clone (if needed), install, and verify automatically.
 
-Experiment wrappers continue recording after a calling request ends. Ordinary research does not require content hashes or repeated byte checks. Scientific validity stays distinct from process completion. The package layout follows [metis-pi](https://github.com/Rycen7822/metis-pi): root npm package, thin extension entry, TypeScript modules and optional skills; Python preserves the existing research/Delphi engine. Codex and MCP entrypoints are retired.
+### Prompt for Pi
+
+```text
+Install Kvasir-agent for Pi in my current research project. Read `docs/INSTALL.md` from https://github.com/Rycen7822/Kvasir-agent (specifically the "Agent Install Runbook" section), follow every step to install and verify with `scripts/doctor.py`, and do NOT auto-initialize `Kvasir-agent/research.yaml` unless I explicitly ask.
+```
+
+### Prompt for Antigravity (AGY)
+
+```text
+Install Kvasir-agent for Antigravity (AGY) in my current research project. Read `docs/INSTALL_AGY.md` from https://github.com/Rycen7822/Kvasir-agent (specifically the "Agent Install Runbook" section), follow every step to install the plugin bundle and `.agents/` skills and run the MCP smoke checks, and do NOT auto-initialize `Kvasir-agent/research.yaml` or hand-edit `~/.gemini/config/config.json` unless I explicitly ask.
+```
+
+---
+
+## Manual Installation
+
+### Pi (native TypeScript extension + skills)
+
+Requires Pi 1.3.0+, Node.js 22.19+, Linux/WSL2, Python 3.10+. See [docs/INSTALL.md](docs/INSTALL.md) for full details and remote MCP authentication.
+
+```sh
+git clone https://github.com/Rycen7822/Kvasir-agent.git /absolute/Kvasir-agent
+cd /absolute/Kvasir-agent
+python3 -m pip install -e .
+bash scripts/install_pi.sh /absolute/existing/research-project
+cd /absolute/existing/research-project
+pi
+```
+
+### Antigravity / AGY (stdio MCP plugin + AGY skills)
+
+Requires Antigravity, Linux/WSL2, Python 3.10+. See [docs/INSTALL_AGY.md](docs/INSTALL_AGY.md) for `--global-skills`, `--python`, `--skip-alphaxiv`, `--no-remote-mcp`, and `ALPHAXIV_API_KEY`/`HF_TOKEN` options.
+
+```sh
+git clone https://github.com/Rycen7822/Kvasir-agent.git /absolute/Kvasir-agent
+cd /absolute/Kvasir-agent
+python3 -m pip install -e .
+bash scripts/install_agy.sh /absolute/existing/research-project
+```
+
+By default, `install_agy.sh` installs the MCP plugin bundle into `~/.gemini/config/plugins/kvasir-agent/` (mode `0600` on `mcp_config.json`, preserving existing auth headers on updates) and renders the 6 AGY skills plus `AGY_HOSTS.md` into `<project>/.agents/`. Pass `--global-skills` instead of a project path to bundle skills inside the global plugin directory.
+
+---
+
+## Usage & Workflow Overview
+
+Installation never initializes research state or edits `AGENTS.md` / global instructions. Explicitly create project evidence state through [manual maintenance](docs/ADMIN_CLI.md) (`bash scripts/init_project.sh /absolute/project`) when you want managed experiments or research cycles. Delphi's explicit `open` action creates its own ledger under `<project>/.kvasir/delphi`.
+
+- **Pi**: Use `/skill:kvasir-agent`, `/skill:research-cycle`, `/skill:delphi-idea-spark`, `/skill:delphi-ponder-forge`, or `/skill:delphi-gestalt-work`, and start bounded loops with `/research start [--rounds N --minutes N --launches N] GOAL`.
+- **Antigravity (AGY)**: Activates the matching skills from `.agents/skills/` (`kvasir-agent`, `research-cycle`, `research-search`, `delphi-idea-spark`, `delphi-ponder-forge`, `delphi-gestalt-work`) backed by `kvasir-agent_core` MCP tools and native AGY subagents (`invoke_subagent`, `define_subagent`, `send_message`, reactive wakeup, `manage_subagents`).
+
+The bounded research loop uses MIRA-inspired context reconstruction, one advisory read-only Critic, and fresh per-round Executors. AI-Scientist-v3-inspired work orders separate completion, hypothesis support, and improvement; preserve comparison conditions and negative results; and support limited confirmation or analysis of a fixed candidate. Actor/Critic use the selected model without training. The loop is separate from Delphi.
+
+Experiment wrappers continue recording after a calling request ends. Ordinary research does not require content hashes or repeated byte checks. Scientific validity stays distinct from process completion. Read [file contracts](docs/EVIDENCE_SPECS.md), [research records](docs/RESEARCH_RECORDS.md), and [migration notes](docs/TOOL_MIGRATION.md) when needed.
+
+The Pi package layout follows [metis-pi](https://github.com/Rycen7822/metis-pi): root npm package, thin extension entry, TypeScript modules, and optional skills; `antigravity/` adds the Antigravity MCP plugin adapter and AGY-only overlays, while `scripts/install_agy.sh` packages the shared skills directly from `skills/` at install time without duplicating them in the repository. Python preserves the shared research and Delphi engine. Legacy Codex entrypoints are retired.
 
 ## Foundation and References
-
-
 
 This project is primarily a secondary development and research plugin development based on [DeepScientist](https://github.com/ResearAI/DeepScientist). The `Kvasir-agent` naming in this repository refers to this plugin adaptation layer rather than a claim of an independent upstream origin.
 

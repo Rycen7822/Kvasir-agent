@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Install or update Kvasir-agent for Antigravity (AGY) without initializing project state."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from typing import Any
+from uuid import uuid4
+
+SOURCE_ROOT = Path(__file__).resolve().parents[1]
+SHARED_SKILLS_SRC = SOURCE_ROOT / "skills"
+AGY_ROOT = SOURCE_ROOT / "antigravity"
+PLUGIN_SRC = AGY_ROOT / "plugin"
+AGY_ONLY_SKILLS_SRC = AGY_ROOT / "skills"
+REF_SRC = AGY_ROOT / "references" / "AGY_HOSTS.md"
+
+# Shared skills packaged directly from root skills/ (single source of truth).
+SHARED_SKILL_NAMES = ("kvasir-agent", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work")
+# Only skills whose workflow differs from Pi or has no root skills/ counterpart live under antigravity/skills/.
+AGY_SPECIFIC_SKILL_NAMES = ("research-cycle", "research-search")
+EXPECTED_TOOLS = {"ka_research_status", "ka_experiment", "ka_evidence", "ka_delphi", "ka_research_cycle"}
+PLACEHOLDER = "{{KVASIR_SOURCE_ROOT}}"
+REMOTE_AUTH_ENV = (("huggingface", "HF_TOKEN"), ("alphaxiv", "ALPHAXIV_API_KEY"))
+
+
+def _atomic_write(target: Path, content: str, mode: int = 0o644) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _check_python(python_bin: str) -> None:
+    proc = subprocess.run(
+        [python_bin, "-c", "import sys, jsonschema, yaml; assert sys.version_info >= (3, 10)"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"Python check failed for '{python_bin}' (requires Python >=3.10, PyYAML, jsonschema).\n"
+            f"Run: {python_bin} -m pip install -e {SOURCE_ROOT}\n"
+            f"Detail: {(proc.stderr or proc.stdout).strip()}"
+        )
+
+
+def _load_existing_headers(mcp_config_path: Path) -> dict[str, dict[str, str]]:
+    if not mcp_config_path.is_file():
+        return {}
+    try:
+        existing = json.loads(mcp_config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    servers = existing.get("mcpServers") if isinstance(existing, dict) else None
+    if not isinstance(servers, dict):
+        return {}
+    return {
+        name: {str(k): str(v) for k, v in entry["headers"].items()}
+        for name, _ in REMOTE_AUTH_ENV
+        if isinstance(entry := servers.get(name), dict) and isinstance(entry.get("headers"), dict) and entry["headers"]
+    }
+
+
+def _build_mcp_config(
+    *,
+    python_bin: str,
+    source_root: Path,
+    existing_headers: dict[str, dict[str, str]],
+    no_remote_mcp: bool,
+    skip_alphaxiv: bool,
+) -> tuple[dict[str, Any], dict[str, bool]]:
+    template = json.loads((PLUGIN_SRC / "mcp_config.template.json").read_text(encoding="utf-8"))
+    servers: dict[str, Any] = template["mcpServers"]
+    servers["core"]["command"] = python_bin
+    servers["core"]["env"]["KVASIR_SOURCE_ROOT"] = str(source_root)
+    if no_remote_mcp:
+        for remote in ("huggingface", "paperswithcode", "alphaxiv"):
+            servers.pop(remote, None)
+        return template, {}
+    if skip_alphaxiv:
+        servers.pop("alphaxiv", None)
+
+    auth_configured: dict[str, bool] = {}
+    for server_name, env_var in REMOTE_AUTH_ENV:
+        if server_name not in servers:
+            continue
+        token = os.environ.get(env_var, "").strip()
+        if token:
+            servers[server_name]["headers"] = {"Authorization": f"Bearer {token}"}
+        elif server_name in existing_headers:
+            servers[server_name]["headers"] = existing_headers[server_name]
+        auth_configured[server_name] = "headers" in servers[server_name]
+    return template, auth_configured
+
+
+def _render_template(path: Path, source_root: Path) -> str:
+    rendered = path.read_text(encoding="utf-8").replace(PLACEHOLDER, str(source_root))
+    if PLACEHOLDER in rendered:
+        raise SystemExit(f"Unrendered placeholder remained in {path}")
+    return rendered
+
+
+def _agy_binding_block(skill_name: str, source_root: Path) -> str:
+    if skill_name == "kvasir-agent":
+        return (
+            '> **Antigravity (AGY) Host Binding**: Invoke `ka_research_status`, `ka_experiment`, and `ka_evidence` '
+            'via `call_mcp_tool(ServerName="kvasir-agent_core", ToolName=..., Arguments=...)`. '
+            "Use Antigravity native tools (`read_file`, `write_file`, `edit_file`, `run_command`, `schedule`, "
+            "`search_web`, plus optional `kvasir-agent_huggingface`, `kvasir-agent_paperswithcode`, and "
+            "`kvasir-agent_alphaxiv` MCP servers) wherever the base instructions below mention Pi. "
+            "If `ka_research_status` reports `not_initialized` and the user explicitly asks to initialize research "
+            f"state, run `bash {source_root}/scripts/init_project.sh /absolute/project/path`."
+        )
+    extra = (
+        ' Launch Gestalt workers via `TypeName="self"` or `define_subagent` with '
+        "`EnableWriteTools=true` and `EnableMCPTools=true`, passing the supplied `cli_command`."
+        if skill_name == "delphi-gestalt-work"
+        else ""
+    )
+    return (
+        '> **Antigravity (AGY) Host Binding**: Invoke `[DELPHI]` (`ka_delphi`) via '
+        '`call_mcp_tool(ServerName="kvasir-agent_core", ToolName="ka_delphi", Arguments=...)`. '
+        "Map `[HOST]` operations to Antigravity native subagents: `invoke_subagent` (bind returned "
+        "`conversationId` as `host_agent_id`), optional `define_subagent`, `send_message` for serial "
+        "follow-ups or targeted messages, reactive wakeup (stop calling tools; never poll in a loop), "
+        f"and `manage_subagents` for listing/cancellation.{extra} "
+        "Full AGY tool mappings and CLI fallback: [AGY_HOSTS.md](../../references/AGY_HOSTS.md)."
+    )
+
+
+def _adapt_shared_skill(skill_name: str, src_path: Path, source_root: Path) -> str:
+    """Package a shared root skills/<name>/SKILL.md for Antigravity without duplicating it in git."""
+    text = src_path.read_text(encoding="utf-8")
+
+    def _rewrite_link(match: re.Match[str]) -> str:
+        label, target = match.group(1), match.group(2)
+        if target == "../../delphi/HOSTS.md":
+            return "[AGY_HOSTS.md](../../references/AGY_HOSTS.md)"
+        if target.startswith("../../"):
+            resolved = (source_root / target.removeprefix("../../")).resolve()
+            if not resolved.exists():
+                raise SystemExit(f"Shared skill {src_path} links to missing repo target: {target}")
+            return f"[{label}](file://{resolved})"
+        return match.group(0)
+
+    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _rewrite_link, text).replace(
+        "`delphi/gestalt-work/README.md`",
+        f"[gestalt-work/README.md](file://{source_root / 'delphi/gestalt-work/README.md'})",
+    )
+
+    binding = _agy_binding_block(skill_name, source_root)
+    out: list[str] = []
+    inserted = False
+    in_frontmatter = False
+    for idx, line in enumerate(text.splitlines()):
+        out.append(line)
+        if idx == 0 and line.strip() == "---":
+            in_frontmatter = True
+        elif in_frontmatter:
+            in_frontmatter = line.strip() != "---"
+        elif not inserted and line.startswith("# "):
+            out.extend(["", binding])
+            inserted = True
+    if not inserted:
+        raise SystemExit(f"Expected top-level '# ' heading in shared skill {src_path}")
+    return "\n".join(out).rstrip() + "\n"
+
+
+def _collect_packaged_skills(source_root: Path) -> list[tuple[str, str, str]]:
+    packaged: list[tuple[str, str, str]] = []
+    for name in SHARED_SKILL_NAMES:
+        src = SHARED_SKILLS_SRC / name / "SKILL.md"
+        if not src.is_file():
+            raise SystemExit(f"Missing shared skill source: {src}")
+        packaged.append((name, "packaged_from_root_skills", _adapt_shared_skill(name, src, source_root)))
+    for name in AGY_SPECIFIC_SKILL_NAMES:
+        src = AGY_ONLY_SKILLS_SRC / name / "SKILL.md"
+        if not src.is_file():
+            raise SystemExit(f"Missing Antigravity-specific skill template: {src}")
+        packaged.append((name, "agy_specific_template", _render_template(src, source_root)))
+    return sorted(packaged, key=lambda item: item[0])
+
+
+def _smoke_check(python_bin: str, plugin_dir: Path, source_root: Path) -> list[str]:
+    script = str(plugin_dir / "bin" / "kvasir_mcp.py")
+    env = {**os.environ, "KVASIR_SOURCE_ROOT": str(source_root), "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def _smoke(cmd: str) -> dict[str, Any]:
+        proc = subprocess.run([python_bin, script, "--smoke", cmd], env=env, capture_output=True, text=True, timeout=20)
+        if proc.returncode != 0:
+            raise SystemExit(f"MCP {cmd} smoke check failed: {(proc.stderr or proc.stdout).strip()}")
+        return json.loads(proc.stdout)
+
+    init_payload = _smoke("initialize")
+    if init_payload.get("serverInfo", {}).get("name") != "kvasir-agent":
+        raise SystemExit(f"Unexpected MCP serverInfo: {init_payload}")
+    tools = [item["name"] for item in _smoke("tools/list").get("tools", [])]
+    missing = sorted(EXPECTED_TOOLS - set(tools))
+    if missing:
+        raise SystemExit(f"MCP server missing expected tools: {missing}")
+    return tools
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Install or update Kvasir-agent for Antigravity (AGY).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  bash scripts/install_agy.sh /absolute/existing/research-project\n"
+            "  bash scripts/install_agy.sh --global-skills\n"
+            "  bash scripts/install_agy.sh --plugin-only\n"
+        ),
+    )
+    parser.add_argument("project", nargs="?", help="Absolute path to an existing research project (writes skills to <project>/.agents/).")
+    parser.add_argument(
+        "--plugin-dir",
+        default=os.environ.get("AGY_PLUGIN_DIR") or str(Path.home() / ".gemini/config/plugins/kvasir-agent"),
+        help="Target Antigravity plugin directory (default: ~/.gemini/config/plugins/kvasir-agent).",
+    )
+    parser.add_argument("--global-skills", action="store_true", help="Bundle skills and AGY_HOSTS.md inside the plugin directory.")
+    parser.add_argument("--plugin-only", action="store_true", help="Install or update only the MCP plugin bundle.")
+    parser.add_argument(
+        "--python",
+        dest="python_bin",
+        default=os.environ.get("KVASIR_PYTHON") or "python3",
+        help="Python interpreter for dependency check and core MCP server (default: $KVASIR_PYTHON or python3).",
+    )
+    parser.add_argument("--skip-alphaxiv", action="store_true", help="Omit the alphaXiv MCP server from mcp_config.json.")
+    parser.add_argument("--no-remote-mcp", action="store_true", help="Configure only the local core MCP server.")
+    parser.add_argument("--dry-run", action="store_true", help="Print planned actions without writing files.")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON summary.")
+    args = parser.parse_args(argv)
+
+    if int(bool(args.project)) + int(bool(args.global_skills)) + int(bool(args.plugin_only)) != 1:
+        parser.error("Specify exactly one of: /absolute/existing/project, --global-skills, or --plugin-only.")
+    if args.project and (not Path(args.project).is_absolute() or not Path(args.project).is_dir()):
+        parser.error(f"Project path must be an existing absolute directory: {args.project}")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    _check_python(args.python_bin)
+
+    source_root = SOURCE_ROOT.resolve()
+    plugin_dir = Path(args.plugin_dir).expanduser().resolve()
+    mcp_config_path = plugin_dir / "mcp_config.json"
+    packaged_skills = _collect_packaged_skills(source_root)
+
+    if args.project:
+        skills_target_root, skills_scope = Path(args.project).resolve() / ".agents", "project"
+    elif args.global_skills:
+        skills_target_root, skills_scope = plugin_dir, "global_plugin"
+    else:
+        skills_target_root, skills_scope = None, "none"
+
+    mcp_config, auth_configured = _build_mcp_config(
+        python_bin=args.python_bin,
+        source_root=source_root,
+        existing_headers=_load_existing_headers(mcp_config_path),
+        no_remote_mcp=args.no_remote_mcp,
+        skip_alphaxiv=args.skip_alphaxiv,
+    )
+
+    installed_skills = [name for name, _, _ in packaged_skills] if skills_target_root else []
+    summary: dict[str, Any] = {
+        "ok": True,
+        "dry_run": bool(args.dry_run),
+        "source_root": str(source_root),
+        "python": args.python_bin,
+        "plugin_dir": str(plugin_dir),
+        "plugin_install_name": plugin_dir.name,
+        "mcp_servers": list(mcp_config["mcpServers"].keys()),
+        "auth_headers_configured": auth_configured,
+        "skills_scope": skills_scope,
+        "skills_target_root": str(skills_target_root) if skills_target_root else None,
+        "skills": installed_skills,
+        "skill_sources": {name: kind for name, kind, _ in packaged_skills} if skills_target_root else {},
+    }
+    if args.dry_run:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    for rel, mode in (("plugin.json", 0o644), ("bin/kvasir_mcp.py", 0o755), ("bin/cycle_store.py", 0o644)):
+        _atomic_write(plugin_dir / rel, (PLUGIN_SRC / rel).read_text(encoding="utf-8"), mode)
+    _atomic_write(mcp_config_path, json.dumps(mcp_config, indent=2, ensure_ascii=False) + "\n", 0o600)
+
+    if skills_target_root is not None:
+        _atomic_write(skills_target_root / "references" / "AGY_HOSTS.md", _render_template(REF_SRC, source_root), 0o644)
+        for name, _, rendered in packaged_skills:
+            _atomic_write(skills_target_root / "skills" / name / "SKILL.md", rendered, 0o644)
+
+    summary["tools"] = _smoke_check(args.python_bin, plugin_dir, source_root)
+    if args.as_json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"Installed Kvasir-agent Antigravity plugin at: {plugin_dir}")
+    print(f"  MCP servers: {', '.join(summary['mcp_servers'])}")
+    print(f"  Core tools verified ({len(summary['tools'])}): {', '.join(summary['tools'])}")
+    if skills_target_root is not None:
+        print(f"Installed {len(installed_skills)} AGY skills ({skills_scope}) at: {skills_target_root}")
+        print(f"  Skills: {', '.join(installed_skills)}")
+        print(f"  Host contract: {skills_target_root / 'references' / 'AGY_HOSTS.md'}")
+    print(
+        f"Next: ensure the plugin is enabled in Antigravity Customizations (customization://{plugin_dir.name}). "
+        "Research state (<project>/Kvasir-agent/research.yaml) is NOT auto-initialized; run scripts/init_project.sh only when requested."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
