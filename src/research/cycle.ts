@@ -4,7 +4,21 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, TurnEndEvent, BoundaryResult } from "@earendil-works/pi-coding-agent";
 import { Backend, type Payload, type RunTracker } from "../backend.ts";
-import { CycleStore, renderLedger, safePath, type CycleIncumbent } from "./store.ts";
+import {
+  CycleStore,
+  contractLimits,
+  recallNegativeResults,
+  recomputeDirectionCounts,
+  renderContractLines,
+  renderLedger,
+  safePath,
+  validateDirectionGate,
+  type CycleContract,
+  type CycleDecision,
+  type CycleDiagnosticLead,
+  type CycleIncumbent,
+  type CycleScopeStatus,
+} from "./store.ts";
 import type { Worker } from "./worker.ts";
 
 const execFileAsync = promisify(execFile);
@@ -14,7 +28,11 @@ export interface Limits { rounds: number; minutes: number; launches: number }
 export interface DecisionOptions {
   direction?: string;
   intent?: string;
+  decision?: CycleDecision;
+  scopeStatus?: CycleScopeStatus;
+  prevOutcome?: string;
   incumbent?: Omit<CycleIncumbent, "round">;
+  diagnosticLead?: Omit<CycleDiagnosticLead, "round">;
 }
 
 async function gitRead(project: string, args: string[]): Promise<string | undefined> {
@@ -142,14 +160,14 @@ export class ResearchCycle {
     return ctx.signal ? AbortSignal.any([ctx.signal, this.cancellation.signal]) : this.cancellation.signal;
   }
 
-  async start(ctx: ExtensionCommandContext, goal: string, limits: Limits) {
+  async start(ctx: ExtensionCommandContext, goal: string, limits: Limits, contract?: CycleContract) {
     if (this.active || this.busy || this.preparing || this.closing) throw new Error("Pause or stop the current research cycle and let cleanup finish first");
     if (!goal.trim()) throw new Error("Provide a research goal");
     for (const value of Object.values(limits)) if (!Number.isSafeInteger(value) || value <= 0) throw new Error("Research limits must be positive integers");
     const ready = await this.backend.call("ka_research_status", { project: ctx.cwd });
     if (!ready.ok) throw new Error("Initialize this project manually before starting a research cycle");
     await this.store?.release();
-    this.store = await CycleStore.create(ctx.cwd, goal, limits, this.pi.getActiveTools());
+    this.store = await CycleStore.create(ctx.cwd, goal, limits, this.pi.getActiveTools(), contract);
     this.store.state.sessionFile = ctx.sessionManager.getSessionFile();
     this.cancellation = new AbortController(); this.armDeadline(ctx); this.activate();
     await this.prepare(ctx);
@@ -280,25 +298,52 @@ export class ResearchCycle {
     const store = this.store;
     if (!store || !this.active || store.state.phase !== "deciding" || this.busy) throw new Error("No research decision is currently open");
     if (!text.trim()) throw new Error("Provide a complete work order or final summary");
+    validateDirectionGate(store.state, {
+      direction: options?.direction,
+      decision: action === "execute" ? options?.decision : undefined,
+      scopeStatus: options?.scopeStatus,
+      incumbent: options?.incumbent,
+    });
+    const prev = (store.state.ledger || []).find(entry => entry.round === store.state.round);
+    let ledgerChanged = false;
+    if (prev && options?.prevOutcome) {
+      prev.outcome = options.prevOutcome;
+      ledgerChanged = true;
+    }
     if (options?.incumbent) {
       store.state.incumbent = {
         round: store.state.round,
         ...options.incumbent,
         gitRef: options.incumbent.gitRef || await gitHead(store.state.project),
       };
-      const prev = (store.state.ledger || []).find(entry => entry.round === store.state.round);
       if (prev) {
         prev.incumbent = true;
         if (options.incumbent.metric) prev.metric = options.incumbent.metric;
       }
-      await store.saveLedger();
+      ledgerChanged = true;
     }
+    if (options?.diagnosticLead) {
+      const lead: CycleDiagnosticLead = {
+        round: store.state.round,
+        ...options.diagnosticLead,
+        gitRef: options.diagnosticLead.gitRef || await gitHead(store.state.project),
+      };
+      store.state.diagnosticLeads = [
+        ...(store.state.diagnosticLeads || []).filter(item => item.round !== lead.round),
+        lead,
+      ];
+      ledgerChanged = true;
+    }
+    if (ledgerChanged) await store.saveLedger();
     if (action === "finish") {
       try {
         if (store.state.requests.length) await this.stopRuns();
         const receipts = store.state.requests.length ? await this.receipts() : [];
         const sections = [text];
+        const contractLines = renderContractLines(store.state.contract);
+        if (contractLines.length) sections.push(contractLines.join("\n"));
         if (store.state.incumbent) sections.push(`## Final incumbent\n\n${JSON.stringify(store.state.incumbent, null, 2)}\n`);
+        if (store.state.diagnosticLeads?.length) sections.push(`## Diagnostic leads (non-incumbent)\n\n${JSON.stringify(store.state.diagnosticLeads, null, 2)}\n`);
         if (receipts.length) sections.push(`## Actual run receipts at finish\n\n${JSON.stringify(receipts, null, 2)}\n`);
         const report = await store.file("report.md", sections.join("\n\n"));
         if (!this.active) return { ok: true, status: store.state.status, report_path: report };
@@ -319,11 +364,17 @@ export class ResearchCycle {
       const incumbentLine = store.state.incumbent
         ? `Protected incumbent (do not silently overwrite without restore path): ${JSON.stringify(store.state.incumbent)}`
         : "Protected incumbent: none recorded yet.";
-      const directionLine = [options?.direction ? `Direction: ${options.direction}` : "", options?.intent ? `Intent: ${options.intent}` : ""]
-        .filter(Boolean).join(" | ");
+      const directionLine = [
+        options?.direction ? `Direction: ${options.direction}` : "",
+        options?.intent ? `Intent: ${options.intent}` : "",
+        options?.decision ? `Decision: ${options.decision}` : "",
+        options?.scopeStatus ? `Scope: ${options.scopeStatus}` : "",
+      ].filter(Boolean).join(" | ");
+      const contractLines = renderContractLines(store.state.contract);
       const worker = await this.worker("executor", [
         `Project: ${store.state.project}`, `Cycle: ${store.state.id}; round: ${store.state.round}`,
         ...(directionLine ? [directionLine] : []),
+        ...(contractLines.length ? [contractLines.join("\n")] : []),
         incumbentLine,
         `Request keys MUST begin with ${store.state.id}-`,
         `Goal and hard constraints:\n${store.state.goal}`,
@@ -358,12 +409,17 @@ export class ResearchCycle {
           round: store.state.round,
           direction: options?.direction,
           intent: options?.intent,
+          decision: options?.decision,
+          scopeStatus: options?.scopeStatus,
           outcome,
           summary: artifactSummary,
           gitRef: postGitRef,
           artifact: hasArtifact ? artifact : undefined,
           result: store.state.result,
         });
+        const counts = recomputeDirectionCounts(store.state.ledger);
+        store.state.pivotsUsed = counts.pivotsUsed;
+        store.state.supplementsByDirection = counts.supplementsByDirection;
         await store.saveLedger();
         store.state.phase = "ready"; await store.save();
       } catch (error) { await this.interrupt(error); throw error; }
@@ -463,14 +519,23 @@ export class ResearchCycle {
     if (store.state.pauseRequested) { store.state.status = "paused"; await store.save(); this.restore(); return; }
     if (store.exhausted()) { await this.limit(); return; }
     store.state.phase = "preparing"; await store.save();
-    const [receipts, git] = await Promise.all([this.receipts(), gitSnapshot(store.state.project)]);
+    const [receipts, git, negatives] = await Promise.all([
+      this.receipts(),
+      gitSnapshot(store.state.project),
+      recallNegativeResults(store.state.project),
+    ]);
     const previous = store.state.result ? await readFile(store.state.result, "utf8") : "No prior investigation.";
     const ledgerText = renderLedger(store.state);
+    const { policy: pivotPolicy, maxPivots, maxSupplementsPerDirection } = contractLimits(store.state);
     const selectionGoal = store.state.goal;
+    const negBlock = negatives.length
+      ? `## Known Refuted / Negative Results (Project Memory)\n` + negatives.map(item => `- \`${item.record_id}\` (${item.title}; runs=${JSON.stringify(item.run_ids)}): ${item.summary}`).join("\n")
+      : "";
     const facts = (runs: Payload[]) => [
       `Goal and user constraints:\n${store.state.goal}`,
-      `Project: ${store.state.project}\nCycle directory: ${store.directory}\nRound completed: ${store.state.round}/${store.state.maxRounds}\nRemaining milliseconds: ${Math.max(0, store.state.deadline - Date.now())}\nLaunch requests: ${store.state.launches}/${store.state.maxLaunches}\nRecovery note: ${store.state.error || "none"}\nPrevious result path: ${store.state.result || "none"}\nLedger path: ${join(store.directory, "ledger.md")}`,
+      `Project: ${store.state.project}\nCycle directory: ${store.directory}\nRound completed: ${store.state.round}/${store.state.maxRounds}\nRemaining milliseconds: ${Math.max(0, store.state.deadline - Date.now())}\nLaunch requests: ${store.state.launches}/${store.state.maxLaunches}\nDirection guardrails: pivot_policy=${pivotPolicy}, pivots=${store.state.pivotsUsed || 0}/${maxPivots}, max_supplements_per_direction=${maxSupplementsPerDirection}\nRecovery note: ${store.state.error || "none"}\nPrevious result path: ${store.state.result || "none"}\nLedger path: ${join(store.directory, "ledger.md")}`,
       `## Cross-round ledger and incumbent\n${ledgerText.trim()}`,
+      ...(negBlock ? [negBlock] : []),
       `## Read-only Git workspace summary\n${git.summary}`,
       `## Actual experiment receipts\n${JSON.stringify(runs)}`,
       `## Preceding handover excerpt (read full file at path above if shortened)\n${previous.slice(0, 6_000)}`,

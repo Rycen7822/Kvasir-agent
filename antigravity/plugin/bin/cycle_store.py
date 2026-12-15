@@ -14,13 +14,27 @@ from jsonschema import Draft202012Validator
 
 from kvasir_agent.services.evidence import EvidenceService
 from kvasir_agent.services.evidence_contracts import EvidenceError
+from kvasir_agent.services.research_records import negative_result_summary
 
 CYCLE_ID_RE = re.compile(r"^c_[a-f0-9]{16}$")
 VALID_STATUSES = {"active", "paused", "stopped", "completed", "limited", "interrupted"}
 VALID_PHASES = {"preparing", "deciding", "executing", "ready"}
 VALID_INTENTS = ["explore_new", "refine_incumbent", "discriminate", "verify_robustness", "surgical_repair", "explain_fixed"]
 VALID_OUTCOMES = ["completed", "established", "exploratory", "refuted", "stalled", "failed", "partial"]
+VALID_DECISIONS = ["continue", "supplement", "pivot", "stop_inconclusive", "stop_refuted"]
+VALID_SCOPE_STATUSES = ["original", "narrowed_diagnostic", "secondary_only"]
+VALID_PIVOT_POLICIES = ["allow_alternatives", "fixed_method", "replication"]
+DEFAULT_MAX_PIVOTS = 1
+DEFAULT_MAX_SUPPLEMENTS_PER_DIRECTION = 1
+MAX_RECALLED_NEGATIVE_RESULTS = 10
 _PATH_PROP = {"type": "string", "minLength": 1, "maxLength": 1024}
+_RECORD_PROPS = {
+    "summary": {"type": "string", "minLength": 1, "maxLength": 500},
+    "metric": {"type": "string", "minLength": 1, "maxLength": 200},
+    "run_id": {"type": "string", "minLength": 1, "maxLength": 80},
+    "candidate_path": _PATH_PROP,
+    "git_ref": {"type": "string", "minLength": 1, "maxLength": 64},
+}
 
 CYCLE_TOOL_DEFINITION: dict[str, Any] = {
     "name": "ka_research_cycle",
@@ -50,19 +64,37 @@ CYCLE_TOOL_DEFINITION: dict[str, Any] = {
             "direction": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Short direction tag for cross-round ledger and stagnation checks."},
             "intent": {"type": "string", "enum": VALID_INTENTS},
             "outcome": {"type": "string", "enum": VALID_OUTCOMES},
+            "decision": {"type": "string", "enum": VALID_DECISIONS, "description": "Optional direction-gate decision for this round (record_round)."},
+            "scope_status": {"type": "string", "enum": VALID_SCOPE_STATUSES, "description": "Whether this round evaluates the original target or a narrowed/secondary scope (record_round/finish)."},
             "metric": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Compact observed metric summary for the ledger."},
-            "incumbent": {
+            "contract": {
                 "type": "object",
                 "properties": {
-                    "summary": {"type": "string", "minLength": 1, "maxLength": 500},
-                    "metric": {"type": "string", "minLength": 1, "maxLength": 200},
-                    "run_id": {"type": "string", "minLength": 1, "maxLength": 80},
-                    "candidate_path": _PATH_PROP,
-                    "git_ref": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "primary_prediction": {"type": "string", "minLength": 1, "maxLength": 2000},
+                    "strongest_comparator": {"type": "string", "minLength": 1, "maxLength": 1000},
+                    "success_criterion": {"type": "string", "minLength": 1, "maxLength": 2000},
+                    "falsification_criterion": {"type": "string", "minLength": 1, "maxLength": 2000},
+                    "pivot_policy": {"type": "string", "enum": VALID_PIVOT_POLICIES},
+                    "max_pivots": {"type": "integer", "minimum": 0, "maximum": 20},
+                    "max_supplements_per_direction": {"type": "integer", "minimum": 0, "maximum": 10},
+                    "backup_directions": {"type": "array", "maxItems": 20, "items": {"type": "string", "minLength": 1, "maxLength": 200}},
                 },
+                "additionalProperties": False,
+                "description": "Optional frozen target contract (action=start only; create only when explicitly requested by user).",
+            },
+            "incumbent": {
+                "type": "object",
+                "properties": _RECORD_PROPS,
                 "required": ["summary"],
                 "additionalProperties": False,
-                "description": "Explicitly record/promote the current validated incumbent (record_round or finish).",
+                "description": "Explicitly record/promote the current validated incumbent under original scope (record_round or finish).",
+            },
+            "diagnostic_lead": {
+                "type": "object",
+                "properties": {**_RECORD_PROPS, "scope": {"type": "string", "minLength": 1, "maxLength": 300}},
+                "required": ["summary"],
+                "additionalProperties": False,
+                "description": "Record a narrowed/diagnostic finding separately without overwriting the original-target incumbent.",
             },
         },
         "required": ["project", "action"],
@@ -139,23 +171,178 @@ def _ledger_entries(state: dict[str, Any]) -> list[dict[str, Any]]:
     return [e for e in (state.get("ledger") or []) if isinstance(e, dict)]
 
 
+def _normalize_contract(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or not raw:
+        return None
+    mapping = (
+        ("primary_prediction", "primaryPrediction"),
+        ("strongest_comparator", "strongestComparator"),
+        ("success_criterion", "successCriterion"),
+        ("falsification_criterion", "falsificationCriterion"),
+        ("pivot_policy", "pivotPolicy"),
+        ("max_pivots", "maxPivots"),
+        ("max_supplements_per_direction", "maxSupplementsPerDirection"),
+        ("backup_directions", "backupDirections"),
+    )
+    out: dict[str, Any] = {}
+    for src, dst in mapping:
+        val = raw.get(src)
+        if val is None:
+            continue
+        if isinstance(val, str):
+            val = val.strip()
+            if not val:
+                continue
+        elif isinstance(val, list):
+            val = [item.strip() for item in val if isinstance(item, str) and item.strip()]
+            if not val:
+                continue
+        out[dst] = val
+    return out or None
+
+
+def _contract_limits(state: dict[str, Any]) -> tuple[str, int, int]:
+    contract = state.get("contract") if isinstance(state.get("contract"), dict) else {}
+    policy = contract.get("pivotPolicy") if contract.get("pivotPolicy") in VALID_PIVOT_POLICIES else "allow_alternatives"
+    max_pivots = contract["maxPivots"] if isinstance(contract.get("maxPivots"), int) and not isinstance(contract.get("maxPivots"), bool) else DEFAULT_MAX_PIVOTS
+    max_sup = (
+        contract["maxSupplementsPerDirection"]
+        if isinstance(contract.get("maxSupplementsPerDirection"), int) and not isinstance(contract.get("maxSupplementsPerDirection"), bool)
+        else DEFAULT_MAX_SUPPLEMENTS_PER_DIRECTION
+    )
+    return policy, max_pivots, max_sup
+
+
+def _recompute_direction_counts(entries: list[dict[str, Any]]) -> tuple[int, dict[str, int]]:
+    pivots = 0
+    supplements: dict[str, int] = {}
+    for entry in entries:
+        dec = entry.get("decision")
+        if dec == "pivot":
+            pivots += 1
+        elif dec == "supplement":
+            key = (entry.get("direction") or "").strip() or "_default"
+            supplements[key] = supplements.get(key, 0) + 1
+    return pivots, supplements
+
+
+def _validate_direction_gate(
+    state: dict[str, Any],
+    *,
+    round_num: int,
+    direction: str | None,
+    decision: str | None,
+    scope_status: str | None,
+    incumbent: dict[str, Any] | None,
+) -> None:
+    if isinstance(incumbent, dict) and scope_status in {"narrowed_diagnostic", "secondary_only"}:
+        raise EvidenceError(
+            "scope_narrowed_incumbent",
+            "Cannot promote incumbent under narrowed_diagnostic or secondary_only scope; record as diagnostic_lead instead.",
+        )
+    if decision not in {"pivot", "supplement"}:
+        return
+    policy, max_pivots, max_sup = _contract_limits(state)
+    prior_entries = [e for e in _ledger_entries(state) if e.get("round") != round_num]
+    prior_pivots, prior_sup_map = _recompute_direction_counts(prior_entries)
+    if decision == "pivot":
+        if policy in {"fixed_method", "replication"}:
+            raise EvidenceError("pivot_not_allowed", f"Automatic pivot is disabled under pivot_policy='{policy}'.")
+        if prior_pivots >= max_pivots:
+            raise EvidenceError("pivot_limit_reached", f"Pivot budget exhausted ({prior_pivots}/{max_pivots}); stop and report to user.")
+    elif decision == "supplement":
+        dir_key = (direction or "").strip() or "_default"
+        used = prior_sup_map.get(dir_key, 0)
+        if used >= max_sup:
+            raise EvidenceError(
+                "supplement_limit_reached",
+                f"Supplement budget exhausted for direction '{dir_key}' ({used}/{max_sup}); pivot or stop honestly.",
+            )
+
+
 def _stagnation_warning(ledger: list[dict[str, Any]]) -> str | None:
     if len(ledger) < 2:
         return None
     last_dir = (ledger[-1].get("direction") or "").strip()
-    if not last_dir:
-        return None
-    streak = 0
+    same_dir_streak, unimproved_streak, same_open = 0, 0, bool(last_dir)
     for entry in reversed(ledger):
-        if (entry.get("direction") or "").strip() != last_dir or entry.get("incumbent"):
+        is_orig_inc = bool(entry.get("incumbent")) and (entry.get("scopeStatus") or "original") == "original"
+        if is_orig_inc or entry.get("decision") == "pivot":
             break
-        streak += 1
-    if streak >= 2:
+        unimproved_streak += 1
+        if same_open and (entry.get("direction") or "").strip() == last_dir:
+            same_dir_streak += 1
+        else:
+            same_open = False
+    if same_dir_streak >= 2:
         return (
-            f"Stagnation notice: {streak} consecutive rounds stayed in direction '{last_dir}' without updating the "
+            f"Stagnation notice: {same_dir_streak} consecutive rounds stayed in direction '{last_dir}' without updating the "
             "incumbent; prefer a discriminating experiment, structural pivot, or calibrated stopping."
         )
+    if unimproved_streak >= 2:
+        label = last_dir or "unspecified"
+        return (
+            f"Stagnation notice: {unimproved_streak} consecutive rounds made no original-target incumbent progress "
+            f"(latest direction '{label}', without a counted pivot); avoid relabeling or scope narrowing — "
+            "run a decisive comparison, pivot within budget, or stop honestly."
+        )
     return None
+
+
+def _recall_negative_results(project: str) -> list[dict[str, Any]]:
+    index_path = Path(project).resolve() / "Kvasir-agent" / "research" / "index.json"
+    if not index_path.is_file():
+        return []
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        entries = index.get("entries") if isinstance(index, dict) else None
+        if not isinstance(entries, list):
+            return []
+    except (OSError, ValueError):
+        return []
+    recalled: list[dict[str, Any]] = []
+    for entry in reversed(entries):
+        if not isinstance(entry, dict) or entry.get("kind") != "negative_result":
+            continue
+        summary = entry.get("summary")
+        if not summary and isinstance(entry.get("record_path"), str):
+            try:
+                rec = json.loads(Path(entry["record_path"]).read_text(encoding="utf-8"))
+                summary = negative_result_summary(rec.get("document", {}).get("metadata", {}))
+            except (OSError, ValueError, AttributeError):
+                summary = ""
+        recalled.append({
+            "record_id": entry.get("record_id"),
+            "title": entry.get("title"),
+            "revision": entry.get("revision"),
+            "direction_id": entry.get("direction_id"),
+            "run_ids": entry.get("run_ids") or [],
+            "summary": summary or entry.get("title") or "",
+        })
+        if len(recalled) >= MAX_RECALLED_NEGATIVE_RESULTS:
+            break
+    return recalled
+
+
+def _render_contract_lines(contract: dict[str, Any] | None) -> list[str]:
+    if not isinstance(contract, dict) or not contract:
+        return []
+    lines = ["## Frozen Target Contract (Immutable)", ""]
+    labels = (
+        ("primaryPrediction", "Primary prediction"),
+        ("strongestComparator", "Strongest comparator"),
+        ("successCriterion", "Success criterion"),
+        ("falsificationCriterion", "Falsification criterion"),
+        ("pivotPolicy", "Pivot policy"),
+        ("maxPivots", "Max pivots"),
+        ("maxSupplementsPerDirection", "Max supplements per direction"),
+    )
+    for key, label in labels:
+        if key in contract:
+            lines.append(f"- **{label}**: {contract[key]}")
+    if contract.get("backupDirections"):
+        lines.append(f"- **Backup directions**: {', '.join(contract['backupDirections'])}")
+    return lines
 
 
 def _cell(value: Any, limit: int = 90) -> str:
@@ -179,21 +366,34 @@ def _render_ledger(state: dict[str, Any]) -> str:
         lines.append(f"- **Current incumbent**: {inc['summary']} ({details})")
     else:
         lines.append("- **Current incumbent**: none recorded")
+    policy, max_pivots, max_sup = _contract_limits(state)
+    pivots_used = int(state.get("pivotsUsed", 0))
+    sup_map = state.get("supplementsByDirection") or {}
+    if state.get("contract") or pivots_used or sup_map:
+        sup_text = ", ".join(f"{k}={v}/{max_sup}" for k, v in sorted(sup_map.items())) or "none"
+        lines.append(f"- **Direction guardrails**: pivot_policy={policy}, pivots={pivots_used}/{max_pivots}, supplements=[{sup_text}]")
+    leads = [item for item in (state.get("diagnosticLeads") or []) if isinstance(item, dict) and item.get("summary")]
+    if leads:
+        lines.append(f"- **Diagnostic leads (non-incumbent)**: {len(leads)} recorded (latest r{leads[-1].get('round', '-')}: {leads[-1]['summary']})")
     entries = _ledger_entries(state)
     warning = _stagnation_warning(entries)
     if warning:
         lines.append(f"- **Warning**: {warning}")
+    contract_lines = _render_contract_lines(state.get("contract"))
+    if contract_lines:
+        lines.extend(["", *contract_lines])
     if not entries:
         lines.extend(["", "No completed rounds yet."])
         return "\n".join(lines) + "\n"
     lines.extend([
         "",
-        "| Round | Direction | Intent | Outcome | Metric | Incumbent | Git | Summary |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Round | Direction | Intent | Decision | Scope | Outcome | Metric | Incumbent | Git | Summary |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         *(
-            f"| {e.get('round', '-')} | {_cell(e.get('direction'), 32)} | {_cell(e.get('intent'), 24)} | "
-            f"{_cell(e.get('outcome'), 20)} | {_cell(e.get('metric'), 32)} | "
-            f"{'yes' if e.get('incumbent') else '-'} | {_cell(e.get('gitRef'), 12)} | {_cell(e.get('summary'), 100)} |"
+            f"| {e.get('round', '-')} | {_cell(e.get('direction'), 32)} | {_cell(e.get('intent'), 20)} | "
+            f"{_cell(e.get('decision'), 18)} | {_cell(e.get('scopeStatus'), 20)} | "
+            f"{_cell(e.get('outcome'), 16)} | {_cell(e.get('metric'), 28)} | "
+            f"{'yes' if e.get('incumbent') else '-'} | {_cell(e.get('gitRef'), 12)} | {_cell(e.get('summary'), 90)} |"
             for e in entries
         ),
     ])
@@ -204,16 +404,31 @@ def _save_ledger(directory: Path, state: dict[str, Any]) -> Path:
     return _atomic_write(_safe_path(directory, "ledger.md"), _render_ledger(state))
 
 
+def _build_record_entry(round_num: int, raw: dict[str, Any], git_ref: str | None, *, include_scope: bool = False) -> dict[str, Any]:
+    entry: dict[str, Any] = {"round": round_num, "summary": raw["summary"].strip()}
+    fields = (("metric", "metric"), ("run_id", "runId"), ("candidate_path", "candidatePath"), ("git_ref", "gitRef"))
+    if include_scope:
+        fields = (("scope", "scope"), *fields)
+    for src_key, dst_key in fields:
+        if raw.get(src_key):
+            entry[dst_key] = raw[src_key]
+    if "gitRef" not in entry and git_ref:
+        entry["gitRef"] = git_ref
+    return entry
+
+
 def _apply_incumbent(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None) -> None:
+    if isinstance(raw, dict):
+        state["incumbent"] = _build_record_entry(int(state["round"]), raw, git_ref)
+
+
+def _apply_diagnostic_lead(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None) -> None:
     if not isinstance(raw, dict):
         return
-    incumbent: dict[str, Any] = {"round": int(state["round"]), "summary": raw["summary"].strip()}
-    for src_key, dst_key in (("metric", "metric"), ("run_id", "runId"), ("candidate_path", "candidatePath"), ("git_ref", "gitRef")):
-        if raw.get(src_key):
-            incumbent[dst_key] = raw[src_key]
-    if "gitRef" not in incumbent and git_ref:
-        incumbent["gitRef"] = git_ref
-    state["incumbent"] = incumbent
+    lead = _build_record_entry(int(state["round"]), raw, git_ref, include_scope=True)
+    leads = [item for item in (state.get("diagnosticLeads") or []) if isinstance(item, dict) and item.get("round") != lead["round"]]
+    leads.append(lead)
+    state["diagnosticLeads"] = leads
 
 
 def _cycles_root(project: str) -> tuple[Path, Path]:
@@ -241,6 +456,9 @@ def _load_cycle(project: str, cycle_id: str) -> tuple[Path, dict[str, Any]]:
     ):
         raise EvidenceError("state_error", "Invalid research cycle state.json.")
     state.setdefault("ledger", [])
+    state.setdefault("pivotsUsed", 0)
+    state.setdefault("supplementsByDirection", {})
+    state.setdefault("diagnosticLeads", [])
     return directory, state
 
 
@@ -298,6 +516,8 @@ def _budget_view(state: dict[str, Any], directory: Path) -> dict[str, Any]:
     remaining_ms = max(0, int(state["deadline"]) - _now_ms())
     remaining_rounds = max(0, int(state["maxRounds"]) - int(state["round"]))
     entries = _ledger_entries(state)
+    policy, max_pivots, max_sup = _contract_limits(state)
+    pivots_used = int(state.get("pivotsUsed", 0))
     return {
         "cycle_id": state["id"],
         "status": state["status"],
@@ -314,7 +534,15 @@ def _budget_view(state: dict[str, Any], directory: Path) -> dict[str, Any]:
         "directory": str(directory),
         "task_path": str(directory / "task.md"),
         "ledger_path": str(directory / "ledger.md"),
+        "contract": state.get("contract"),
+        "pivot_policy": policy,
+        "pivots_used": pivots_used,
+        "max_pivots": max_pivots,
+        "remaining_pivots": max(0, max_pivots - pivots_used),
+        "max_supplements_per_direction": max_sup,
+        "supplements_by_direction": dict(state.get("supplementsByDirection") or {}),
         "incumbent": state.get("incumbent"),
+        "diagnostic_leads": list(state.get("diagnosticLeads") or []),
         "stagnation_warning": _stagnation_warning(entries),
         "result": state.get("result"),
         "error": state.get("error"),
@@ -334,6 +562,7 @@ def _action_start(project: str, args: dict[str, Any]) -> dict[str, Any]:
     cycle_id = f"c_{uuid4().hex[:16]}"
     directory = _safe_path(canonical, f"Kvasir-agent/research/cycles/{cycle_id}")
     directory.mkdir(parents=True, exist_ok=False)
+    contract = _normalize_contract(args.get("contract"))
     state: dict[str, Any] = {
         "version": 1,
         "id": cycle_id,
@@ -349,12 +578,23 @@ def _action_start(project: str, args: dict[str, Any]) -> dict[str, Any]:
         "requests": [],
         "previousTools": [],
         "pauseRequested": False,
+        "pivotsUsed": 0,
+        "supplementsByDirection": {},
+        "diagnosticLeads": [],
         "ledger": [],
     }
-    _atomic_write(_safe_path(directory, "task.md"), goal + "\n")
+    if contract:
+        state["contract"] = contract
+    task_lines = [goal]
+    contract_lines = _render_contract_lines(contract)
+    if contract_lines:
+        task_lines.extend(["", *contract_lines])
+    _atomic_write(_safe_path(directory, "task.md"), "\n".join(task_lines) + "\n")
     _save_ledger(directory, state)
     _save_state(directory, state)
-    return _ok_view(state, directory)
+    negatives = _recall_negative_results(str(canonical))
+    extra = {"known_negative_results": negatives} if negatives else {}
+    return _ok_view(state, directory, **extra)
 
 
 def _action_status(project: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -408,7 +648,9 @@ def _action_prepare_round(project: str, directory: Path, state: dict[str, Any]) 
             prev_text = prev_file.read_text(encoding="utf-8")[:6000]
     ledger_md = _render_ledger(state).strip()
     _save_ledger(directory, state)
-    observation = "\n\n".join([
+    negatives = _recall_negative_results(project)
+    policy, max_pivots, max_sup = _contract_limits(state)
+    obs_sections = [
         f"# Round {round_tag} Reconstructed Observation",
         f"## Goal and Constraints\n{state['goal']}",
         (
@@ -416,13 +658,24 @@ def _action_prepare_round(project: str, directory: Path, state: dict[str, Any]) 
             f"- Project: `{state['project']}`\n"
             f"- Round: {state['round']}/{state['maxRounds']} | Launches: {state['launches']}/{state['maxLaunches']} "
             f"| Remaining ms: {max(0, int(state['deadline']) - _now_ms())}\n"
+            f"- Direction Guardrails: pivot_policy=`{policy}`, pivots={int(state.get('pivotsUsed', 0))}/{max_pivots}, "
+            f"max_supplements_per_direction={max_sup}\n"
             f"- Ledger: `{directory / 'ledger.md'}` | Previous result: `{prev_path_str}`"
         ),
         ledger_md,
+    ]
+    if negatives:
+        neg_lines = [
+            f"- `{item['record_id']}` ({item['title']}; runs={item['run_ids']}): {item['summary']}"
+            for item in negatives
+        ]
+        obs_sections.append("## Known Refuted / Negative Results (Project Memory)\n" + "\n".join(neg_lines))
+    obs_sections.extend([
         f"## Read-Only Git Workspace Summary\n{git_summary}",
         f"## Tracked Managed Runs\n{json.dumps(receipts, indent=2, ensure_ascii=False)}",
         f"## Preceding Handover Excerpt (read full file at path above if shortened)\n{prev_text}",
-    ]) + "\n"
+    ])
+    observation = "\n\n".join(obs_sections) + "\n"
     obs_rel = f"rounds/{round_tag}/observation.md"
     obs_path = _atomic_write(_safe_path(directory, obs_rel), observation)
     state["observation"] = obs_rel
@@ -443,6 +696,19 @@ def _action_prepare_round(project: str, directory: Path, state: dict[str, Any]) 
 def _action_record_round(project: str, directory: Path, state: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     if state["round"] <= 0:
         raise EvidenceError("invalid_state", "Call prepare_round before record_round.")
+    if "contract" in args:
+        raise EvidenceError("invalid_arguments", "contract is frozen at action=start and cannot be modified later.")
+    round_num = int(state["round"])
+    decision = args.get("decision")
+    scope_status = args.get("scope_status")
+    _validate_direction_gate(
+        state,
+        round_num=round_num,
+        direction=args.get("direction"),
+        decision=decision,
+        scope_status=scope_status,
+        incumbent=args.get("incumbent"),
+    )
     cycle_id = state["id"]
     existing = {item["key"]: dict(item) for item in state.get("requests", []) if isinstance(item, dict) and item.get("key")}
     for key in args.get("request_keys") or []:
@@ -464,11 +730,12 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
             existing.setdefault(key, {"key": key})["runId"] = rid
     state["requests"] = list(existing.values())
     state["launches"] = len(state["requests"])
-    round_tag = f"{state['round']:04d}"
+    round_tag = f"{round_num:04d}"
     receipts = _lookup_requests(project, state["requests"])
     git_ref = _git_head(project)
     promoted = isinstance(args.get("incumbent"), dict)
     _apply_incumbent(state, args.get("incumbent"), git_ref)
+    _apply_diagnostic_lead(state, args.get("diagnostic_lead"), git_ref)
 
     lines = [f"# Round {round_tag} Result", ""]
     if args.get("summary"):
@@ -476,6 +743,8 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
     for label, field in (
         ("Direction", "direction"),
         ("Intent", "intent"),
+        ("Decision", "decision"),
+        ("Scope Status", "scope_status"),
         ("Outcome", "outcome"),
         ("Metric", "metric"),
         ("Assessment", "assessment_path"),
@@ -488,9 +757,9 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
     result_rel = f"rounds/{round_tag}/result.md"
     result_path = _atomic_write(_safe_path(directory, result_rel), "\n".join(lines).rstrip() + "\n")
 
-    ledger: list[dict[str, Any]] = [e for e in (state.get("ledger") or []) if isinstance(e, dict) and e.get("round") != state["round"]]
-    ledger.append({
-        "round": int(state["round"]),
+    ledger: list[dict[str, Any]] = [e for e in (state.get("ledger") or []) if isinstance(e, dict) and e.get("round") != round_num]
+    entry: dict[str, Any] = {
+        "round": round_num,
         "direction": args.get("direction"),
         "intent": args.get("intent"),
         "outcome": args.get("outcome") or "completed",
@@ -500,8 +769,14 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
         "gitRef": git_ref,
         "artifact": args.get("artifact_path"),
         "result": result_rel,
-    })
+    }
+    if decision:
+        entry["decision"] = decision
+    if scope_status:
+        entry["scopeStatus"] = scope_status
+    ledger.append(entry)
     state["ledger"] = ledger
+    state["pivotsUsed"], state["supplementsByDirection"] = _recompute_direction_counts(ledger)
     _save_ledger(directory, state)
 
     state["result"], state["phase"] = result_rel, "ready"
@@ -559,17 +834,37 @@ def _action_stop(project: str, directory: Path, state: dict[str, Any], args: dic
 
 
 def _action_finish(project: str, directory: Path, state: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    if "contract" in args:
+        raise EvidenceError("invalid_arguments", "contract is frozen at action=start and cannot be modified later.")
     summary = (args.get("summary") or "").strip()
     if not summary:
         raise EvidenceError("invalid_arguments", "action=finish requires a non-empty summary.")
-    git_ref = _git_head(project) if isinstance(args.get("incumbent"), dict) and not args["incumbent"].get("git_ref") else None
+    _validate_direction_gate(
+        state,
+        round_num=int(state["round"]),
+        direction=args.get("direction"),
+        decision=None,
+        scope_status=args.get("scope_status"),
+        incumbent=args.get("incumbent"),
+    )
+    need_git = (
+        (isinstance(args.get("incumbent"), dict) and not args["incumbent"].get("git_ref"))
+        or (isinstance(args.get("diagnostic_lead"), dict) and not args["diagnostic_lead"].get("git_ref"))
+    )
+    git_ref = _git_head(project) if need_git else None
     _apply_incumbent(state, args.get("incumbent"), git_ref)
+    _apply_diagnostic_lead(state, args.get("diagnostic_lead"), git_ref)
     _save_ledger(directory, state)
     state["status"], state["phase"] = "completed", "ready"
     receipts = _lookup_requests(project, state.get("requests", []))
     lines = [f"# Research Cycle {state['id']} Report", "", summary]
+    contract_lines = _render_contract_lines(state.get("contract"))
+    if contract_lines:
+        lines.extend(["", *contract_lines])
     if state.get("incumbent"):
         lines.extend(["", "## Final Incumbent", "", f"```json\n{json.dumps(state['incumbent'], indent=2, ensure_ascii=False)}\n```"])
+    if state.get("diagnosticLeads"):
+        lines.extend(["", "## Diagnostic Leads (Non-Incumbent)", "", f"```json\n{json.dumps(state['diagnosticLeads'], indent=2, ensure_ascii=False)}\n```"])
     lines.extend(_format_receipt_lines("Managed Runs", receipts))
     report_path = _atomic_write(_safe_path(directory, "report.md"), "\n".join(lines).rstrip() + "\n")
     state["result"] = "report.md"

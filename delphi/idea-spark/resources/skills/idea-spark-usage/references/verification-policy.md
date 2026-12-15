@@ -41,6 +41,9 @@ Treat every proposed objection as an **untrusted hypothesis**. Actively try to d
 4. **`route_obstruction` (Required for `reject`)**:
    - Required to justify abandoning the current mechanism route (`reject`): concrete evidence of a fundamental obstruction (exact prior-art subsumption of the core mechanism, falsified indispensable assumption, or logical/mathematical contradiction) that local changes cannot resolve while preserving the route.
    - In `open_discussion` rebuttals: narrowing the claim is a scope change (`RegimeTransition`), not a verified repair of the original claim; proposing a future experiment does not establish that the experiment will succeed.
+5. **Vacuous Narrowing (`scope-deflated`) vs. User-Directed Iteration**:
+   - Distinguish **user-directed reframing** (the user explicitly narrows or redirects `ResearchGoal` during rapid ideation — always allowed, zero extra contract bureaucracy) from **silent agent scope-deflation** (facing a `route_obstruction`, an author piles restrictive caveats onto a proposal or rebuttal to shrink it into an unobjectionable edge case while presenting the defect as repaired).
+   - When silent scope-deflation occurs, mark the finding **`scope-deflated`** instead of treating the route as cleanly repaired, and surface the explicit decision to the human (accept the narrower problem explicitly, or revisit alternative `IdeaCard` candidates from the pool). Do NOT auto-generate downstream experiment contracts during ideation unless the user explicitly asks.
 
 ## 4. Feedback as a Separate Object & Exact-Text Audit
 

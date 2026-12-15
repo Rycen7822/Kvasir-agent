@@ -1,14 +1,24 @@
+import { readFile, realpath } from "node:fs/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Backend, domainTools } from "./backend.ts";
 import { ResearchCycle } from "./research/cycle.ts";
-import { CycleStore } from "./research/store.ts";
+import { CycleStore, normalizeContract, safePath } from "./research/store.ts";
 import { sdkWorker } from "./research/worker.ts";
 
 export function registerKvasir(pi: ExtensionAPI) {
   const backend = new Backend();
   const cycle = new ResearchCycle(pi, backend, sdkWorker(backend));
   for (const tool of domainTools(backend)) pi.registerTool(tool);
+  const recordFields = {
+    summary: Type.String({ minLength: 1, maxLength: 500 }),
+    metric: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+    run_id: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+    candidate_path: Type.Optional(Type.String({ minLength: 1, maxLength: 1024 })),
+    git_ref: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  };
+  const mapRecord = <T extends { summary: string; metric?: string; run_id?: string; candidate_path?: string; git_ref?: string; scope?: string }>(raw?: T) =>
+    raw ? { summary: raw.summary, metric: raw.metric, runId: raw.run_id, candidatePath: raw.candidate_path, gitRef: raw.git_ref, ...(raw.scope ? { scope: raw.scope } : {}) } : undefined;
   pi.registerTool({
     name: "ka_research_step", label: "Research decision", defaultActive: false,
     description: "Execute one bounded research work order in a fresh Pi session, or finish the active cycle. Available only in research mode.",
@@ -22,28 +32,38 @@ export function registerKvasir(pi: ExtensionAPI) {
         Type.Literal("explore_new"), Type.Literal("refine_incumbent"), Type.Literal("discriminate"),
         Type.Literal("verify_robustness"), Type.Literal("surgical_repair"), Type.Literal("explain_fixed"),
       ])),
-      incumbent: Type.Optional(Type.Object({
-        summary: Type.String({ minLength: 1, maxLength: 500 }),
-        metric: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
-        run_id: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
-        candidate_path: Type.Optional(Type.String({ minLength: 1, maxLength: 1024 })),
-        git_ref: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      decision: Type.Optional(Type.Union([
+        Type.Literal("continue"), Type.Literal("supplement"), Type.Literal("pivot"),
+        Type.Literal("stop_inconclusive"), Type.Literal("stop_refuted"),
+      ])),
+      scope_status: Type.Optional(Type.Union([
+        Type.Literal("original"), Type.Literal("narrowed_diagnostic"), Type.Literal("secondary_only"),
+      ])),
+      prev_outcome: Type.Optional(Type.Union([
+        Type.Literal("completed"), Type.Literal("established"), Type.Literal("exploratory"),
+        Type.Literal("refuted"), Type.Literal("stalled"), Type.Literal("failed"), Type.Literal("partial"),
+      ])),
+      incumbent: Type.Optional(Type.Object(recordFields, { additionalProperties: false })),
+      diagnostic_lead: Type.Optional(Type.Object({
+        ...recordFields,
+        scope: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })),
       }, { additionalProperties: false })),
     }, { additionalProperties: false }),
     async execute(_id, args, signal, _update, ctx) {
-      const incumbent = args.incumbent ? {
-        summary: args.incumbent.summary,
-        metric: args.incumbent.metric,
-        runId: args.incumbent.run_id,
-        candidatePath: args.incumbent.candidate_path,
-        gitRef: args.incumbent.git_ref,
-      } : undefined;
       const result = await cycle.decision(
         args.action,
         args.action === "execute" ? args.work_order || "" : args.summary || "",
         ctx,
         signal,
-        { direction: args.direction, intent: args.intent, incumbent },
+        {
+          direction: args.direction,
+          intent: args.intent,
+          decision: args.decision,
+          scopeStatus: args.scope_status,
+          prevOutcome: args.prev_outcome,
+          incumbent: mapRecord(args.incumbent),
+          diagnosticLead: mapRecord(args.diagnostic_lead),
+        },
       );
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
     },
@@ -57,13 +77,35 @@ export function registerKvasir(pi: ExtensionAPI) {
         if (action === "start") {
           if (!ctx.isIdle()) throw new Error("Start research when the current Pi operation is idle");
           const limits = { rounds: 4, minutes: 60, launches: 8 };
+          const rawContract: Record<string, unknown> = {};
+          let contractPath: string | undefined;
           let goal = parts.join(" ");
           while (goal.startsWith("--")) {
-            const flag = /^--(rounds|minutes|launches)\s+(\d+)(?:\s+|$)/.exec(goal);
-            if (!flag) throw new Error("Use positive --rounds, --minutes and --launches before the goal");
-            limits[flag[1] as keyof typeof limits] = Number(flag[2]); goal = goal.slice(flag[0].length);
+            const flag = /^--(rounds|minutes|launches|max-pivots|max-supplements|pivot-policy|contract)\s+(\S+)(?:\s+|$)/.exec(goal);
+            if (!flag) throw new Error("Use valid --rounds, --minutes, --launches, --max-pivots, --max-supplements, --pivot-policy or --contract flags before the goal");
+            const [, name, value] = flag;
+            if (name === "rounds" || name === "minutes" || name === "launches") {
+              if (!/^\d+$/.test(value)) throw new Error(`Use a positive integer for --${name}`);
+              limits[name] = Number(value);
+            } else if (name === "max-pivots" || name === "max-supplements") {
+              if (!/^\d+$/.test(value)) throw new Error(`Use a nonnegative integer for --${name}`);
+              rawContract[name === "max-pivots" ? "max_pivots" : "max_supplements_per_direction"] = Number(value);
+            } else if (name === "pivot-policy") {
+              rawContract.pivot_policy = value;
+            } else if (name === "contract") {
+              contractPath = value;
+            }
+            goal = goal.slice(flag[0].length);
           }
-          result = await cycle.start(ctx, goal, limits);
+          let mergedContract: Record<string, unknown> | undefined;
+          if (contractPath) {
+            const target = await safePath(await realpath(ctx.cwd), contractPath);
+            const loaded = JSON.parse(await readFile(target, "utf8")) as Record<string, unknown>;
+            mergedContract = { ...loaded, ...rawContract };
+          } else if (Object.keys(rawContract).length) {
+            mergedContract = rawContract;
+          }
+          result = await cycle.start(ctx, goal, limits, normalizeContract(mergedContract));
         } else if (action === "resume") {
           if (!ctx.isIdle()) throw new Error("Resume research when Pi is idle");
           result = await cycle.resume(ctx, parts[0] || "");

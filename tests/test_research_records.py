@@ -6,7 +6,7 @@ import sys
 from kvasir_agent.services.evidence import EvidenceService
 from kvasir_agent.services.research_records import ResearchRecords
 from kvasir_agent.services.research_state import now
-from test_evidence_v3 import project, write, legacy
+from test_evidence_v3 import finish, legacy, project, start, write
 from kvasir_agent.services.explicit_migration import Migration
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -120,3 +120,104 @@ def test_concurrent_research_registration_keeps_all_authority_and_index_entries(
     index = json.loads(state.path("research/index.json").read_text())
     assert len(index["entries"]) == 8
     assert len({entry["record_id"] for entry in index["entries"]}) == 8
+
+
+def test_narrowed_claim_validation_and_negative_result_index_summary(project):
+    root, state, _ = project
+    records = ResearchRecords(str(root))
+    failed_run = start(project, key="prior-failed")
+    assert finish(state, failed_run)["status"] == "completed"
+    indep_run = start(project, key="indep-valid")
+    assert finish(state, indep_run)["status"] == "completed"
+
+    idea = document(
+        root,
+        "idea",
+        "orig-idea",
+        {
+            "hypothesis": "Method A beats strong baseline overall.",
+            "alternatives": ["Method B"],
+            "distinguishing_experiment": "Paired 5-seed benchmark.",
+            "falsification": "Loses to baseline on >=3/5 datasets.",
+        },
+    )
+    saved_idea = register(root, records, idea)
+
+    narrowed_unverified = document(
+        root,
+        "claim",
+        "narrowed-no-indep",
+        {
+            "statement": "Method A helps on low-label subset.",
+            "limitations": "Narrowed from original claim.",
+            "status": "supported",
+            "origin_record": reference(saved_idea),
+            "scope_relation": "narrowed_requires_independent_test",
+            "prior_failed_run_ids": [failed_run],
+        },
+        [reference(saved_idea)],
+    )
+    register(root, records, narrowed_unverified)
+    issues, rows = records.inspect(["narrowed-no-indep"])
+    assert issues == []
+    assert rows[0]["status"] == "checked_with_limits"
+    assert "narrowed_claim_lacks_independent_validation" in rows[0]["limitations"]
+
+    narrowed_reused = document(
+        root,
+        "claim",
+        "narrowed-reused",
+        {
+            "statement": "Method A helps on low-label subset.",
+            "limitations": "Reuses original run.",
+            "status": "supported",
+            "origin_record": reference(saved_idea),
+            "scope_relation": "narrowed_requires_independent_test",
+            "prior_failed_run_ids": [failed_run],
+            "independent_validation_run_ids": [failed_run],
+        },
+    )
+    register(root, records, narrowed_reused)
+    reused_issues, reused_rows = records.inspect(["narrowed-reused"])
+    assert any("narrowed_claim_reuses_failed_runs" in item for item in reused_issues)
+    assert reused_rows[0]["status"] == "stale_or_invalid"
+
+    diagnostic_valid = document(
+        root,
+        "claim",
+        "diagnostic-valid",
+        {
+            "statement": "Method A gain holds on held-out low-label tasks.",
+            "limitations": "Low-label regime only.",
+            "status": "supported",
+            "origin_record": reference(saved_idea),
+            "scope_relation": "diagnostic_pivot",
+            "prior_failed_run_ids": [failed_run],
+            "independent_validation_run_ids": [indep_run],
+        },
+    )
+    register(root, records, diagnostic_valid)
+    valid_issues, valid_rows = records.inspect(["diagnostic-valid"])
+    assert valid_issues == []
+    assert valid_rows[0]["limitations"] == []
+    assert valid_rows[0]["status"] == "checked"
+
+    neg = document(
+        root,
+        "negative_result",
+        "neg-method-a",
+        {
+            "observation": "Loses by 1.8 points after equalizing training budget.",
+            "scope": "Main benchmark (5 seeds).",
+            "explanation": "Regularizer suppresses capacity.",
+            "direction_id": "method-a",
+            "comparator": "Strong baseline X",
+            "falsified_prediction": "Method A beats Baseline X at equal budget",
+        },
+    )
+    neg["run_ids"] = [failed_run]
+    register(root, records, neg)
+    index = json.loads(state.path("research/index.json").read_text())
+    neg_entry = next(e for e in index["entries"] if e["record_id"] == "neg-method-a")
+    assert neg_entry["direction_id"] == "method-a"
+    assert "Method A beats Baseline X" in neg_entry["summary"]

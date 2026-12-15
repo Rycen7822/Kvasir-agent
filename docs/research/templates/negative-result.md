@@ -1,6 +1,8 @@
 # Negative or inconclusive result
 
-Hypothesis and expected observation:
+Direction ID (optional):
+Hypothesis and falsified prediction:
+Strongest credible comparator and source:
 Exact candidate, environment and comparison protocol:
 All run IDs and expected/attempted/valid/failed/missing counts:
 Observation and effect size, if applicable:

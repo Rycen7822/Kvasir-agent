@@ -4,9 +4,12 @@ Keep only relevant sections. This is a writing aid, not an approval form.
 
 ## Direction, intention, and question
 
-- `direction_id`: short stable tag for this line of inquiry (reuse when refining; change when pivoting)
+- `direction_id`: short stable tag for this line of inquiry (reuse when refining; change via counted `pivot` only when switching approaches)
 - `intent`: `explore_new` | `refine_incumbent` | `discriminate` | `verify_robustness` | `surgical_repair` | `explain_fixed`
+- `decision`: `continue` | `supplement` (<=1 decisive fair-comparison check per direction) | `pivot` | `stop_inconclusive` | `stop_refuted`
+- `scope_status`: `original` | `narrowed_diagnostic` | `secondary_only`
 - State the competing hypotheses this investigation separates (required for costly experiments) or the localized error being repaired.
+- **Pre-registered decision rule** (required for costly `discriminate` / `supplement` runs): `If supported -> ...` | `If refuted -> ...` (if both lead to the same tweak, cut the run).
 
 ## Existing facts, incumbent, and inputs
 

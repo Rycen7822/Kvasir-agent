@@ -4,6 +4,25 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 
 export type CycleStatus = "active" | "paused" | "stopped" | "completed" | "limited" | "interrupted";
 export type CycleIntent = "explore_new" | "refine_incumbent" | "discriminate" | "verify_robustness" | "surgical_repair" | "explain_fixed";
+export type CycleDecision = "continue" | "supplement" | "pivot" | "stop_inconclusive" | "stop_refuted";
+export type CycleScopeStatus = "original" | "narrowed_diagnostic" | "secondary_only";
+export type CyclePivotPolicy = "allow_alternatives" | "fixed_method" | "replication";
+
+export const DEFAULT_MAX_PIVOTS = 1;
+export const DEFAULT_MAX_SUPPLEMENTS_PER_DIRECTION = 1;
+export const MAX_RECALLED_NEGATIVE_RESULTS = 10;
+const VALID_PIVOT_POLICIES = new Set<CyclePivotPolicy>(["allow_alternatives", "fixed_method", "replication"]);
+
+export interface CycleContract {
+  primaryPrediction?: string;
+  strongestComparator?: string;
+  successCriterion?: string;
+  falsificationCriterion?: string;
+  pivotPolicy?: CyclePivotPolicy;
+  maxPivots?: number;
+  maxSupplementsPerDirection?: number;
+  backupDirections?: string[];
+}
 export interface CycleIncumbent {
   round: number;
   summary: string;
@@ -12,10 +31,15 @@ export interface CycleIncumbent {
   candidatePath?: string;
   gitRef?: string;
 }
+export interface CycleDiagnosticLead extends CycleIncumbent {
+  scope?: string;
+}
 export interface CycleLedgerEntry {
   round: number;
   direction?: string;
   intent?: string;
+  decision?: CycleDecision;
+  scopeStatus?: CycleScopeStatus;
   outcome: string;
   summary: string;
   metric?: string;
@@ -31,23 +55,181 @@ export interface CycleState {
   requests: Array<{ key: string; runId?: string }>;
   previousTools: string[]; pauseRequested: boolean; sessionFile?: string;
   observation?: string; result?: string; error?: string;
+  contract?: CycleContract;
+  pivotsUsed?: number;
+  supplementsByDirection?: Record<string, number>;
   incumbent?: CycleIncumbent;
+  diagnosticLeads?: CycleDiagnosticLead[];
   ledger?: CycleLedgerEntry[];
+}
+
+export function normalizeContract(raw: Record<string, unknown> | undefined): CycleContract | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: CycleContract = {};
+  const str = (a: string, b: string) => {
+    const val = raw[a] ?? raw[b];
+    return typeof val === "string" && val.trim() ? val.trim() : undefined;
+  };
+  const int = (a: string, b: string, max: number) => {
+    const val = raw[a] ?? raw[b];
+    if (val === undefined) return undefined;
+    if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > max) {
+      throw new Error(`Invalid contract integer field ${a}`);
+    }
+    return val;
+  };
+  const primaryPrediction = str("primaryPrediction", "primary_prediction");
+  const strongestComparator = str("strongestComparator", "strongest_comparator");
+  const successCriterion = str("successCriterion", "success_criterion");
+  const falsificationCriterion = str("falsificationCriterion", "falsification_criterion");
+  const policyRaw = raw.pivotPolicy ?? raw.pivot_policy;
+  if (policyRaw !== undefined) {
+    if (typeof policyRaw !== "string" || !VALID_PIVOT_POLICIES.has(policyRaw as CyclePivotPolicy)) {
+      throw new Error("Invalid contract pivot_policy");
+    }
+    out.pivotPolicy = policyRaw as CyclePivotPolicy;
+  }
+  const maxPivots = int("maxPivots", "max_pivots", 20);
+  const maxSup = int("maxSupplementsPerDirection", "max_supplements_per_direction", 10);
+  const backupsRaw = raw.backupDirections ?? raw.backup_directions;
+  if (backupsRaw !== undefined) {
+    if (!Array.isArray(backupsRaw)) throw new Error("Invalid contract backup_directions");
+    const items = backupsRaw.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map(x => x.trim());
+    if (items.length) out.backupDirections = items.slice(0, 20);
+  }
+  if (primaryPrediction) out.primaryPrediction = primaryPrediction;
+  if (strongestComparator) out.strongestComparator = strongestComparator;
+  if (successCriterion) out.successCriterion = successCriterion;
+  if (falsificationCriterion) out.falsificationCriterion = falsificationCriterion;
+  if (maxPivots !== undefined) out.maxPivots = maxPivots;
+  if (maxSup !== undefined) out.maxSupplementsPerDirection = maxSup;
+  return Object.keys(out).length ? out : undefined;
+}
+
+export function contractLimits(state: CycleState): { policy: CyclePivotPolicy; maxPivots: number; maxSupplementsPerDirection: number } {
+  const c = state.contract;
+  return {
+    policy: c?.pivotPolicy && VALID_PIVOT_POLICIES.has(c.pivotPolicy) ? c.pivotPolicy : "allow_alternatives",
+    maxPivots: Number.isInteger(c?.maxPivots) ? c!.maxPivots! : DEFAULT_MAX_PIVOTS,
+    maxSupplementsPerDirection: Number.isInteger(c?.maxSupplementsPerDirection) ? c!.maxSupplementsPerDirection! : DEFAULT_MAX_SUPPLEMENTS_PER_DIRECTION,
+  };
+}
+
+export function recomputeDirectionCounts(ledger: CycleLedgerEntry[] | undefined): { pivotsUsed: number; supplementsByDirection: Record<string, number> } {
+  let pivotsUsed = 0;
+  const supplementsByDirection: Record<string, number> = {};
+  for (const entry of ledger || []) {
+    if (entry.decision === "pivot") pivotsUsed += 1;
+    else if (entry.decision === "supplement") {
+      const key = entry.direction?.trim() || "_default";
+      supplementsByDirection[key] = (supplementsByDirection[key] || 0) + 1;
+    }
+  }
+  return { pivotsUsed, supplementsByDirection };
+}
+
+export function validateDirectionGate(
+  state: CycleState,
+  opts: { direction?: string; decision?: CycleDecision; scopeStatus?: CycleScopeStatus; incumbent?: unknown },
+): void {
+  if (opts.incumbent && (opts.scopeStatus === "narrowed_diagnostic" || opts.scopeStatus === "secondary_only")) {
+    throw new Error("Cannot promote incumbent under narrowed_diagnostic or secondary_only scope; record as diagnostic_lead instead.");
+  }
+  if (opts.decision !== "pivot" && opts.decision !== "supplement") return;
+  const { policy, maxPivots, maxSupplementsPerDirection } = contractLimits(state);
+  const { pivotsUsed, supplementsByDirection } = recomputeDirectionCounts(state.ledger);
+  if (opts.decision === "pivot") {
+    if (policy === "fixed_method" || policy === "replication") {
+      throw new Error(`Automatic pivot is disabled under pivot_policy='${policy}'.`);
+    }
+    if (pivotsUsed >= maxPivots) {
+      throw new Error(`Pivot budget exhausted (${pivotsUsed}/${maxPivots}); stop and report to user.`);
+    }
+  } else {
+    const dirKey = opts.direction?.trim() || "_default";
+    const used = supplementsByDirection[dirKey] || 0;
+    if (used >= maxSupplementsPerDirection) {
+      throw new Error(`Supplement budget exhausted for direction '${dirKey}' (${used}/${maxSupplementsPerDirection}); pivot or stop honestly.`);
+    }
+  }
+}
+
+export function renderContractLines(contract?: CycleContract): string[] {
+  if (!contract || !Object.keys(contract).length) return [];
+  const rows: Array<[string, string | number | undefined]> = [
+    ["Primary prediction", contract.primaryPrediction],
+    ["Strongest comparator", contract.strongestComparator],
+    ["Success criterion", contract.successCriterion],
+    ["Falsification criterion", contract.falsificationCriterion],
+    ["Pivot policy", contract.pivotPolicy],
+    ["Max pivots", contract.maxPivots],
+    ["Max supplements per direction", contract.maxSupplementsPerDirection],
+    ["Backup directions", contract.backupDirections?.length ? contract.backupDirections.join(", ") : undefined],
+  ];
+  return [
+    "## Frozen Target Contract (Immutable)",
+    "",
+    ...rows.filter(([, val]) => val !== undefined).map(([label, val]) => `- **${label}**: ${val}`),
+  ];
+}
+
+export async function recallNegativeResults(project: string): Promise<Array<{ record_id: string; title: string; run_ids: string[]; summary: string }>> {
+  try {
+    const indexPath = join(project, "Kvasir-agent", "research", "index.json");
+    const parsed = JSON.parse(await readFile(indexPath, "utf8")) as { entries?: Array<Record<string, any>> };
+    if (!Array.isArray(parsed.entries)) return [];
+    const out: Array<{ record_id: string; title: string; run_ids: string[]; summary: string }> = [];
+    for (let i = parsed.entries.length - 1; i >= 0; i--) {
+      const entry = parsed.entries[i];
+      if (!entry || entry.kind !== "negative_result") continue;
+      let summary = typeof entry.summary === "string" ? entry.summary : "";
+      if (!summary && typeof entry.record_path === "string") {
+        try {
+          const rec = JSON.parse(await readFile(entry.record_path, "utf8")) as { document?: { metadata?: Record<string, unknown> } };
+          const meta = rec.document?.metadata || {};
+          summary = [meta.falsified_prediction, meta.observation, meta.scope]
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            .map(x => x.trim())
+            .join(" | ")
+            .slice(0, 180);
+        } catch {
+          summary = "";
+        }
+      }
+      out.push({
+        record_id: String(entry.record_id || ""),
+        title: String(entry.title || ""),
+        run_ids: Array.isArray(entry.run_ids) ? entry.run_ids.map(String) : [],
+        summary: summary || String(entry.title || ""),
+      });
+      if (out.length >= MAX_RECALLED_NEGATIVE_RESULTS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export function stagnationNotice(ledger: CycleLedgerEntry[] | undefined): string {
   if (!ledger || ledger.length < 2) return "";
-  const lastDir = ledger.at(-1)?.direction?.trim();
-  if (!lastDir) return "";
-  let streak = 0;
+  const lastDir = ledger.at(-1)?.direction?.trim() || "";
+  let sameDirStreak = 0, unimprovedStreak = 0, sameOpen = Boolean(lastDir);
   for (let i = ledger.length - 1; i >= 0; i--) {
     const entry = ledger[i];
-    if (entry.direction?.trim() !== lastDir || entry.incumbent) break;
-    streak++;
+    const isOrigInc = Boolean(entry.incumbent) && (entry.scopeStatus || "original") === "original";
+    if (isOrigInc || entry.decision === "pivot") break;
+    unimprovedStreak++;
+    if (sameOpen && entry.direction?.trim() === lastDir) sameDirStreak++;
+    else sameOpen = false;
   }
-  return streak >= 2
-    ? `Stagnation notice: ${streak} consecutive rounds stayed in direction "${lastDir}" without updating the incumbent; prefer a discriminating experiment, structural pivot, or calibrated stopping.`
-    : "";
+  if (sameDirStreak >= 2) {
+    return `Stagnation notice: ${sameDirStreak} consecutive rounds stayed in direction "${lastDir}" without updating the incumbent; prefer a discriminating experiment, structural pivot, or calibrated stopping.`;
+  }
+  if (unimprovedStreak >= 2) {
+    const label = lastDir || "unspecified";
+    return `Stagnation notice: ${unimprovedStreak} consecutive rounds made no original-target incumbent progress (latest direction "${label}", without a counted pivot); avoid relabeling or scope narrowing — run a decisive comparison, pivot within budget, or stop honestly.`;
+  }
+  return "";
 }
 
 function cell(value: string | undefined, max = 90): string {
@@ -69,8 +251,22 @@ export function renderLedger(state: CycleState): string {
   } else {
     lines.push("- **Current incumbent**: none recorded");
   }
+  const { policy, maxPivots, maxSupplementsPerDirection } = contractLimits(state);
+  const pivotsUsed = state.pivotsUsed || 0;
+  const supMap = state.supplementsByDirection || {};
+  if (state.contract || pivotsUsed > 0 || Object.keys(supMap).length > 0) {
+    const supText = Object.entries(supMap).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}/${maxSupplementsPerDirection}`).join(", ") || "none";
+    lines.push(`- **Direction guardrails**: pivot_policy=${policy}, pivots=${pivotsUsed}/${maxPivots}, supplements=[${supText}]`);
+  }
+  const leads = state.diagnosticLeads || [];
+  if (leads.length) {
+    const latest = leads.at(-1)!;
+    lines.push(`- **Diagnostic leads (non-incumbent)**: ${leads.length} recorded (latest r${latest.round}: ${latest.summary})`);
+  }
   const warning = stagnationNotice(state.ledger);
   if (warning) lines.push(`- **Warning**: ${warning}`);
+  const contractLines = renderContractLines(state.contract);
+  if (contractLines.length) lines.push("", ...contractLines);
   const entries = state.ledger || [];
   if (!entries.length) {
     lines.push("", "No completed rounds yet.");
@@ -78,10 +274,10 @@ export function renderLedger(state: CycleState): string {
   }
   lines.push(
     "",
-    "| Round | Direction | Intent | Outcome | Metric | Incumbent | Git | Summary |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| Round | Direction | Intent | Decision | Scope | Outcome | Metric | Incumbent | Git | Summary |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ...entries.map(e =>
-      `| ${e.round} | ${cell(e.direction, 32)} | ${cell(e.intent, 24)} | ${cell(e.outcome, 20)} | ${cell(e.metric, 32)} | ${e.incumbent ? "yes" : "-"} | ${cell(e.gitRef, 12)} | ${cell(e.summary, 100)} |`
+      `| ${e.round} | ${cell(e.direction, 32)} | ${cell(e.intent, 20)} | ${cell(e.decision, 18)} | ${cell(e.scopeStatus, 20)} | ${cell(e.outcome, 16)} | ${cell(e.metric, 28)} | ${e.incumbent ? "yes" : "-"} | ${cell(e.gitRef, 12)} | ${cell(e.summary, 90)} |`
     ),
   );
   return lines.join("\n") + "\n";
@@ -110,19 +306,28 @@ export class CycleStore {
   readonly state: CycleState;
   constructor(directory: string, state: CycleState) { this.directory = directory; this.state = state; }
 
-  static async create(project: string, goal: string, limits: { rounds: number; minutes: number; launches: number }, tools: string[]) {
+  static async create(
+    project: string,
+    goal: string,
+    limits: { rounds: number; minutes: number; launches: number },
+    tools: string[],
+    contract?: CycleContract,
+  ) {
     const canonical = await realpath(project);
     const id = `c_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const directory = await safePath(canonical, `Kvasir-agent/research/cycles/${id}`);
     await mkdir(directory, { recursive: true });
-    const store = new CycleStore(directory, {
+    const state: CycleState = {
       version: 1, id, project: canonical, goal, status: "active", phase: "preparing", round: 0,
       maxRounds: limits.rounds, deadline: Date.now() + limits.minutes * 60_000,
       maxLaunches: limits.launches, launches: 0, requests: [], previousTools: tools, pauseRequested: false,
-      ledger: [],
-    });
+      pivotsUsed: 0, supplementsByDirection: {}, diagnosticLeads: [], ledger: [],
+    };
+    if (contract) state.contract = contract;
+    const store = new CycleStore(directory, state);
     await store.acquire();
-    try { await store.file("task.md", goal); await store.file("ledger.md", renderLedger(store.state)); await store.save(); }
+    const taskContent = contract ? [goal, "", ...renderContractLines(contract)].join("\n") : goal;
+    try { await store.file("task.md", taskContent); await store.file("ledger.md", renderLedger(store.state)); await store.save(); }
     catch (error) { await store.release(); throw error; }
     return store;
   }
@@ -144,10 +349,15 @@ export class CycleStore {
           !request.key.startsWith(`${id}-`) || (request.runId !== undefined && typeof request.runId !== "string")) ||
         !Array.isArray(state.previousTools) || state.previousTools.some(tool => typeof tool !== "string") ||
         (state.ledger !== undefined && !Array.isArray(state.ledger)) ||
+        (state.diagnosticLeads !== undefined && !Array.isArray(state.diagnosticLeads)) ||
+        (state.pivotsUsed !== undefined && (!Number.isInteger(state.pivotsUsed) || state.pivotsUsed < 0)) ||
         (state.incumbent !== undefined && (!state.incumbent || typeof state.incumbent.summary !== "string"))) {
       throw new Error("Invalid research state");
     }
     if (!state.ledger) state.ledger = [];
+    if (state.pivotsUsed === undefined) state.pivotsUsed = 0;
+    if (!state.supplementsByDirection) state.supplementsByDirection = {};
+    if (!state.diagnosticLeads) state.diagnosticLeads = [];
     if (state.result) await safePath(directory, state.result);
     return new CycleStore(directory, state);
   }

@@ -1,10 +1,12 @@
 # Competing hypotheses
 
 Research question:
-Primary hypothesis:
+Primary hypothesis / prediction:
+Strongest credible comparator:
 Competing explanations:
 Predictions on which they disagree:
 Smallest distinguishing experiment:
+Decision rule before running (If supported -> ... ; If refuted -> ...):
 Controlled factors and evaluator/data versions:
 Evidence that would falsify each explanation:
 Comparison protocol and paired seeds/tasks:

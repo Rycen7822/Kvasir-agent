@@ -9,6 +9,11 @@ from .evidence_contracts import EvidenceError, read_json, validate_document
 from .research_state import ResearchState, now, within
 
 
+def negative_result_summary(meta):
+    bits = (meta.get("falsified_prediction"), meta.get("observation"), meta.get("scope"))
+    return " | ".join(b.strip() for b in bits if isinstance(b, str) and b.strip())[:180]
+
+
 class ResearchRecords:
     def __init__(self, project):
         self.state = ResearchState(project)
@@ -39,6 +44,14 @@ class ResearchRecords:
             if metadata["outcome"] == "approved" and metadata["unresolved"]:
                 issues.append("approved_review_has_unresolved_issues")
             limitations.append("reviewer_and_outcome_are_declared")
+        if document["kind"] == "claim":
+            if metadata.get("scope_relation") in {"narrowed_requires_independent_test", "diagnostic_pivot"}:
+                indep = metadata.get("independent_validation_run_ids") or []
+                prior_failed = set(metadata.get("prior_failed_run_ids") or [])
+                if metadata["status"] == "supported" and not indep:
+                    limitations.append("narrowed_claim_lacks_independent_validation")
+                if indep and prior_failed and (set(indep) & prior_failed):
+                    issues.append("narrowed_claim_reuses_failed_runs")
         for item in files:
             try:
                 if not material_path(item).is_file():
@@ -102,7 +115,19 @@ class ResearchRecords:
         refs = list(document["dependencies"])
         if document["kind"] == "candidate":
             refs += document["metadata"]["parents"]
+        if document["kind"] == "claim" and "origin_record" in document["metadata"]:
+            refs.append(document["metadata"]["origin_record"])
         return refs
+
+    @staticmethod
+    def _declared_run_ids(document, *, include_prior_failed=False):
+        ids = list(document.get("run_ids", []))
+        if document["kind"] == "claim":
+            meta = document["metadata"]
+            ids += list(meta.get("independent_validation_run_ids", []))
+            if include_prior_failed:
+                ids += list(meta.get("prior_failed_run_ids", []))
+        return list(dict.fromkeys(ids))
 
     def register(self, path):
         self.ready()
@@ -112,7 +137,7 @@ class ResearchRecords:
             self.ready()
             for reference in self.references(document):
                 self.resolve(reference["record_id"], reference["revision"])
-            for run_id in document.get("run_ids", []):
+            for run_id in self._declared_run_ids(document, include_prior_failed=True):
                 self.state.read_run(run_id)
             folder = self.state.path(f"research/records/{record_id}")
             versions = [int(path.stem[1:]) for path in folder.glob("v*.json")
@@ -169,11 +194,19 @@ class ResearchRecords:
             latest = self.resolve(folder.name)
             document = latest["document"]
             copy = latest.get("materials", {}).get(document["content"]["path"])
-            entries.append({"record_id": folder.name, "kind": document["kind"], "title": document["title"],
-                            "revision": latest["revision"],
-                            "content_path": str(self.state.path(copy)) if copy else document["content"]["path"],
-                            "record_path": str(self.state.path(f"research/records/{folder.name}/{latest['revision']}.json")),
-                            "history_path": str(folder), "run_ids": document.get("run_ids", [])})
+            entry = {"record_id": folder.name, "kind": document["kind"], "title": document["title"],
+                     "revision": latest["revision"],
+                     "content_path": str(self.state.path(copy)) if copy else document["content"]["path"],
+                     "record_path": str(self.state.path(f"research/records/{folder.name}/{latest['revision']}.json")),
+                     "history_path": str(folder), "run_ids": document.get("run_ids", [])}
+            if document["kind"] == "negative_result":
+                meta = document["metadata"]
+                summary = negative_result_summary(meta)
+                if summary:
+                    entry["summary"] = summary
+                if meta.get("direction_id"):
+                    entry["direction_id"] = meta["direction_id"]
+            entries.append(entry)
         legacy = []
         for receipt in sorted(self.state.path("migrations").glob("*/complete.json")):
             migration = read_json(receipt, limit=50_000_000)
@@ -215,7 +248,7 @@ class ResearchRecords:
                     dep_issues, dep_limits = visit(reference["record_id"], reference["revision"], (*stack, key))
                     failures.extend("dependency:" + reference["record_id"] + ":" + x for x in dep_issues)
                     limitations.extend(dep_limits)
-                for run_id in document.get("run_ids", []):
+                for run_id in self._declared_run_ids(document):
                     from .evidence import EvidenceService
                     service = EvidenceService(str(self.state.project))
                     failures.extend("run:" + run_id + ":" + x for x in service.run_issues(self.state.read_run(run_id)))

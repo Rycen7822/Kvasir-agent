@@ -589,6 +589,49 @@
                 "inconclusive",
                 "contradicted"
               ]
+            },
+            "origin_record": {
+              "type": "object",
+              "properties": {
+                "record_id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,80}$"
+                },
+                "revision": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,80}$"
+                }
+              },
+              "required": [
+                "record_id",
+                "revision"
+              ],
+              "additionalProperties": false
+            },
+            "scope_relation": {
+              "enum": [
+                "matches_original",
+                "narrowed_requires_independent_test",
+                "diagnostic_pivot"
+              ]
+            },
+            "independent_validation_run_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "maxItems": 100,
+              "uniqueItems": true
+            },
+            "prior_failed_run_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,80}$"
+              },
+              "maxItems": 100,
+              "uniqueItems": true
             }
           },
           "required": [
@@ -834,6 +877,20 @@
               "maxLength": 4096
             },
             "explanation": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "direction_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,80}$"
+            },
+            "comparator": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "falsified_prediction": {
               "type": "string",
               "minLength": 1,
               "maxLength": 4096

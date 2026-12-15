@@ -272,3 +272,202 @@ def test_kvasir_mcp_stdio_protocol_and_research_cycle_lifecycle(tmp_path):
     assert len(saved_state["ledger"]) == 3
     report_text = Path(finished["report_path"]).read_text(encoding="utf-8")
     assert "## Final Incumbent" in report_text and "Per-cell write gate" in report_text
+
+
+def test_agy_cycle_contract_direction_guardrails_and_negative_recall(tmp_path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    init = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "ka_admin.py"), "init", "--project", str(project)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert init.returncode == 0, init.stdout + init.stderr
+
+    # Seed one project negative_result so new cycles recall it read-only.
+    (project / "neg.md").write_text("Method A lost to strong baseline X at equal budget.\n", encoding="utf-8")
+    (project / "neg.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "record_id": "neg-a",
+                "kind": "negative_result",
+                "title": "Method A budget-matched failure",
+                "content": {"path": "neg.md"},
+                "dependencies": [],
+                "metadata": {
+                    "observation": "Lost by 1.5 points across 5 seeds.",
+                    "scope": "Main benchmark.",
+                    "explanation": "Capacity bottleneck.",
+                    "direction_id": "method-a",
+                    "comparator": "Baseline X",
+                    "falsified_prediction": "Method A beats Baseline X",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "ka_admin.py"), "research-register", "--project", str(project), "--spec-path", "neg.json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert reg.returncode == 0, reg.stdout + reg.stderr
+
+    env = {**os.environ, "KVASIR_SOURCE_ROOT": str(ROOT)}
+
+    def call_cycle(arguments: dict) -> dict:
+        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ka_research_cycle", "arguments": arguments}}
+        proc = subprocess.run(
+            [sys.executable, str(MCP_SCRIPT)],
+            input=json.dumps(msg) + "\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout.splitlines()[0])["result"]
+
+    # Default start without contract never auto-generates one.
+    plain = call_cycle({"project": str(project), "action": "start", "goal": "Quick exploration", "rounds": 2})
+    assert plain["structuredContent"]["contract"] is None
+    assert plain["structuredContent"]["known_negative_results"][0]["record_id"] == "neg-a"
+
+    # Explicit opt-in frozen contract with max_pivots=1, max_supplements_per_direction=1.
+    started = call_cycle(
+        {
+            "project": str(project),
+            "action": "start",
+            "goal": "Beat Baseline X on main benchmark",
+            "rounds": 6,
+            "contract": {
+                "primary_prediction": "Method A beats Baseline X by >=1.0 at equal budget",
+                "strongest_comparator": "Baseline X (reproduced)",
+                "success_criterion": "Mean gain >=1.0 across 5 seeds",
+                "falsification_criterion": "Loses or ties at equal budget",
+                "pivot_policy": "allow_alternatives",
+                "max_pivots": 1,
+                "max_supplements_per_direction": 1,
+                "backup_directions": ["method-b"],
+            },
+        }
+    )
+    sc = started["structuredContent"]
+    cid = sc["cycle_id"]
+    assert sc["contract"]["primaryPrediction"].startswith("Method A")
+    assert sc["remaining_pivots"] == 1
+
+    # Round 1: observation embeds frozen contract + recalled negative_result.
+    prep1 = call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})["structuredContent"]
+    obs1 = Path(prep1["observation_path"]).read_text(encoding="utf-8")
+    assert "Frozen Target Contract" in obs1 and "Known Refuted / Negative Results" in obs1 and "neg-a" in obs1
+
+    # Frozen contract cannot be overwritten later.
+    bad_contract = call_cycle(
+        {"project": str(project), "action": "record_round", "cycle_id": cid, "summary": "try edit", "contract": {"max_pivots": 5}}
+    )
+    assert bad_contract["isError"] is True
+
+    # Narrowed scope cannot overwrite primary incumbent.
+    bad_inc = call_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "Subset A win only",
+            "direction": "method-a",
+            "scope_status": "narrowed_diagnostic",
+            "incumbent": {"summary": "Subset A win"},
+        }
+    )
+    assert bad_inc["isError"] is True and bad_inc["structuredContent"]["error_type"] == "scope_narrowed_incumbent"
+
+    # First supplement on method-a + diagnostic_lead succeeds without setting incumbent.
+    r1 = call_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "Equalized batch size on method-a; still lost overall, subset win noted.",
+            "direction": "method-a",
+            "intent": "discriminate",
+            "decision": "supplement",
+            "scope_status": "narrowed_diagnostic",
+            "outcome": "refuted",
+            "diagnostic_lead": {"summary": "Subset A +2.1", "scope": "low-label split"},
+        }
+    )["structuredContent"]
+    assert r1["incumbent"] is None and len(r1["diagnostic_leads"]) == 1
+    assert r1["supplements_by_direction"] == {"method-a": 1}
+
+    # Round 2: second supplement on same direction is rejected; relabeling without pivot triggers stagnation.
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    bad_sup = call_cycle(
+        {"project": str(project), "action": "record_round", "cycle_id": cid, "summary": "Another tweak", "direction": "method-a", "decision": "supplement"}
+    )
+    assert bad_sup["isError"] is True and bad_sup["structuredContent"]["error_type"] == "supplement_limit_reached"
+
+    r2 = call_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "Renamed direction without real pivot.",
+            "direction": "method-a-subset-analysis",
+            "decision": "continue",
+            "scope_status": "narrowed_diagnostic",
+            "outcome": "exploratory",
+        }
+    )["structuredContent"]
+    assert r2["stagnation_warning"] and "without a counted pivot" in r2["stagnation_warning"]
+
+    # Round 3: valid pivot to method-b succeeds, and survives pause/resume without resetting count.
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    r3 = call_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "Pivoted to backup method-b after fair refutation.",
+            "direction": "method-b",
+            "intent": "explore_new",
+            "decision": "pivot",
+            "scope_status": "original",
+            "outcome": "exploratory",
+        }
+    )["structuredContent"]
+    assert r3["pivots_used"] == 1 and r3["remaining_pivots"] == 0 and r3["stagnation_warning"] is None
+
+    call_cycle({"project": str(project), "action": "pause", "cycle_id": cid})
+    resumed = call_cycle({"project": str(project), "action": "resume", "cycle_id": cid})["structuredContent"]
+    assert resumed["pivots_used"] == 1 and resumed["remaining_pivots"] == 0
+
+    # Round 4: second pivot is rejected after resume.
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    bad_pivot = call_cycle(
+        {"project": str(project), "action": "record_round", "cycle_id": cid, "summary": "Pivot again", "direction": "method-c", "decision": "pivot"}
+    )
+    assert bad_pivot["isError"] is True and bad_pivot["structuredContent"]["error_type"] == "pivot_limit_reached"
+
+    fin = call_cycle({"project": str(project), "action": "finish", "cycle_id": cid, "summary": "Stopped honestly at pivot limit."})["structuredContent"]
+    report = Path(fin["report_path"]).read_text(encoding="utf-8")
+    assert "## Frozen Target Contract" in report and "## Diagnostic Leads (Non-Incumbent)" in report
+
+    # fixed_method policy blocks even the first automatic pivot.
+    fixed = call_cycle(
+        {
+            "project": str(project),
+            "action": "start",
+            "goal": "Replicate paper method Z",
+            "rounds": 2,
+            "contract": {"pivot_policy": "fixed_method"},
+        }
+    )["structuredContent"]["cycle_id"]
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": fixed})
+    blocked = call_cycle(
+        {"project": str(project), "action": "record_round", "cycle_id": fixed, "summary": "Try switch", "direction": "other", "decision": "pivot"}
+    )
+    assert blocked["isError"] is True and blocked["structuredContent"]["error_type"] == "pivot_not_allowed"

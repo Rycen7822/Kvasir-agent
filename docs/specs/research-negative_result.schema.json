@@ -84,6 +84,20 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "direction_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,80}$"
+        },
+        "comparator": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "falsified_prediction": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
         }
       },
       "required": [

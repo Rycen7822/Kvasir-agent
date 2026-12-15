@@ -205,3 +205,79 @@ test('cross-round ledger, incumbent protection, stagnation warning, read-only gi
   assert.ok(report.includes('## Final incumbent'));
   assert.ok(report.includes('proxy_nll=2.98'));
 });
+
+test('frozen contract, scope-narrowed incumbent guard, supplement/pivot caps across resume, anti-relabeling stagnation, and negative_result recall',async t=>{
+  const {cycle,ctx,project}=await setup(t,async role=>reply(role==='critic'?'Advisory critique.':'Evaluated round.'));
+  await mkdir(join(project,'Kvasir-agent','research'),{recursive:true});
+  await writeFile(join(project,'Kvasir-agent','research','index.json'),JSON.stringify({
+    schema_version:1,
+    entries:[{record_id:'neg-a',kind:'negative_result',title:'Method A failed',run_ids:['r_1'],summary:'Method A lost to Baseline X at equal budget'}],
+  }));
+
+  await cycle.start(ctx,'Beat Baseline X',{rounds:6,minutes:5,launches:2},{
+    primaryPrediction:'Method A beats Baseline X by >=1.0',
+    strongestComparator:'Baseline X',
+    pivotPolicy:'allow_alternatives',
+    maxPivots:1,
+    maxSupplementsPerDirection:1,
+    backupDirections:['method-b'],
+  });
+  const obs1=await readFile(cycle.store!.state.observation!,'utf8');
+  assert.ok(obs1.includes('Frozen Target Contract'));
+  assert.ok(obs1.includes('Known Refuted / Negative Results') && obs1.includes('neg-a'));
+
+  await assert.rejects(
+    cycle.decision('execute','Try promoting subset win',ctx,undefined,{
+      direction:'method-a',scopeStatus:'narrowed_diagnostic',incumbent:{summary:'Subset win'},
+    }),
+    /narrowed_diagnostic/,
+  );
+
+  // Round 1: supplement on method-a + non-incumbent diagnostic lead.
+  await cycle.decision('execute','Fair budget supplement on method-a',ctx,undefined,{
+    direction:'method-a',intent:'discriminate',decision:'supplement',scopeStatus:'narrowed_diagnostic',
+    diagnosticLead:{summary:'Low-label subset +2.1',scope:'subset-a'},
+  });
+  await cycle.boundary(boundary(),ctx);
+  assert.equal(cycle.store!.state.incumbent,undefined);
+  assert.equal(cycle.store!.state.diagnosticLeads?.length,1);
+
+  // Round 2: second supplement on same direction rejected; relabeling without pivot triggers stagnation.
+  await assert.rejects(
+    cycle.decision('execute','Second supplement on method-a',ctx,undefined,{direction:'method-a',decision:'supplement'}),
+    /Supplement budget exhausted/,
+  );
+  await cycle.decision('execute','Relabeled direction without pivot',ctx,undefined,{
+    direction:'method-a-subset',intent:'explore_new',decision:'continue',scopeStatus:'narrowed_diagnostic',
+  });
+  await cycle.boundary(boundary(),ctx);
+  const ledger2=await readFile(join(cycle.store!.directory,'ledger.md'),'utf8');
+  assert.ok(ledger2.includes('without a counted pivot'));
+
+  // Round 3: valid pivot to method-b persists across pause/resume; second pivot rejected.
+  await cycle.decision('execute','Pivot to backup method-b',ctx,undefined,{
+    direction:'method-b',intent:'explore_new',decision:'pivot',scopeStatus:'original',
+  });
+  await cycle.boundary(boundary(),ctx);
+  assert.equal(cycle.store!.state.pivotsUsed,1);
+
+  const cid=cycle.store!.state.id;
+  await cycle.pause();
+  await cycle.resume(ctx,cid);
+  assert.equal(cycle.store!.state.pivotsUsed,1);
+  await assert.rejects(
+    cycle.decision('execute','Second pivot to method-c',ctx,undefined,{direction:'method-c',decision:'pivot'}),
+    /Pivot budget exhausted/,
+  );
+  const fin=await cycle.decision('finish','Stopped cleanly after pivot cap.',ctx);
+  const report=await readFile(fin.report_path!,'utf8');
+  assert.ok(report.includes('## Frozen Target Contract'));
+  assert.ok(report.includes('## Diagnostic leads (non-incumbent)'));
+
+  // fixed_method policy blocks even first pivot.
+  await cycle.start(ctx,'Replicate fixed method',{rounds:2,minutes:5,launches:1},{pivotPolicy:'fixed_method'});
+  await assert.rejects(
+    cycle.decision('execute','Attempt pivot',ctx,undefined,{direction:'alt',decision:'pivot'}),
+    /pivot_policy='fixed_method'/,
+  );
+});

@@ -118,11 +118,26 @@ RESEARCH_METADATA = {
     "idea": obj({"hypothesis": TEXT, "alternatives": {"type": "array", "items": TEXT, "maxItems": 20},
                  "distinguishing_experiment": TEXT, "falsification": TEXT}),
     "candidate": obj({"method_id": ID, "files": FILES, "parents": REFERENCES, "rationale": TEXT}),
-    "claim": obj({"statement": TEXT, "limitations": TEXT, "status": {"enum": ["proposal", "supported", "inconclusive", "contradicted"]}}),
+    "claim": obj({
+        "statement": TEXT,
+        "limitations": TEXT,
+        "status": {"enum": ["proposal", "supported", "inconclusive", "contradicted"]},
+        "origin_record": REFERENCE,
+        "scope_relation": {"enum": ["matches_original", "narrowed_requires_independent_test", "diagnostic_pivot"]},
+        "independent_validation_run_ids": {"type": "array", "items": ID, "maxItems": 100, "uniqueItems": True},
+        "prior_failed_run_ids": {"type": "array", "items": ID, "maxItems": 100, "uniqueItems": True},
+    }, ["statement", "limitations", "status"]),
     "review": obj({"target": FILE, "reviewer": TEXT, "outcome": {"enum": ["draft", "partial", "approved", "rejected"]},
                    "issues": {"type": "array", "items": TEXT, "maxItems": 100},
                    "unresolved": {"type": "array", "items": TEXT, "maxItems": 100}}),
-    "negative_result": obj({"observation": TEXT, "scope": TEXT, "explanation": TEXT}),
+    "negative_result": obj({
+        "observation": TEXT,
+        "scope": TEXT,
+        "explanation": TEXT,
+        "direction_id": ID,
+        "comparator": TEXT,
+        "falsified_prediction": TEXT,
+    }, ["observation", "scope", "explanation"]),
 }
 RESEARCH = {"oneOf": [obj({
     "schema_version": VERSION, "record_id": ID, "kind": {"const": kind}, "title": TEXT,
