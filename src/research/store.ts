@@ -3,6 +3,27 @@ import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } fro
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 export type CycleStatus = "active" | "paused" | "stopped" | "completed" | "limited" | "interrupted";
+export type CycleIntent = "explore_new" | "refine_incumbent" | "discriminate" | "verify_robustness" | "surgical_repair" | "explain_fixed";
+export interface CycleIncumbent {
+  round: number;
+  summary: string;
+  metric?: string;
+  runId?: string;
+  candidatePath?: string;
+  gitRef?: string;
+}
+export interface CycleLedgerEntry {
+  round: number;
+  direction?: string;
+  intent?: string;
+  outcome: string;
+  summary: string;
+  metric?: string;
+  incumbent?: boolean;
+  gitRef?: string;
+  artifact?: string;
+  result: string;
+}
 export interface CycleState {
   version: 1; id: string; project: string; goal: string; status: CycleStatus;
   phase: "preparing" | "deciding" | "executing" | "ready";
@@ -10,6 +31,60 @@ export interface CycleState {
   requests: Array<{ key: string; runId?: string }>;
   previousTools: string[]; pauseRequested: boolean; sessionFile?: string;
   observation?: string; result?: string; error?: string;
+  incumbent?: CycleIncumbent;
+  ledger?: CycleLedgerEntry[];
+}
+
+export function stagnationNotice(ledger: CycleLedgerEntry[] | undefined): string {
+  if (!ledger || ledger.length < 2) return "";
+  const lastDir = ledger.at(-1)?.direction?.trim();
+  if (!lastDir) return "";
+  let streak = 0;
+  for (let i = ledger.length - 1; i >= 0; i--) {
+    const entry = ledger[i];
+    if (entry.direction?.trim() !== lastDir || entry.incumbent) break;
+    streak++;
+  }
+  return streak >= 2
+    ? `Stagnation notice: ${streak} consecutive rounds stayed in direction "${lastDir}" without updating the incumbent; prefer a discriminating experiment, structural pivot, or calibrated stopping.`
+    : "";
+}
+
+function cell(value: string | undefined, max = 90): string {
+  return (value || "-").replace(/[\r\n|]+/g, " ").trim().slice(0, max) || "-";
+}
+
+export function renderLedger(state: CycleState): string {
+  const lines = ["# Research Cycle Ledger", ""];
+  if (state.incumbent) {
+    const inc = state.incumbent;
+    const details = [
+      `round ${inc.round}`,
+      inc.metric ? `metric=${inc.metric}` : "",
+      inc.runId ? `run=${inc.runId}` : "",
+      inc.gitRef ? `git=${inc.gitRef}` : "",
+      inc.candidatePath ? `path=${inc.candidatePath}` : "",
+    ].filter(Boolean).join(", ");
+    lines.push(`- **Current incumbent**: ${inc.summary} (${details})`);
+  } else {
+    lines.push("- **Current incumbent**: none recorded");
+  }
+  const warning = stagnationNotice(state.ledger);
+  if (warning) lines.push(`- **Warning**: ${warning}`);
+  const entries = state.ledger || [];
+  if (!entries.length) {
+    lines.push("", "No completed rounds yet.");
+    return lines.join("\n") + "\n";
+  }
+  lines.push(
+    "",
+    "| Round | Direction | Intent | Outcome | Metric | Incumbent | Git | Summary |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ...entries.map(e =>
+      `| ${e.round} | ${cell(e.direction, 32)} | ${cell(e.intent, 24)} | ${cell(e.outcome, 20)} | ${cell(e.metric, 32)} | ${e.incumbent ? "yes" : "-"} | ${cell(e.gitRef, 12)} | ${cell(e.summary, 100)} |`
+    ),
+  );
+  return lines.join("\n") + "\n";
 }
 
 export async function safePath(root: string, path: string): Promise<string> {
@@ -44,9 +119,10 @@ export class CycleStore {
       version: 1, id, project: canonical, goal, status: "active", phase: "preparing", round: 0,
       maxRounds: limits.rounds, deadline: Date.now() + limits.minutes * 60_000,
       maxLaunches: limits.launches, launches: 0, requests: [], previousTools: tools, pauseRequested: false,
+      ledger: [],
     });
     await store.acquire();
-    try { await store.file("task.md", goal); await store.save(); }
+    try { await store.file("task.md", goal); await store.file("ledger.md", renderLedger(store.state)); await store.save(); }
     catch (error) { await store.release(); throw error; }
     return store;
   }
@@ -66,9 +142,12 @@ export class CycleStore {
         !Number.isInteger(state.launches) || state.launches < 0 ||
         !Array.isArray(state.requests) || state.requests.some(request => !request || typeof request.key !== "string" ||
           !request.key.startsWith(`${id}-`) || (request.runId !== undefined && typeof request.runId !== "string")) ||
-        !Array.isArray(state.previousTools) || state.previousTools.some(tool => typeof tool !== "string")) {
+        !Array.isArray(state.previousTools) || state.previousTools.some(tool => typeof tool !== "string") ||
+        (state.ledger !== undefined && !Array.isArray(state.ledger)) ||
+        (state.incumbent !== undefined && (!state.incumbent || typeof state.incumbent.summary !== "string"))) {
       throw new Error("Invalid research state");
     }
+    if (!state.ledger) state.ledger = [];
     if (state.result) await safePath(directory, state.result);
     return new CycleStore(directory, state);
   }
@@ -112,6 +191,7 @@ export class CycleStore {
     return this.writing;
   }
 
+  saveLedger() { return this.file("ledger.md", renderLedger(this.state)); }
   exhausted() { return this.state.round >= this.state.maxRounds || Date.now() >= this.state.deadline; }
   roundPath(file: string) { return `rounds/${String(this.state.round).padStart(4, "0")}/${file}`; }
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
-import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionCommandContext, TurnEndEvent } from '@earendil-works/pi-coding-agent';
@@ -150,4 +151,57 @@ test('provider failure interrupts without inventing a missing-decision error or 
   await cycle.boundary(event,ctx);
   assert.equal(cycle.status().status,'interrupted');assert.equal(cycle.store!.state.error,'Provider request timed out');
   assert.equal(cycle.store!.state.round,0);assert.deepEqual(active(),['read','bash','ka_experiment']);
+});
+
+test('cross-round ledger, incumbent protection, stagnation warning, read-only git summary, and Selected Evidence curation',async t=>{
+  let criticPrompt='';
+  const {cycle,ctx,project}=await setup(t,async(role,prompt)=>{
+    if(role==='critic'){
+      criticPrompt=prompt;
+      return {
+        text:'Advisory assessment.\n\n## Selected Evidence\n- `src/model.py:1-2` — core gate implementation\n- `../escape.txt` — must be rejected\n',
+        evidence:'NOISY_FALLBACK_READ',
+        usage:{input:4,output:3},
+      };
+    }
+    return reply('Measured gate ablation on proxy split.');
+  });
+  await mkdir(join(project,'src'),{recursive:true});
+  await writeFile(join(project,'src/model.py'),'LINE_ONE_GATE = True\nLINE_TWO_SCALE = 1.0\nLINE_THREE_TAIL = 0\n');
+  execFileSync('git',['init','-q'],{cwd:project});
+  execFileSync('git',['config','user.email','test@example.com'],{cwd:project});
+  execFileSync('git',['config','user.name','Test'],{cwd:project});
+  execFileSync('git',['add','src/model.py'],{cwd:project});
+  execFileSync('git',['commit','-q','-m','baseline'],{cwd:project});
+  await writeFile(join(project,'src/model.py'),'LINE_ONE_GATE = True\nLINE_TWO_SCALE = 0.25\nLINE_THREE_TAIL = 0\n');
+
+  await cycle.start(ctx,'Improve RMT write gate',{rounds:4,minutes:5,launches:2});
+  const obs1=await readFile(cycle.store!.state.observation!,'utf8');
+  assert.ok(obs1.includes('LINE_ONE_GATE = True'));
+  assert.ok(obs1.includes('LINE_TWO_SCALE = 0.25'));
+  assert.ok(!obs1.includes('LINE_THREE_TAIL'));
+  assert.ok(!obs1.includes('NOISY_FALLBACK_READ'));
+  assert.ok(obs1.includes('HEAD:') && obs1.includes('src/model.py'));
+  assert.ok(criticPrompt.includes('Read-only Git workspace summary'));
+
+  await cycle.decision('execute','Test per-cell write gate',ctx,undefined,{direction:'write-gate',intent:'explore_new'});
+  await cycle.boundary(boundary(),ctx);
+  await cycle.decision('execute','Tune write gate init',ctx,undefined,{
+    direction:'write-gate',intent:'refine_incumbent',
+    incumbent:{summary:'Per-cell write gate',metric:'proxy_nll=2.98',candidatePath:'src/model.py'},
+  });
+  await cycle.boundary(boundary(),ctx);
+  await cycle.decision('execute','Minor lr tweak on write gate',ctx,undefined,{direction:'write-gate',intent:'refine_incumbent'});
+  await cycle.boundary(boundary(),ctx);
+
+  const ledger=await readFile(join(cycle.store!.directory,'ledger.md'),'utf8');
+  assert.ok(ledger.includes('Per-cell write gate'));
+  assert.ok(ledger.includes('Stagnation notice: 2 consecutive rounds stayed in direction "write-gate"'));
+  assert.equal(cycle.store!.state.incumbent?.round,1);
+  assert.ok(cycle.store!.state.incumbent?.gitRef);
+
+  const completed=await cycle.decision('finish','Completed with verified incumbent.',ctx);
+  const report=await readFile(completed.report_path!,'utf8');
+  assert.ok(report.includes('## Final incumbent'));
+  assert.ok(report.includes('proxy_nll=2.98'));
 });

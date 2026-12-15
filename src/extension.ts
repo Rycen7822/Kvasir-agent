@@ -17,9 +17,34 @@ export function registerKvasir(pi: ExtensionAPI) {
       action: Type.Union([Type.Literal("execute"), Type.Literal("finish")]),
       work_order: Type.Optional(Type.String({ minLength: 1, maxLength: 100_000 })),
       summary: Type.Optional(Type.String({ minLength: 1, maxLength: 100_000 })),
+      direction: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+      intent: Type.Optional(Type.Union([
+        Type.Literal("explore_new"), Type.Literal("refine_incumbent"), Type.Literal("discriminate"),
+        Type.Literal("verify_robustness"), Type.Literal("surgical_repair"), Type.Literal("explain_fixed"),
+      ])),
+      incumbent: Type.Optional(Type.Object({
+        summary: Type.String({ minLength: 1, maxLength: 500 }),
+        metric: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+        run_id: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+        candidate_path: Type.Optional(Type.String({ minLength: 1, maxLength: 1024 })),
+        git_ref: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      }, { additionalProperties: false })),
     }, { additionalProperties: false }),
     async execute(_id, args, signal, _update, ctx) {
-      const result = await cycle.decision(args.action, args.action === "execute" ? args.work_order || "" : args.summary || "", ctx, signal);
+      const incumbent = args.incumbent ? {
+        summary: args.incumbent.summary,
+        metric: args.incumbent.metric,
+        runId: args.incumbent.run_id,
+        candidatePath: args.incumbent.candidate_path,
+        gitRef: args.incumbent.git_ref,
+      } : undefined;
+      const result = await cycle.decision(
+        args.action,
+        args.action === "execute" ? args.work_order || "" : args.summary || "",
+        ctx,
+        signal,
+        { direction: args.direction, intent: args.intent, incumbent },
+      );
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
     },
   });

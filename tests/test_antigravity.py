@@ -211,7 +211,7 @@ def test_kvasir_mcp_stdio_protocol_and_research_cycle_lifecycle(tmp_path):
             {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
             {"jsonrpc": "2.0", "id": 4, "method": "unknown/method"},
             call_tool_msg(5, "ka_research_status", {"project": str(uninit_project)}),
-            call_tool_msg(6, "ka_research_cycle", {"project": str(project), "action": "start", "goal": "Verify AGY cycle", "rounds": 2}),
+            call_tool_msg(6, "ka_research_cycle", {"project": str(project), "action": "start", "goal": "Verify AGY cycle", "rounds": 4}),
         ]
     )
     assert responses[0]["result"]["serverInfo"]["name"] == "kvasir-agent"
@@ -232,21 +232,43 @@ def test_kvasir_mcp_stdio_protocol_and_research_cycle_lifecycle(tmp_path):
         [
             cycle(10, "prepare_round"),
             cycle(11, "record_round", summary="Bad prefix", request_keys=["wrong-prefix-1"]),
-            cycle(12, "record_round", summary="Round 1 completed cleanly.", request_keys=[f"{cycle_id}-r0001-exp1"]),
+            cycle(
+                12, "record_round",
+                summary="Round 1 established baseline gate.",
+                direction="write-gate", intent="explore_new", outcome="established", metric="nll=2.98",
+                incumbent={"summary": "Per-cell write gate", "metric": "nll=2.98", "candidate_path": "model.py"},
+                request_keys=[f"{cycle_id}-r0001-exp1"],
+            ),
             cycle(13, "pause"),
             cycle(14, "resume"),
-            cycle(15, "finish", summary="All verification objectives satisfied."),
+            cycle(15, "prepare_round"),
+            cycle(16, "record_round", summary="Minor tweak 1.", direction="write-gate", intent="refine_incumbent", outcome="stalled"),
+            cycle(17, "prepare_round"),
+            cycle(18, "record_round", summary="Minor tweak 2.", direction="write-gate", intent="refine_incumbent", outcome="stalled"),
+            cycle(19, "finish", summary="All verification objectives satisfied."),
         ]
     )
-    assert followups[0]["result"]["structuredContent"]["request_key_prefix"] == f"{cycle_id}-r0001-"
+    prep1 = followups[0]["result"]["structuredContent"]
+    assert prep1["request_key_prefix"] == f"{cycle_id}-r0001-"
+    assert Path(prep1["observation_path"]).is_file()
+    assert Path(prep1["ledger_path"]).is_file()
     assert followups[1]["result"]["isError"] is True
-    assert followups[2]["result"]["structuredContent"]["launches"] == 1
+    rec1 = followups[2]["result"]["structuredContent"]
+    assert rec1["launches"] == 1
+    assert rec1["incumbent"]["summary"] == "Per-cell write gate"
     assert followups[3]["result"]["structuredContent"]["status"] == "paused"
     assert followups[4]["result"]["structuredContent"]["status"] == "active"
-    finished = followups[5]["result"]["structuredContent"]
+    prep2 = followups[5]["result"]["structuredContent"]
+    obs2 = Path(prep2["observation_path"]).read_text(encoding="utf-8")
+    assert "Per-cell write gate" in obs2 and "Read-Only Git Workspace Summary" in obs2
+    rec3 = followups[8]["result"]["structuredContent"]
+    assert rec3["stagnation_warning"] and "write-gate" in rec3["stagnation_warning"]
+    finished = followups[9]["result"]["structuredContent"]
     assert finished["ok"] is True and finished["status"] == "completed"
 
     saved_state = json.loads((project / "Kvasir-agent" / "research" / "cycles" / cycle_id / "state.json").read_text(encoding="utf-8"))
     assert saved_state["version"] == 1 and saved_state["id"] == cycle_id
     assert saved_state["status"] == "completed" and saved_state["result"] == "report.md"
-    assert Path(finished["report_path"]).is_file()
+    assert len(saved_state["ledger"]) == 3
+    report_text = Path(finished["report_path"]).read_text(encoding="utf-8")
+    assert "## Final Incumbent" in report_text and "Per-cell write gate" in report_text

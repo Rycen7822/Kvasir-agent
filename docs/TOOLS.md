@@ -39,7 +39,7 @@ Gestalt create/reserve accept optional depends_on task IDs. Task batch inputs re
 
 ## Research decision tool
 
-`ka_research_step` is inactive during ordinary chat. During an explicitly started cycle, use `action=execute` with `work_order`, or `action=finish` with `summary`. Each execute saves the work order before opening a fresh Pi SDK session and saves the full reply, artifact path and actual run receipts before advancing. The read-only Critic advises once; it does not approve scientific claims. See [RESEARCH_CYCLE.md](RESEARCH_CYCLE.md).
+`ka_research_step` is inactive during ordinary chat. During an explicitly started cycle, use `action=execute` with `work_order` (plus optional `direction`, `intent`, and `incumbent` promotion), or `action=finish` with `summary`. Each execute saves the work order before opening a fresh Pi SDK session and saves the full reply, artifact path, cross-round `ledger.md` entry, and actual run receipts before advancing. At each boundary, the read-only Critic receives the ledger, protected incumbent, and read-only Git diff summary, and returns an advisory assessment plus a `## Selected Evidence` manifest without approving scientific claims. On Antigravity, `ka_research_cycle` persists the same v1 layout (`state.json`, `ledger.md`, reconstructed `observation.md`, `report.md`). See [RESEARCH_CYCLE.md](RESEARCH_CYCLE.md).
 
 Native results contain text and `details` with a bounded business receipt. Errors are normal Pi tool errors. Complete requests, artifacts and reports stay on disk. Only status is annotated read-only. A process start receipt is not evidence of success; inspect terminal state and referenced reports. Invalid arguments and unknown tools do not write project state.
 

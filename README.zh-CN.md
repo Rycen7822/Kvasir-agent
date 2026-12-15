@@ -74,10 +74,10 @@ bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
 
 ## 日常研究循环
 
-- **Pi**：显式执行 `/research start --rounds 4 --minutes 60 --launches 8 研究目标`。主 Pi 充当 Actor；独立只读 Critic 每轮选材并给出一次建议；Executor 每项调查使用新 Pi SDK 会话，写完整文件交付。`/research status` 查询，`pause` 在当前调查后暂停，`stop` 取消模型并请求清理本循环实验，`resume ID` 在原预算内显式恢复。
-- **Antigravity (AGY)**：通过 `research-cycle` 技能与 `kvasir-agent_core` 的 `ka_research_cycle` 工具管理同构的 v1 循环状态，将 Actor（主 Agent）、只读 Critic（`research` 子智能体）与每轮新 Executor（`self` 或自定义子智能体）映射到 AGY 原生子智能体与响应式唤醒机制。
+- **Pi**：显式执行 `/research start --rounds 4 --minutes 60 --launches 8 研究目标`。主 Pi 充当 Actor；独立只读 Critic 基于跨轮账本（`ledger.md`）、受保护 `incumbent` 与只读 Git 变更摘要给出一次建议与显式 `Selected Evidence` 清单；Executor 每项调查使用新 Pi SDK 会话，写完整文件交付。`/research status` 查询，`pause` 在当前调查后暂停，`stop` 取消模型并请求清理本循环实验，`resume ID` 在原预算内显式恢复。
+- **Antigravity (AGY)**：通过 `research-cycle` 技能与 `kvasir-agent_core` 的 `ka_research_cycle` 工具管理同构的 v1 循环状态（含自动重建的 `observation.md`、`ledger.md`、`incumbent` 保护与停滞告警），将 Actor（主 Agent）、只读 Critic（`research` 子智能体）与每轮新 Executor（`self` 或自定义子智能体）映射到 AGY 原生子智能体与响应式唤醒机制。
 
-MIRA 提供循环、选材和上下文机制；AI-Scientist-v3 提供工作单、执行/假设/改进三类结果、有限确认、固定候选解释和负结果记录等单路实验方法。Actor–Critic 使用选定模型，不做训练。没有强制科学批准、反复 evidence 修复、内容 hash 或通用记忆注入。研究循环独立于 Delphi。
+MIRA 提供分层循环、跨轮方向/最优候选账本、结构化选材、上下文重建以及反局部停滞/防代理捷径/防 OOD 过拟合护栏；AI-Scientist-v3 提供工作单、执行/假设/改进三类结果、有限确认、固定候选解释和负结果记录等单路实验方法。Actor–Critic 使用选定模型，不做训练。没有强制科学批准、反复 evidence 修复、内容 hash 或通用记忆注入。研究循环独立于 Delphi。
 
 文件保存在 `<project>/Kvasir-agent/research/cycles/`；恢复先查已有请求/运行身份，不自动重跑中断实验。停止请求不等于进程已终止，仍以实际运行收据为准。
 

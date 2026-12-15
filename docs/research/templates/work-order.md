@@ -2,22 +2,27 @@
 
 Keep only relevant sections. This is a writing aid, not an approval form.
 
-## Question and intention
+## Direction, intention, and question
 
-State the hypothesis or competing explanations and whether this investigation explores, confirms or explains a fixed candidate.
+- `direction_id`: short stable tag for this line of inquiry (reuse when refining; change when pivoting)
+- `intent`: `explore_new` | `refine_incumbent` | `discriminate` | `verify_robustness` | `surgical_repair` | `explain_fixed`
+- State the competing hypotheses this investigation separates (required for costly experiments) or the localized error being repaired.
 
-## Existing facts and inputs
+## Existing facts, incumbent, and inputs
 
-List the source/candidate/checkpoint/run paths and what is actually known. Distinguish observed measurements from proposed explanations.
+List the current incumbent (run ID / candidate path / git ref / metric), source paths, and what is actually known. Distinguish observed measurements from proposed explanations.
 
-## Smallest useful investigation
+## Smallest useful investigation & preserved invariants
 
-Describe the bounded action, permitted changes and desired decision. For explanation, identify the fixed object and keep it unchanged. After a material pipeline change, choose a useful small runnable check before a larger experiment.
+Describe the bounded action, permitted changes, and desired decision.
+- **Preserved invariants**: for architecture, algorithm, or pipeline edits, state which task/design constraints must remain intact and the quick validity check to run before full training/evaluation.
+- **Boundary / OOD check**: when adding free parameters, boundary constants, or proxy-specific heuristics, specify the held-out/OOD/edge-case test required before incumbent promotion.
+- For explanation, identify the fixed object and keep it unchanged.
 
 ## Conditions and budget
 
-Preserve user constraints. For comparisons, state dataset/split, sampling/voting, compute or inference budget, allowed tuning and seeds; otherwise mark comparison as not applicable. State finite time/launch limits and the condition for stopping or returning partial results.
+Preserve user constraints. Distinguish **proxy evaluation** (for iteration) from **gold evaluation** (held-out/final confirmation only). State dataset/split, sampling/voting, compute or inference budget, allowed tuning, paired seeds, and finite time/launch limits plus the stopping condition.
 
 ## File handover
 
-Write the complete assigned artifact, preserve failed/divergent attempts, and return its absolute path plus the complete reply. Include actual run IDs, metrics/logs/artifact paths, limitations and the smallest useful next question. No improvement is a valid result.
+Write the complete assigned `artifact.md` starting with a brief executive summary (status, hypothesis outcome, incumbent impact, primary metric, changed files), preserve failed/divergent attempts, and return its absolute path plus the complete reply. Include actual run IDs, metrics/logs/artifact paths, limitations, and the smallest useful next question. No improvement is a valid result.

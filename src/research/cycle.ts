@@ -1,13 +1,102 @@
-import { readFile, access } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { access, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, TurnEndEvent, BoundaryResult } from "@earendil-works/pi-coding-agent";
 import { Backend, type Payload, type RunTracker } from "../backend.ts";
-import { CycleStore } from "./store.ts";
+import { CycleStore, renderLedger, safePath, type CycleIncumbent } from "./store.ts";
 import type { Worker } from "./worker.ts";
 
+const execFileAsync = promisify(execFile);
 const MARKER = "kvasir-research-start";
 const TERMINAL = new Set(["completed", "failed", "timed_out", "cancelled", "interrupted"]);
 export interface Limits { rounds: number; minutes: number; launches: number }
+export interface DecisionOptions {
+  direction?: string;
+  intent?: string;
+  incumbent?: Omit<CycleIncumbent, "round">;
+}
+
+async function gitRead(project: string, args: string[]): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync("git", args, { cwd: project, timeout: 3000, maxBuffer: 64 * 1024 });
+    return stdout.trim();
+  } catch {
+    return undefined;
+  }
+}
+
+async function gitHead(project: string): Promise<string | undefined> {
+  return gitRead(project, ["rev-parse", "--short", "HEAD"]);
+}
+
+async function gitSnapshot(project: string): Promise<{ ref?: string; summary: string }> {
+  const ref = await gitHead(project);
+  if (!ref) return { summary: "Not a git repository (or no commits yet)." };
+  const [status, diffStat] = await Promise.all([
+    gitRead(project, ["status", "--short"]),
+    gitRead(project, ["diff", "--stat"]),
+  ]);
+  const parts = [`HEAD: ${ref}`, status ? `Status:\n${status.slice(0, 800)}` : "Working tree clean."];
+  if (diffStat) parts.push(`Diff stat:\n${diffStat.slice(0, 800)}`);
+  return { ref, summary: parts.join("\n") };
+}
+
+function parseSelectedEvidenceSpecs(assessment: string): Array<{ relPath: string; start?: number; end?: number }> {
+  const header = /^##\s+Selected Evidence\b[^\n]*\n([\s\S]*)/mi.exec(assessment);
+  if (!header) return [];
+  const nextHeading = /^##\s/m.exec(header[1]);
+  const block = nextHeading ? header[1].slice(0, nextHeading.index) : header[1];
+  const specs: Array<{ relPath: string; start?: number; end?: number }> = [];
+  const seen = new Set<string>();
+  for (const rawLine of block.split("\n")) {
+    const line = rawLine.replace(/^\s*(?:[-*]|\d+\.)\s+/, "").trim();
+    if (!line) continue;
+    const token = line.startsWith("`") ? line.slice(1).split("`", 1)[0] : line.split(/[\s—–|()]/, 1)[0];
+    const match = /^([^:\s][^:]*?)(?::(\d+)(?:-(\d+))?)?$/.exec(token.replace(/[.,;]+$/, ""));
+    if (!match) continue;
+    const relPath = match[1].replace(/^\.\//, "");
+    const key = `${relPath}:${match[2] || ""}-${match[3] || ""}`;
+    if (!relPath || seen.has(key)) continue;
+    seen.add(key);
+    specs.push({ relPath, start: match[2] ? Number(match[2]) : undefined, end: match[3] ? Number(match[3]) : match[2] ? Number(match[2]) : undefined });
+    if (specs.length >= 8) break;
+  }
+  return specs;
+}
+
+async function loadSelectedEvidence(project: string, assessment: string, fallbackEvidence: string): Promise<string> {
+  const specs = parseSelectedEvidenceSpecs(assessment);
+  if (!specs.length) return fallbackEvidence;
+  const canonical = await realpath(project);
+  let curated = "";
+  for (const spec of specs) {
+    if (curated.length >= 16_000) break;
+    try {
+      const target = await safePath(canonical, spec.relPath);
+      const text = await readFile(target, "utf8");
+      let excerpt = text;
+      let label = spec.relPath;
+      if (spec.start !== undefined) {
+        const lines = text.split("\n");
+        const from = Math.max(1, spec.start);
+        const to = Math.min(lines.length, Math.max(from, spec.end ?? from));
+        excerpt = lines.slice(from - 1, to).join("\n");
+        label = `${spec.relPath}:${from}-${to}`;
+      }
+      const budget = Math.min(4000, 16_000 - curated.length);
+      curated += `\n### Selected evidence ${label}\n${excerpt.slice(0, budget)}\n`;
+    } catch {
+      continue;
+    }
+  }
+  return curated || fallbackEvidence;
+}
+
+function summarizeHandover(text: string): string {
+  const cleaned = text.split("\n").map(line => line.replace(/^#+\s*/, "").trim()).find(line => line.length > 0) || "Completed round";
+  return cleaned.slice(0, 140);
+}
 
 export class ResearchCycle {
   store?: CycleStore;
@@ -187,15 +276,31 @@ export class ResearchCycle {
     }
   }
 
-  async decision(action: "execute" | "finish", text: string, ctx: ExtensionContext, signal?: AbortSignal) {
+  async decision(action: "execute" | "finish", text: string, ctx: ExtensionContext, signal?: AbortSignal, options?: DecisionOptions) {
     const store = this.store;
     if (!store || !this.active || store.state.phase !== "deciding" || this.busy) throw new Error("No research decision is currently open");
     if (!text.trim()) throw new Error("Provide a complete work order or final summary");
+    if (options?.incumbent) {
+      store.state.incumbent = {
+        round: store.state.round,
+        ...options.incumbent,
+        gitRef: options.incumbent.gitRef || await gitHead(store.state.project),
+      };
+      const prev = (store.state.ledger || []).find(entry => entry.round === store.state.round);
+      if (prev) {
+        prev.incumbent = true;
+        if (options.incumbent.metric) prev.metric = options.incumbent.metric;
+      }
+      await store.saveLedger();
+    }
     if (action === "finish") {
       try {
         if (store.state.requests.length) await this.stopRuns();
         const receipts = store.state.requests.length ? await this.receipts() : [];
-        const report = await store.file("report.md", text + (receipts.length ? `\n\n## Actual run receipts at finish\n\n${JSON.stringify(receipts, null, 2)}\n` : ""));
+        const sections = [text];
+        if (store.state.incumbent) sections.push(`## Final incumbent\n\n${JSON.stringify(store.state.incumbent, null, 2)}\n`);
+        if (receipts.length) sections.push(`## Actual run receipts at finish\n\n${JSON.stringify(receipts, null, 2)}\n`);
+        const report = await store.file("report.md", sections.join("\n\n"));
         if (!this.active) return { ok: true, status: store.state.status, report_path: report };
         store.state.status = "completed"; await store.save(); this.restore();
         return { ok: true, status: "completed", report_path: report };
@@ -207,12 +312,19 @@ export class ResearchCycle {
     this.investigation = new Promise<void>(resolve => { finished = resolve; });
     store.state.round += 1; store.state.phase = "executing";
     const operationSignal = AbortSignal.any([this.signal(ctx), ...(signal ? [signal] : [])]);
-    let result = "", outcome = "completed";
+    let result = "", outcome = "completed", rawReply = "";
     try {
       const workOrder = await store.file(store.roundPath("work-order.md"), text);
       await store.save();
+      const incumbentLine = store.state.incumbent
+        ? `Protected incumbent (do not silently overwrite without restore path): ${JSON.stringify(store.state.incumbent)}`
+        : "Protected incumbent: none recorded yet.";
+      const directionLine = [options?.direction ? `Direction: ${options.direction}` : "", options?.intent ? `Intent: ${options.intent}` : ""]
+        .filter(Boolean).join(" | ");
       const worker = await this.worker("executor", [
         `Project: ${store.state.project}`, `Cycle: ${store.state.id}; round: ${store.state.round}`,
+        ...(directionLine ? [directionLine] : []),
+        incumbentLine,
         `Request keys MUST begin with ${store.state.id}-`,
         `Goal and hard constraints:\n${store.state.goal}`,
         `Output directory: ${join(store.directory, store.roundPath("."))}`,
@@ -220,26 +332,44 @@ export class ResearchCycle {
         `Work order file: ${workOrder}\n\n${text}`,
       ].join("\n\n"), { ctx, project: store.state.project, deadline: store.state.deadline,
         signal: operationSignal, tracker: this.tracker(), sessionDir: join(store.directory, store.roundPath("session")) });
+      rawReply = worker.text;
       result = worker.text + `\n\nPi session: ${worker.sessionFile || "in-memory"}\nReported model usage: ${JSON.stringify(worker.usage)}\n`;
       await this.waitRuns(operationSignal);
     } catch (error) {
       outcome = "partial";
+      rawReply = (error as any).partialText || String(error);
       result = `Investigation incomplete: ${String(error)}\n\n${(error as any).partialText || ""}`;
       if (operationSignal.aborted && this.active) store.state.status = "interrupted";
       try { await this.stopRuns(); } catch (cleanup) { result += `\nCleanup still requires attention: ${String(cleanup)}\n`; }
     } finally {
       try {
-      const receipts = await this.receipts().catch(error => [{ error: String(error) }]);
-      const artifact = join(store.directory, store.roundPath("artifact.md"));
-      const hasArtifact = await access(artifact).then(() => true, () => false);
-      store.state.result = await store.file(store.roundPath("result.md"), result +
-        `\n\nPrimary artifact: ${hasArtifact ? artifact : "Unavailable; complete reply retained above."}\n` +
-        `\n\n## Actual run receipts\n\n${JSON.stringify(receipts, null, 2)}\n`);
-      store.state.phase = "ready"; await store.save();
+        const [receipts, postGitRef] = await Promise.all([
+          this.receipts().catch(error => [{ error: String(error) }]),
+          gitHead(store.state.project),
+        ]);
+        const artifact = join(store.directory, store.roundPath("artifact.md"));
+        const hasArtifact = await access(artifact).then(() => true, () => false);
+        const artifactSummary = hasArtifact ? summarizeHandover(await readFile(artifact, "utf8").catch(() => rawReply)) : summarizeHandover(rawReply);
+        store.state.result = await store.file(store.roundPath("result.md"), result +
+          `\n\nPrimary artifact: ${hasArtifact ? artifact : "Unavailable; complete reply retained above."}\n` +
+          `\n\n## Actual run receipts\n\n${JSON.stringify(receipts, null, 2)}\n`);
+        store.state.ledger = store.state.ledger || [];
+        store.state.ledger.push({
+          round: store.state.round,
+          direction: options?.direction,
+          intent: options?.intent,
+          outcome,
+          summary: artifactSummary,
+          gitRef: postGitRef,
+          artifact: hasArtifact ? artifact : undefined,
+          result: store.state.result,
+        });
+        await store.saveLedger();
+        store.state.phase = "ready"; await store.save();
       } catch (error) { await this.interrupt(error); throw error; }
       finally { this.busy = false; finished(); this.investigation = undefined; if (!this.active) this.restore(); }
     }
-    return { ok: true, outcome, result_path: store.state.result, cycle_id: store.state.id, round: store.state.round };
+    return { ok: true, outcome, result_path: store.state.result, ledger_path: join(store.directory, "ledger.md"), cycle_id: store.state.id, round: store.state.round };
   }
 
   private tracker(): RunTracker {
@@ -315,7 +445,8 @@ export class ResearchCycle {
 
   private async limit() {
     this.store!.state.status = "limited";
-    await this.store!.file("report.md", `Research budget exhausted.\n\nLast result: ${this.store!.state.result || join(this.store!.directory, this.store!.roundPath("result.md"))}\nAn interrupted investigation may still be saving its partial handover.\n`);
+    const inc = this.store!.state.incumbent ? `\nCurrent incumbent: ${JSON.stringify(this.store!.state.incumbent)}\n` : "";
+    await this.store!.file("report.md", `Research budget exhausted.\n\nLast result: ${this.store!.state.result || join(this.store!.directory, this.store!.roundPath("result.md"))}${inc}\nLedger: ${join(this.store!.directory, "ledger.md")}\nAn interrupted investigation may still be saving its partial handover.\n`);
     await this.store!.save(); this.restore();
   }
 
@@ -332,14 +463,23 @@ export class ResearchCycle {
     if (store.state.pauseRequested) { store.state.status = "paused"; await store.save(); this.restore(); return; }
     if (store.exhausted()) { await this.limit(); return; }
     store.state.phase = "preparing"; await store.save();
-    const receipts = await this.receipts();
+    const [receipts, git] = await Promise.all([this.receipts(), gitSnapshot(store.state.project)]);
     const previous = store.state.result ? await readFile(store.state.result, "utf8") : "No prior investigation.";
+    const ledgerText = renderLedger(store.state);
     const selectionGoal = store.state.goal;
-    const facts = (runs: Payload[]) => `Goal and user constraints:\n${store.state.goal}\n\nProject: ${store.state.project}\nCycle directory: ${store.directory}\nRound completed: ${store.state.round}/${store.state.maxRounds}\nRemaining milliseconds: ${Math.max(0, store.state.deadline - Date.now())}\nLaunch requests: ${store.state.launches}/${store.state.maxLaunches}\nRecovery note: ${store.state.error || "none"}\nPrevious result path: ${store.state.result || "none"}\n\nActual experiment receipts:\n${JSON.stringify(runs)}\n\nPrevious handover (read the full file if shortened):\n${previous.slice(0, 24_000)}`;
+    const facts = (runs: Payload[]) => [
+      `Goal and user constraints:\n${store.state.goal}`,
+      `Project: ${store.state.project}\nCycle directory: ${store.directory}\nRound completed: ${store.state.round}/${store.state.maxRounds}\nRemaining milliseconds: ${Math.max(0, store.state.deadline - Date.now())}\nLaunch requests: ${store.state.launches}/${store.state.maxLaunches}\nRecovery note: ${store.state.error || "none"}\nPrevious result path: ${store.state.result || "none"}\nLedger path: ${join(store.directory, "ledger.md")}`,
+      `## Cross-round ledger and incumbent\n${ledgerText.trim()}`,
+      `## Read-only Git workspace summary\n${git.summary}`,
+      `## Actual experiment receipts\n${JSON.stringify(runs)}`,
+      `## Preceding handover excerpt (read full file at path above if shortened)\n${previous.slice(0, 6_000)}`,
+    ].join("\n\n");
     let assessment = "Critic unavailable; decide from actual files and results.", evidence = "";
     try {
       const result = await this.worker("critic", facts(receipts), { ctx, project: store.state.project, deadline: store.state.deadline, signal: this.signal(ctx) });
-      assessment = result.text; evidence = result.evidence;
+      assessment = result.text;
+      evidence = await loadSelectedEvidence(store.state.project, assessment, result.evidence);
     } catch (error) { assessment += `\n${String(error)}`; }
     if (!this.active || this.signal(ctx).aborted) {
       if (this.active) { store.state.status = "interrupted"; await store.save(); this.restore(); }

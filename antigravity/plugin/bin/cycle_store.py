@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import time
 from typing import Any
 from uuid import uuid4
@@ -17,13 +18,16 @@ from kvasir_agent.services.evidence_contracts import EvidenceError
 CYCLE_ID_RE = re.compile(r"^c_[a-f0-9]{16}$")
 VALID_STATUSES = {"active", "paused", "stopped", "completed", "limited", "interrupted"}
 VALID_PHASES = {"preparing", "deciding", "executing", "ready"}
+VALID_INTENTS = ["explore_new", "refine_incumbent", "discriminate", "verify_robustness", "surgical_repair", "explain_fixed"]
+VALID_OUTCOMES = ["completed", "established", "exploratory", "refuted", "stalled", "failed", "partial"]
 _PATH_PROP = {"type": "string", "minLength": 1, "maxLength": 1024}
 
 CYCLE_TOOL_DEFINITION: dict[str, Any] = {
     "name": "ka_research_cycle",
     "description": (
         "Manage bounded Kvasir research cycle state under <project>/Kvasir-agent/research/cycles/c_ID/. "
-        "Actions: start (requires goal), status, prepare_round, record_round, pause, resume, stop, finish (requires summary). "
+        "Actions: start (requires goal), status, prepare_round (builds observation.md + ledger + git summary), "
+        "record_round (appends ledger.md + optional incumbent), pause, resume, stop, finish (requires summary). "
         "Requires initialized Kvasir research state; never auto-initializes or launches models itself."
     ),
     "inputSchema": {
@@ -43,6 +47,23 @@ CYCLE_TOOL_DEFINITION: dict[str, Any] = {
             "artifact_path": _PATH_PROP,
             "assessment_path": _PATH_PROP,
             "work_order_path": _PATH_PROP,
+            "direction": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Short direction tag for cross-round ledger and stagnation checks."},
+            "intent": {"type": "string", "enum": VALID_INTENTS},
+            "outcome": {"type": "string", "enum": VALID_OUTCOMES},
+            "metric": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Compact observed metric summary for the ledger."},
+            "incumbent": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "minLength": 1, "maxLength": 500},
+                    "metric": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "run_id": {"type": "string", "minLength": 1, "maxLength": 80},
+                    "candidate_path": _PATH_PROP,
+                    "git_ref": {"type": "string", "minLength": 1, "maxLength": 64},
+                },
+                "required": ["summary"],
+                "additionalProperties": False,
+                "description": "Explicitly record/promote the current validated incumbent (record_round or finish).",
+            },
         },
         "required": ["project", "action"],
         "additionalProperties": False,
@@ -91,6 +112,110 @@ def _atomic_write(target: Path, content: str) -> Path:
     return target
 
 
+def _git_run(project: str, *git_args: str) -> str | None:
+    try:
+        proc = subprocess.run(["git", *git_args], cwd=project, capture_output=True, text=True, timeout=3)
+        return proc.stdout.strip() if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_head(project: str) -> str | None:
+    return _git_run(project, "rev-parse", "--short", "HEAD")
+
+
+def _git_summary(project: str) -> str:
+    ref = _git_head(project)
+    if not ref:
+        return "Not a git repository (or no commits yet)."
+    status, diff_stat = _git_run(project, "status", "--short"), _git_run(project, "diff", "--stat")
+    parts = [f"HEAD: {ref}", f"Status:\n{status[:800]}" if status else "Working tree clean."]
+    if diff_stat:
+        parts.append(f"Diff stat:\n{diff_stat[:800]}")
+    return "\n".join(parts)
+
+
+def _ledger_entries(state: dict[str, Any]) -> list[dict[str, Any]]:
+    return [e for e in (state.get("ledger") or []) if isinstance(e, dict)]
+
+
+def _stagnation_warning(ledger: list[dict[str, Any]]) -> str | None:
+    if len(ledger) < 2:
+        return None
+    last_dir = (ledger[-1].get("direction") or "").strip()
+    if not last_dir:
+        return None
+    streak = 0
+    for entry in reversed(ledger):
+        if (entry.get("direction") or "").strip() != last_dir or entry.get("incumbent"):
+            break
+        streak += 1
+    if streak >= 2:
+        return (
+            f"Stagnation notice: {streak} consecutive rounds stayed in direction '{last_dir}' without updating the "
+            "incumbent; prefer a discriminating experiment, structural pivot, or calibrated stopping."
+        )
+    return None
+
+
+def _cell(value: Any, limit: int = 90) -> str:
+    text = re.sub(r"[\r\n|]+", " ", str(value or "-")).strip()
+    return text[:limit] or "-"
+
+
+def _render_ledger(state: dict[str, Any]) -> str:
+    lines = ["# Research Cycle Ledger", ""]
+    inc = state.get("incumbent")
+    if isinstance(inc, dict) and inc.get("summary"):
+        details = ", ".join(
+            part for part in (
+                f"round {inc.get('round', 0)}",
+                f"metric={inc['metric']}" if inc.get("metric") else "",
+                f"run={inc['runId']}" if inc.get("runId") else "",
+                f"git={inc['gitRef']}" if inc.get("gitRef") else "",
+                f"path={inc['candidatePath']}" if inc.get("candidatePath") else "",
+            ) if part
+        )
+        lines.append(f"- **Current incumbent**: {inc['summary']} ({details})")
+    else:
+        lines.append("- **Current incumbent**: none recorded")
+    entries = _ledger_entries(state)
+    warning = _stagnation_warning(entries)
+    if warning:
+        lines.append(f"- **Warning**: {warning}")
+    if not entries:
+        lines.extend(["", "No completed rounds yet."])
+        return "\n".join(lines) + "\n"
+    lines.extend([
+        "",
+        "| Round | Direction | Intent | Outcome | Metric | Incumbent | Git | Summary |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        *(
+            f"| {e.get('round', '-')} | {_cell(e.get('direction'), 32)} | {_cell(e.get('intent'), 24)} | "
+            f"{_cell(e.get('outcome'), 20)} | {_cell(e.get('metric'), 32)} | "
+            f"{'yes' if e.get('incumbent') else '-'} | {_cell(e.get('gitRef'), 12)} | {_cell(e.get('summary'), 100)} |"
+            for e in entries
+        ),
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def _save_ledger(directory: Path, state: dict[str, Any]) -> Path:
+    return _atomic_write(_safe_path(directory, "ledger.md"), _render_ledger(state))
+
+
+def _apply_incumbent(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None) -> None:
+    if not isinstance(raw, dict):
+        return
+    incumbent: dict[str, Any] = {"round": int(state["round"]), "summary": raw["summary"].strip()}
+    for src_key, dst_key in (("metric", "metric"), ("run_id", "runId"), ("candidate_path", "candidatePath"), ("git_ref", "gitRef")):
+        if raw.get(src_key):
+            incumbent[dst_key] = raw[src_key]
+    if "gitRef" not in incumbent and git_ref:
+        incumbent["gitRef"] = git_ref
+    state["incumbent"] = incumbent
+
+
 def _cycles_root(project: str) -> tuple[Path, Path]:
     EvidenceService(project).ready()
     canonical = Path(project).resolve()
@@ -115,6 +240,7 @@ def _load_cycle(project: str, cycle_id: str) -> tuple[Path, dict[str, Any]]:
         or state.get("phase") not in VALID_PHASES
     ):
         raise EvidenceError("state_error", "Invalid research cycle state.json.")
+    state.setdefault("ledger", [])
     return directory, state
 
 
@@ -171,6 +297,7 @@ def _format_receipt_lines(heading: str, receipts: list[dict[str, Any]]) -> list[
 def _budget_view(state: dict[str, Any], directory: Path) -> dict[str, Any]:
     remaining_ms = max(0, int(state["deadline"]) - _now_ms())
     remaining_rounds = max(0, int(state["maxRounds"]) - int(state["round"]))
+    entries = _ledger_entries(state)
     return {
         "cycle_id": state["id"],
         "status": state["status"],
@@ -186,6 +313,9 @@ def _budget_view(state: dict[str, Any], directory: Path) -> dict[str, Any]:
         "exhausted": remaining_rounds <= 0 or remaining_ms <= 0,
         "directory": str(directory),
         "task_path": str(directory / "task.md"),
+        "ledger_path": str(directory / "ledger.md"),
+        "incumbent": state.get("incumbent"),
+        "stagnation_warning": _stagnation_warning(entries),
         "result": state.get("result"),
         "error": state.get("error"),
     }
@@ -219,8 +349,10 @@ def _action_start(project: str, args: dict[str, Any]) -> dict[str, Any]:
         "requests": [],
         "previousTools": [],
         "pauseRequested": False,
+        "ledger": [],
     }
     _atomic_write(_safe_path(directory, "task.md"), goal + "\n")
+    _save_ledger(directory, state)
     _save_state(directory, state)
     return _ok_view(state, directory)
 
@@ -246,7 +378,7 @@ def _action_status(project: str, args: dict[str, Any]) -> dict[str, Any]:
     return _ok_view(state, directory, goal=state["goal"], requests=_lookup_requests(project, state.get("requests", [])))
 
 
-def _action_prepare_round(directory: Path, state: dict[str, Any]) -> dict[str, Any]:
+def _action_prepare_round(project: str, directory: Path, state: dict[str, Any]) -> dict[str, Any]:
     cycle_id = state["id"]
     if state["status"] != "active":
         raise EvidenceError("invalid_state", f"Cycle {cycle_id} is {state['status']}, not active.")
@@ -263,11 +395,43 @@ def _action_prepare_round(directory: Path, state: dict[str, Any]) -> dict[str, A
     round_tag = f"{state['round']:04d}"
     round_dir = _safe_path(directory, f"rounds/{round_tag}")
     round_dir.mkdir(parents=True, exist_ok=True)
+
+    receipts = _lookup_requests(project, state.get("requests", []))
+    git_summary = _git_summary(project)
+    prev_rel = state.get("result")
+    prev_text = "No prior investigation."
+    prev_path_str = "none"
+    if isinstance(prev_rel, str):
+        prev_file = _safe_path(directory, prev_rel)
+        if prev_file.is_file():
+            prev_path_str = str(prev_file)
+            prev_text = prev_file.read_text(encoding="utf-8")[:6000]
+    ledger_md = _render_ledger(state).strip()
+    _save_ledger(directory, state)
+    observation = "\n\n".join([
+        f"# Round {round_tag} Reconstructed Observation",
+        f"## Goal and Constraints\n{state['goal']}",
+        (
+            f"## Budget & Paths\n"
+            f"- Project: `{state['project']}`\n"
+            f"- Round: {state['round']}/{state['maxRounds']} | Launches: {state['launches']}/{state['maxLaunches']} "
+            f"| Remaining ms: {max(0, int(state['deadline']) - _now_ms())}\n"
+            f"- Ledger: `{directory / 'ledger.md'}` | Previous result: `{prev_path_str}`"
+        ),
+        ledger_md,
+        f"## Read-Only Git Workspace Summary\n{git_summary}",
+        f"## Tracked Managed Runs\n{json.dumps(receipts, indent=2, ensure_ascii=False)}",
+        f"## Preceding Handover Excerpt (read full file at path above if shortened)\n{prev_text}",
+    ]) + "\n"
+    obs_rel = f"rounds/{round_tag}/observation.md"
+    obs_path = _atomic_write(_safe_path(directory, obs_rel), observation)
+    state["observation"] = obs_rel
     _save_state(directory, state)
     return _ok_view(
         state,
         directory,
         round_dir=str(round_dir),
+        observation_path=str(obs_path),
         assessment_path=str(round_dir / "assessment.md"),
         work_order_path=str(round_dir / "work-order.md"),
         artifact_path=str(round_dir / "artifact.md"),
@@ -302,15 +466,44 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
     state["launches"] = len(state["requests"])
     round_tag = f"{state['round']:04d}"
     receipts = _lookup_requests(project, state["requests"])
+    git_ref = _git_head(project)
+    promoted = isinstance(args.get("incumbent"), dict)
+    _apply_incumbent(state, args.get("incumbent"), git_ref)
+
     lines = [f"# Round {round_tag} Result", ""]
     if args.get("summary"):
         lines.extend([args["summary"].strip(), ""])
-    for label, field in (("Assessment", "assessment_path"), ("Work Order", "work_order_path"), ("Artifact", "artifact_path")):
+    for label, field in (
+        ("Direction", "direction"),
+        ("Intent", "intent"),
+        ("Outcome", "outcome"),
+        ("Metric", "metric"),
+        ("Assessment", "assessment_path"),
+        ("Work Order", "work_order_path"),
+        ("Artifact", "artifact_path"),
+    ):
         if args.get(field):
             lines.append(f"- {label}: `{args[field]}`")
     lines.extend(_format_receipt_lines("Tracked Managed Runs", receipts))
     result_rel = f"rounds/{round_tag}/result.md"
     result_path = _atomic_write(_safe_path(directory, result_rel), "\n".join(lines).rstrip() + "\n")
+
+    ledger: list[dict[str, Any]] = [e for e in (state.get("ledger") or []) if isinstance(e, dict) and e.get("round") != state["round"]]
+    ledger.append({
+        "round": int(state["round"]),
+        "direction": args.get("direction"),
+        "intent": args.get("intent"),
+        "outcome": args.get("outcome") or "completed",
+        "summary": (args.get("summary") or "Completed round").strip().splitlines()[0][:140],
+        "metric": args.get("metric") or (args.get("incumbent") or {}).get("metric"),
+        "incumbent": True if promoted else None,
+        "gitRef": git_ref,
+        "artifact": args.get("artifact_path"),
+        "result": result_rel,
+    })
+    state["ledger"] = ledger
+    _save_ledger(directory, state)
+
     state["result"], state["phase"] = result_rel, "ready"
     if state.get("pauseRequested"):
         state["status"] = "paused"
@@ -369,9 +562,15 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
     summary = (args.get("summary") or "").strip()
     if not summary:
         raise EvidenceError("invalid_arguments", "action=finish requires a non-empty summary.")
+    git_ref = _git_head(project) if isinstance(args.get("incumbent"), dict) and not args["incumbent"].get("git_ref") else None
+    _apply_incumbent(state, args.get("incumbent"), git_ref)
+    _save_ledger(directory, state)
     state["status"], state["phase"] = "completed", "ready"
     receipts = _lookup_requests(project, state.get("requests", []))
-    lines = [f"# Research Cycle {state['id']} Report", "", summary, *_format_receipt_lines("Managed Runs", receipts)]
+    lines = [f"# Research Cycle {state['id']} Report", "", summary]
+    if state.get("incumbent"):
+        lines.extend(["", "## Final Incumbent", "", f"```json\n{json.dumps(state['incumbent'], indent=2, ensure_ascii=False)}\n```"])
+    lines.extend(_format_receipt_lines("Managed Runs", receipts))
     report_path = _atomic_write(_safe_path(directory, "report.md"), "\n".join(lines).rstrip() + "\n")
     state["result"] = "report.md"
     _save_state(directory, state)
@@ -394,7 +593,7 @@ def call_research_cycle(args: dict[str, Any]) -> dict[str, Any]:
             raise EvidenceError("invalid_arguments", f"action={action} requires cycle_id.")
         directory, state = _load_cycle(project, cycle_id)
         if action == "prepare_round":
-            return _action_prepare_round(directory, state)
+            return _action_prepare_round(project, directory, state)
         if action == "record_round":
             return _action_record_round(project, directory, state, args)
         if action == "pause":
