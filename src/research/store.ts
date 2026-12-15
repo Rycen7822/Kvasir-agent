@@ -51,7 +51,7 @@ export interface CycleLedgerEntry {
 export interface CycleState {
   version: 1; id: string; project: string; goal: string; status: CycleStatus;
   phase: "preparing" | "deciding" | "executing" | "ready";
-  round: number; maxRounds: number; deadline: number; maxLaunches: number; launches: number;
+  round: number; maxRounds: number; startedAt?: number; deadline: number; maxLaunches: number; launches: number;
   requests: Array<{ key: string; runId?: string }>;
   previousTools: string[]; pauseRequested: boolean; sessionFile?: string;
   observation?: string; result?: string; error?: string;
@@ -232,6 +232,42 @@ export function stagnationNotice(ledger: CycleLedgerEntry[] | undefined): string
   return "";
 }
 
+export function metaReviewNotice(state: CycleState): string {
+  const entries = state.ledger || [];
+  if (!entries.length) return "";
+  let refineStreak = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.decision === "pivot" || entry.intent !== "refine_incumbent") break;
+    refineStreak++;
+  }
+  const reasons: string[] = [];
+  if (refineStreak >= 2) {
+    reasons.push(`${refineStreak} consecutive refine_incumbent rounds (check for exploration collapse)`);
+  }
+  const completed = entries.length;
+  const budgetHits: string[] = [];
+  if (state.maxRounds > 0 && completed * 2 >= state.maxRounds) {
+    budgetHits.push(`rounds ${completed}/${state.maxRounds}`);
+  }
+  if (state.maxLaunches > 0 && state.launches * 2 >= state.maxLaunches) {
+    budgetHits.push(`launches ${state.launches}/${state.maxLaunches}`);
+  }
+  if (
+    typeof state.startedAt === "number" &&
+    Number.isFinite(state.startedAt) &&
+    state.deadline > state.startedAt &&
+    Date.now() >= state.startedAt + (state.deadline - state.startedAt) / 2
+  ) {
+    budgetHits.push("time >=50%");
+  }
+  if (budgetHits.length) {
+    reasons.push(`budget >=50% used (${budgetHits.join(", ")})`);
+  }
+  if (!reasons.length) return "";
+  return `Meta-review notice (${reasons.join("; ")}): audit whether recent moves are Tier-2 tweaks masking exploration collapse, whether any failed run left an unacted-on insight or untested Tier-1 structural hypothesis, and whether revisiting literature or calibrated stopping beats another local iteration.`;
+}
+
 function cell(value: string | undefined, max = 90): string {
   return (value || "-").replace(/[\r\n|]+/g, " ").trim().slice(0, max) || "-";
 }
@@ -265,6 +301,8 @@ export function renderLedger(state: CycleState): string {
   }
   const warning = stagnationNotice(state.ledger);
   if (warning) lines.push(`- **Warning**: ${warning}`);
+  const metaNotice = metaReviewNotice(state);
+  if (metaNotice) lines.push(`- **Meta-review**: ${metaNotice}`);
   const contractLines = renderContractLines(state.contract);
   if (contractLines.length) lines.push("", ...contractLines);
   const entries = state.ledger || [];
@@ -317,9 +355,10 @@ export class CycleStore {
     const id = `c_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const directory = await safePath(canonical, `Kvasir-agent/research/cycles/${id}`);
     await mkdir(directory, { recursive: true });
+    const now = Date.now();
     const state: CycleState = {
       version: 1, id, project: canonical, goal, status: "active", phase: "preparing", round: 0,
-      maxRounds: limits.rounds, deadline: Date.now() + limits.minutes * 60_000,
+      maxRounds: limits.rounds, startedAt: now, deadline: now + limits.minutes * 60_000,
       maxLaunches: limits.launches, launches: 0, requests: [], previousTools: tools, pauseRequested: false,
       pivotsUsed: 0, supplementsByDirection: {}, diagnosticLeads: [], ledger: [],
     };
@@ -342,6 +381,7 @@ export class CycleStore {
         typeof state.goal !== "string" || !["active", "paused", "stopped", "completed", "limited", "interrupted"].includes(state.status) ||
         !["preparing", "deciding", "executing", "ready"].includes(state.phase) ||
         !Number.isInteger(state.round) || state.round < 0 || !Number.isFinite(state.deadline) ||
+        (state.startedAt !== undefined && !Number.isFinite(state.startedAt)) ||
         !Number.isInteger(state.maxRounds) || state.maxRounds <= 0 ||
         !Number.isInteger(state.maxLaunches) || state.maxLaunches <= 0 ||
         !Number.isInteger(state.launches) || state.launches < 0 ||

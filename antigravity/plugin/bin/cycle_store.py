@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -289,6 +290,50 @@ def _stagnation_warning(ledger: list[dict[str, Any]]) -> str | None:
     return None
 
 
+def _is_finite_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _meta_review_notice(state: dict[str, Any]) -> str | None:
+    entries = _ledger_entries(state)
+    if not entries:
+        return None
+    refine_streak = 0
+    for entry in reversed(entries):
+        if entry.get("decision") == "pivot" or entry.get("intent") != "refine_incumbent":
+            break
+        refine_streak += 1
+    reasons: list[str] = []
+    if refine_streak >= 2:
+        reasons.append(f"{refine_streak} consecutive refine_incumbent rounds (check for exploration collapse)")
+    completed = len(entries)
+    max_rounds = int(state.get("maxRounds") or 0)
+    launches = int(state.get("launches") or 0)
+    max_launches = int(state.get("maxLaunches") or 0)
+    budget_hits: list[str] = []
+    if max_rounds > 0 and completed * 2 >= max_rounds:
+        budget_hits.append(f"rounds {completed}/{max_rounds}")
+    if max_launches > 0 and launches * 2 >= max_launches:
+        budget_hits.append(f"launches {launches}/{max_launches}")
+    started_at, deadline = state.get("startedAt"), state.get("deadline")
+    if (
+        _is_finite_number(started_at)
+        and _is_finite_number(deadline)
+        and deadline > started_at
+        and _now_ms() >= started_at + (deadline - started_at) / 2
+    ):
+        budget_hits.append("time >=50%")
+    if budget_hits:
+        reasons.append(f"budget >=50% used ({', '.join(budget_hits)})")
+    if not reasons:
+        return None
+    return (
+        f"Meta-review notice ({'; '.join(reasons)}): audit whether recent moves are Tier-2 tweaks masking "
+        "exploration collapse, whether any failed run left an unacted-on insight or untested Tier-1 structural "
+        "hypothesis, and whether revisiting literature or calibrated stopping beats another local iteration."
+    )
+
+
 def _recall_negative_results(project: str) -> list[dict[str, Any]]:
     index_path = Path(project).resolve() / "Kvasir-agent" / "research" / "index.json"
     if not index_path.is_file():
@@ -379,6 +424,9 @@ def _render_ledger(state: dict[str, Any]) -> str:
     warning = _stagnation_warning(entries)
     if warning:
         lines.append(f"- **Warning**: {warning}")
+    meta_notice = _meta_review_notice(state)
+    if meta_notice:
+        lines.append(f"- **Meta-review**: {meta_notice}")
     contract_lines = _render_contract_lines(state.get("contract"))
     if contract_lines:
         lines.extend(["", *contract_lines])
@@ -544,6 +592,7 @@ def _budget_view(state: dict[str, Any], directory: Path) -> dict[str, Any]:
         "incumbent": state.get("incumbent"),
         "diagnostic_leads": list(state.get("diagnosticLeads") or []),
         "stagnation_warning": _stagnation_warning(entries),
+        "meta_review_notice": _meta_review_notice(state),
         "result": state.get("result"),
         "error": state.get("error"),
     }
@@ -563,6 +612,7 @@ def _action_start(project: str, args: dict[str, Any]) -> dict[str, Any]:
     directory = _safe_path(canonical, f"Kvasir-agent/research/cycles/{cycle_id}")
     directory.mkdir(parents=True, exist_ok=False)
     contract = _normalize_contract(args.get("contract"))
+    now_ms = _now_ms()
     state: dict[str, Any] = {
         "version": 1,
         "id": cycle_id,
@@ -572,7 +622,8 @@ def _action_start(project: str, args: dict[str, Any]) -> dict[str, Any]:
         "phase": "ready",
         "round": 0,
         "maxRounds": int(args.get("rounds", 4)),
-        "deadline": _now_ms() + int(args.get("minutes", 60)) * 60_000,
+        "startedAt": now_ms,
+        "deadline": now_ms + int(args.get("minutes", 60)) * 60_000,
         "maxLaunches": int(args.get("launches", 8)),
         "launches": 0,
         "requests": [],

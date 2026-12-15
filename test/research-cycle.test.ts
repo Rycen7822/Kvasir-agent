@@ -281,3 +281,44 @@ test('frozen contract, scope-narrowed incumbent guard, supplement/pivot caps acr
     /pivot_policy='fixed_method'/,
   );
 });
+
+test('meta_review_notice flags consecutive refine_incumbent even with incumbent bumps and triggers at >=50% budget',async t=>{
+  const {cycle,ctx,project}=await setup(t,async role=>reply(role==='critic'?'Advisory critique.':'Completed round.'));
+  await cycle.start(ctx,'Improve model',{rounds:6,minutes:60,launches:8});
+  assert.equal((cycle.status() as any).meta_review_notice,undefined);
+
+  // Round 1: refine_incumbent (<50% budget, streak=1) -> silent.
+  await cycle.decision('execute','LR tweak 1',ctx,undefined,{direction:'base',intent:'refine_incumbent'});
+  await cycle.boundary(boundary(),ctx);
+  assert.equal((cycle.status() as any).meta_review_notice,undefined);
+
+  // Round 2: promote round-1 incumbent and launch a second refine_incumbent -> fires even with incumbent update.
+  await cycle.decision('execute','Cosine schedule tweak',ctx,undefined,{
+    direction:'base',intent:'refine_incumbent',incumbent:{summary:'Base + LR tweak',metric:'0.81'},
+  });
+  await cycle.boundary(boundary(),ctx);
+  const notice2=(cycle.status() as any).meta_review_notice as string|undefined;
+  assert.ok(notice2 && notice2.includes('2 consecutive refine_incumbent rounds'));
+  const obs3=await readFile(cycle.store!.state.observation!,'utf8');
+  assert.ok(obs3.includes('Meta-review notice') && obs3.includes('2 consecutive refine_incumbent rounds'));
+  const ledger2=await readFile(join(cycle.store!.directory,'ledger.md'),'utf8');
+  assert.ok(!ledger2.includes('Stagnation notice'));
+
+  // Round 3: promote round-2 incumbent and switch to explore_new -> refine streak resets, >=50% rounds triggers.
+  await cycle.decision('execute','Structural arch test',ctx,undefined,{
+    direction:'arch-v2',intent:'explore_new',incumbent:{summary:'Base + cosine',metric:'0.815'},
+  });
+  await cycle.boundary(boundary(),ctx);
+  const notice3=(cycle.status() as any).meta_review_notice as string|undefined;
+  assert.ok(notice3 && notice3.includes('rounds 3/6') && !notice3.includes('consecutive refine_incumbent'));
+
+  // Legacy state without startedAt still loads cleanly.
+  const cid=cycle.store!.state.id;
+  await cycle.pause();
+  const statePath=join(project,'Kvasir-agent','research','cycles',cid,'state.json');
+  const raw=JSON.parse(await readFile(statePath,'utf8'));
+  delete raw.startedAt;
+  await writeFile(statePath,JSON.stringify(raw,null,2));
+  const loaded=await CycleStore.load(project,cid);
+  assert.equal(loaded.state.startedAt,undefined);
+});

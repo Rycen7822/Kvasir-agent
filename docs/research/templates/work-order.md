@@ -8,6 +8,7 @@ Keep only relevant sections. This is a writing aid, not an approval form.
 - `intent`: `explore_new` | `refine_incumbent` | `discriminate` | `verify_robustness` | `surgical_repair` | `explain_fixed`
 - `decision`: `continue` | `supplement` (<=1 decisive fair-comparison check per direction) | `pivot` | `stop_inconclusive` | `stop_refuted`
 - `scope_status`: `original` | `narrowed_diagnostic` | `secondary_only`
+- `intervention_tier`: `structural` (Tier 1: domain/mechanistic/architectural/paradigm change) | `engineering_tweak` (Tier 2: HPO, LR/scheduler tweak, seed sweep, or ensembling) — calibrate honestly before launching
 - State the competing hypotheses this investigation separates (required for costly experiments) or the localized error being repaired.
 - **Pre-registered decision rule** (required for costly `discriminate` / `supplement` runs): `If supported -> ...` | `If refuted -> ...` (if both lead to the same tweak, cut the run).
 
@@ -24,7 +25,7 @@ Describe the bounded action, permitted changes, and desired decision.
 
 ## Conditions and budget
 
-Preserve user constraints. Distinguish **proxy evaluation** (for iteration) from **gold evaluation** (held-out/final confirmation only). State dataset/split, sampling/voting, compute or inference budget, allowed tuning, paired seeds, and finite time/launch limits plus the stopping condition.
+Preserve user constraints. Distinguish **proxy evaluation** (for iteration) from **gold evaluation** (held-out/final confirmation only), and separate **single-model vs ensemble** metrics plus **inference-cost / latency impact** whenever ensembling, TTA, or extra forward passes are introduced. State dataset/split, sampling/voting, compute or inference budget, allowed tuning, paired seeds, and finite time/launch limits plus the stopping condition.
 
 ## File handover
 

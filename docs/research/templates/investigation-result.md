@@ -4,7 +4,7 @@ Use the applicable fields without inventing measurements. This format does not c
 
 ## Executive summary
 
-- Direction & intent: `<direction_id>` / `<intent>`
+- Direction, intent & tier: `<direction_id>` / `<intent>` / `structural | engineering_tweak`
 - Execution/delivery: `completed` | `partial` | `failed` | `cancelled` | `timed_out`
 - Hypothesis outcome: `supported` | `refuted` | `inconclusive` | `not_tested`
 - Incumbent impact: `improves_incumbent` | `no_improvement` | `regresses_incumbent` | `not_comparable` | `not_evaluated`
@@ -23,7 +23,11 @@ Question, fixed input/candidate paths, preserved invariants verified, actual cha
 
 ## Evidence and conditions
 
-Actual run IDs, metrics, seeds, config/environment, boundary/OOD checks, and artifact/log paths. Record comparable conditions or the differences that prevent comparison. Keep failures, divergent seeds, missing data, controls, and negative findings visible.
+Actual run IDs, metrics, seeds, config/environment, boundary/OOD checks, and artifact/log paths. Record comparable conditions or the differences that prevent comparison. When applicable, include:
+- **Smoke-test profiling** (substantial changes): expected vs observed data-loading and step time, projected full runtime, accelerator/GPU verification, and resource contention notes.
+- **Failure triage** (OOM/NaN/crash/divergence): classify as `fixable_engineering` | `implementation_pivot` | `principled_abandon` with concrete root cause.
+- **Single-model vs ensemble & inference cost**: report standalone single-model score alongside any ensemble/TTA score and inference-time multiplier.
+Keep failures, divergent seeds, missing data, controls, and negative findings visible.
 
 ## Interpretation and next decision
 

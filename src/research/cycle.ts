@@ -7,6 +7,7 @@ import { Backend, type Payload, type RunTracker } from "../backend.ts";
 import {
   CycleStore,
   contractLimits,
+  metaReviewNotice,
   recallNegativeResults,
   recomputeDirectionCounts,
   renderContractLines,
@@ -202,8 +203,12 @@ export class ResearchCycle {
 
   status() {
     const store = this.store;
-    return store ? { ...store.state, directory: store.directory, remaining_ms: Math.max(0, store.state.deadline - Date.now()) }
-      : { status: "idle" };
+    return store ? {
+      ...store.state,
+      directory: store.directory,
+      remaining_ms: Math.max(0, store.state.deadline - Date.now()),
+      meta_review_notice: metaReviewNotice(store.state) || undefined,
+    } : { status: "idle" };
   }
 
   async pause() {

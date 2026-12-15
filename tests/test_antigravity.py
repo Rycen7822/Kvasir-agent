@@ -274,7 +274,7 @@ def test_kvasir_mcp_stdio_protocol_and_research_cycle_lifecycle(tmp_path):
     assert "## Final Incumbent" in report_text and "Per-cell write gate" in report_text
 
 
-def test_agy_cycle_contract_direction_guardrails_and_negative_recall(tmp_path):
+def _init_agy_cycle_caller(tmp_path: Path):
     project = tmp_path / "proj"
     project.mkdir()
     init = subprocess.run(
@@ -284,6 +284,26 @@ def test_agy_cycle_contract_direction_guardrails_and_negative_recall(tmp_path):
         check=False,
     )
     assert init.returncode == 0, init.stdout + init.stderr
+    env = {**os.environ, "KVASIR_SOURCE_ROOT": str(ROOT)}
+
+    def call_cycle(arguments: dict) -> dict:
+        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ka_research_cycle", "arguments": arguments}}
+        proc = subprocess.run(
+            [sys.executable, str(MCP_SCRIPT)],
+            input=json.dumps(msg) + "\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout.splitlines()[0])["result"]
+
+    return project, call_cycle
+
+
+def test_agy_cycle_contract_direction_guardrails_and_negative_recall(tmp_path):
+    project, call_cycle = _init_agy_cycle_caller(tmp_path)
 
     # Seed one project negative_result so new cycles recall it read-only.
     (project / "neg.md").write_text("Method A lost to strong baseline X at equal budget.\n", encoding="utf-8")
@@ -315,21 +335,6 @@ def test_agy_cycle_contract_direction_guardrails_and_negative_recall(tmp_path):
         check=False,
     )
     assert reg.returncode == 0, reg.stdout + reg.stderr
-
-    env = {**os.environ, "KVASIR_SOURCE_ROOT": str(ROOT)}
-
-    def call_cycle(arguments: dict) -> dict:
-        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ka_research_cycle", "arguments": arguments}}
-        proc = subprocess.run(
-            [sys.executable, str(MCP_SCRIPT)],
-            input=json.dumps(msg) + "\n",
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        assert proc.returncode == 0, proc.stderr
-        return json.loads(proc.stdout.splitlines()[0])["result"]
 
     # Default start without contract never auto-generates one.
     plain = call_cycle({"project": str(project), "action": "start", "goal": "Quick exploration", "rounds": 2})
@@ -471,3 +476,52 @@ def test_agy_cycle_contract_direction_guardrails_and_negative_recall(tmp_path):
         {"project": str(project), "action": "record_round", "cycle_id": fixed, "summary": "Try switch", "direction": "other", "decision": "pivot"}
     )
     assert blocked["isError"] is True and blocked["structuredContent"]["error_type"] == "pivot_not_allowed"
+
+
+def test_agy_meta_review_notice_catches_refine_collapse_and_budget_midpoint(tmp_path):
+    project, raw_call = _init_agy_cycle_caller(tmp_path)
+    call_cycle = lambda args: raw_call(args)["structuredContent"]
+
+    # 6-round cycle so rounds 1..2 stay below 50% round budget; refine streak must fire independently.
+    started = call_cycle({"project": str(project), "action": "start", "goal": "Improve model", "rounds": 6, "minutes": 60, "launches": 8})
+    cid = started["cycle_id"]
+    assert started["meta_review_notice"] is None
+
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    r1 = call_cycle({
+        "project": str(project), "action": "record_round", "cycle_id": cid,
+        "summary": "LR tweak +0.1", "direction": "base", "intent": "refine_incumbent",
+        "outcome": "established", "incumbent": {"summary": "Base + LR tweak", "metric": "0.81"},
+    })
+    assert r1["stagnation_warning"] is None and r1["meta_review_notice"] is None
+
+    # Second consecutive refine_incumbent with another tiny incumbent bump: stagnation stays quiet, meta_review fires.
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    r2 = call_cycle({
+        "project": str(project), "action": "record_round", "cycle_id": cid,
+        "summary": "Cosine decay +0.05", "direction": "base", "intent": "refine_incumbent",
+        "outcome": "established", "incumbent": {"summary": "Base + cosine", "metric": "0.815"},
+    })
+    assert r2["stagnation_warning"] is None
+    assert r2["meta_review_notice"] and "2 consecutive refine_incumbent rounds" in r2["meta_review_notice"]
+
+    # Next prepare_round embeds the notice in observation.md and ledger.md.
+    prep3 = call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    obs3 = Path(prep3["observation_path"]).read_text(encoding="utf-8")
+    assert "Meta-review notice" in obs3 and "2 consecutive refine_incumbent rounds" in obs3
+
+    # Switching to explore_new resets refine streak, while reaching 3/6 rounds triggers >=50% budget midpoint.
+    r3 = call_cycle({
+        "project": str(project), "action": "record_round", "cycle_id": cid,
+        "summary": "Structural architecture test", "direction": "arch-v2", "intent": "explore_new", "outcome": "exploratory",
+    })
+    assert r3["meta_review_notice"] and "rounds 3/6" in r3["meta_review_notice"]
+    assert "consecutive refine_incumbent" not in r3["meta_review_notice"]
+
+    # Legacy state.json without startedAt still loads and evaluates cleanly.
+    state_path = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
+    raw = json.loads(state_path.read_text(encoding="utf-8"))
+    raw.pop("startedAt", None)
+    state_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    st = call_cycle({"project": str(project), "action": "status", "cycle_id": cid})
+    assert st["ok"] is True and st["meta_review_notice"] and "rounds 3/6" in st["meta_review_notice"]
