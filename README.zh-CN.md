@@ -9,7 +9,7 @@
 | `ka_research_status` | 只读查询项目或指定运行，返回有限摘要和文件路径 |
 | `ka_experiment` | 启动/停止实验，保留身份、环境、配置、种子、指标、产物、超时及进程清理 |
 | `ka_evidence` | 检查相关证据，或保存外部结果及未验证来源 |
-| `ka_delphi` | Idea-Spark 三种模式、Ponder-Forge 完整 high/max 策略、Gestalt-Work 异步协作 |
+| `ka_delphi` | 多智能体工作流：Idea-Spark（`open_discussion` / `breadth_exploration` / `deep_exploration`）、Ponder-Forge（`high` / `max`）、Gestalt-Work（`2` / `4` 协程） |
 | `ka_research_step` *(Pi)* / `ka_research_cycle` *(AGY)* | 显式启动的有界顺序研究循环执行/状态管理；普通聊天中不自动启动 |
 
 ---
@@ -72,12 +72,28 @@ bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
 
 ---
 
+## 场景与模式选择指南
+
+| 你的输入与目标 | 对应技能（Pi `/skill:...` 或 AGY） | 显式模式 / 参数 | 核心交付物 |
+| --- | --- | --- | --- |
+| **持续迭代跑实验**（有界轮次、托管运行、最优候选保护与防局部停滞） | `research-cycle` | Pi `/research start ...` 或 AGY `ka_research_cycle`（冻结 `contract` 仅在用户明确要求时开启） | 受保护 `incumbent`、跨轮 `ledger.md`、运行收据、`report.md` |
+| **单次托管实验或证据检查**（下一步动作已非常明确） | `kvasir-agent` | `ka_experiment`（`run`/`stop`）、`ka_evidence`（`check`/`import`）、`ka_research_status` | 运行记录、检查报告或 `external_unverified` 导入 |
+| **手里已有 1 个具体 Idea / 草案** → 需要红队审稿、反驳、复审与正式采纳/拒稿结论 | `delphi-idea-spark` | `mode="open_discussion"` *(API 默认值，**严禁用于从零构思新方向**)* | 审计后的评审/反驳账本 + 终端 `GateDecision` |
+| **只有研究问题、路线未定** → 需要先发散并横向对比多条正交机制再决定押哪条 | `delphi-idea-spark` | `mode="breadth_exploration"` *(纯 ideation，不写代码/不跑实验)* | 按机制聚类的 3 层 `IdeaPortfolio` + 独立 `IdeaCard` |
+| **已有单个痛点轴或 1 条选定方向** → 需要纵深打透为一份完整方法论方案 | `delphi-idea-spark` | `mode="deep_exploration"` *(不跑实验)* | 经 4 支柱审计的单一 `ResearchProposal` |
+| **攻克 1 个复杂难题**（数学/设计/分析/编码），需要分解、独立论证、冲突仲裁与终审复推 | `delphi-ponder-forge` | `effort="max"` *(默认，高风险/需反证波次)* 或 `"high"` *(预算更紧)* | 经 `final_verifier` 验证的完整答案 |
+| **可并行拆分的复现/研发构建**，需要多 worker 动态认领任务并共享早期阶段快照 | `delphi-gestalt-work` | `worker_count=2` *(默认)* 或 `4` *(可干净拆成 4+ 低耦合模块时)* | 父节点整合后的最终交付物 + 不可变发布快照 |
+| **文献 / 基准 / 模型调研**（先做 2×2 正交调研再去读 baseline 代码） | `research-search` | 只读 `alphaxiv`、`paperswithcode`、`huggingface` MCP | 带溯源的论文、代码、榜单与去风险分析 |
+| **本地 PDF / 扫描论文 / 公式 / 图表解析** | `docling` | 独立 `uv` 环境（`read_paper.py` 快速略读或深度解析） | `paper.md`、`tables/*.csv`、`figures/*.png`、`metadata.json` |
+
+*(Idea-Spark 的 `mode` 按房间锁定；从广度过渡到深度时显式开新房间串联：`breadth_exploration` → 选 1 张 Tier-1 `IdeaCard` → 新建 `deep_exploration` 或 `open_discussion` 房间。详见 [delphi/README.md](delphi/README.md) 与 [delphi/idea-spark/README.md](delphi/idea-spark/README.md)。)*
+
 ## 日常研究循环
 
 - **Pi**：显式执行 `/research start --rounds 4 --minutes 60 --launches 8 研究目标`。主 Pi 充当 Actor；独立只读 Critic 基于跨轮账本（`ledger.md`）、受保护 `incumbent` 与只读 Git 变更摘要给出一次建议与显式 `Selected Evidence` 清单；Executor 每项调查使用新 Pi SDK 会话，写完整文件交付。`/research status` 查询，`pause` 在当前调查后暂停，`stop` 取消模型并请求清理本循环实验，`resume ID` 在原预算内显式恢复。
-- **Antigravity (AGY)**：通过 `research-cycle` 技能与 `kvasir-agent_core` 的 `ka_research_cycle` 工具管理同构的 v1 循环状态（含自动重建的 `observation.md`、`ledger.md`、`incumbent` 保护与停滞告警），将 Actor（主 Agent）、只读 Critic（`research` 子智能体）与每轮新 Executor（`self` 或自定义子智能体）映射到 AGY 原生子智能体与响应式唤醒机制。
+- **Antigravity (AGY)**：通过 `research-cycle` 技能与 `kvasir-agent_core` 的 `ka_research_cycle` 工具管理同构的 v1 循环状态（含自动重建的 `observation.md`、`ledger.md`、`incumbent` 保护、停滞告警与 `meta_review_notice`），将 Actor（主 Agent）、只读 Critic（`research` 子智能体）与每轮新 Executor（`self` 或自定义子智能体）映射到 AGY 原生子智能体与响应式唤醒机制。
 
-MIRA 提供分层循环、跨轮方向/最优候选账本、结构化选材、上下文重建以及反局部停滞/防代理捷径/防 OOD 过拟合护栏；AI-Scientist-v3 提供工作单、执行/假设/改进三类结果、有限确认、固定候选解释和负结果记录等单路实验方法。Actor–Critic 使用选定模型，不做训练。没有强制科学批准、反复 evidence 修复、内容 hash 或通用记忆注入。研究循环独立于 Delphi。
+研究循环融合了 MIRA（分层循环、跨轮账本、结构化选材与防局部停滞/代理捷径/OOD 过拟合护栏）、ARIS（防问题越改越小、按需冻结目标契约、pivot/supplement 上限与跨循环负结果召回）、Agent4Sci（Tier-1/Tier-2 校准、确定性 `meta_review_notice` 反探索坍塌、定量冒烟与 3 类故障分诊、按需只读 `trajectory-audit.md`）以及 AI-Scientist-v3（执行/假设/改进分离与负结果记录）。Idea-Spark 融合了 OSVerify 单边验证（低漏杀三层分桶、4 支柱 `ProposalAudit`）与 AIM（互斥机制聚类、两阶段 Dense Rank、反扎堆派发、经审计 `Distilled Lessons` 与 `idea_mismatch` 归因对齐）。Actor–Critic 使用选定模型，不做训练；研究循环独立于 Delphi。
 
 文件保存在 `<project>/Kvasir-agent/research/cycles/`；恢复先查已有请求/运行身份，不自动重跑中断实验。停止请求不等于进程已终止，仍以实际运行收据为准。
 
@@ -92,4 +108,4 @@ Delphi 保留完整文件交付和宿主原生 agent 调度；研究循环不借
 
 ## 项目来源
 
-本项目基于 [DeepScientist](https://github.com/ResearAI/DeepScientist) 二次开发；Pi 包结构参考 [metis-pi](https://github.com/Rycen7822/metis-pi)。研究方法参考 [MIRA](https://arxiv.org/abs/2610.02525) 与 [AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3)。其他来源见[英文 README](README.md#foundation-and-references)。
+本项目基于 [DeepScientist](https://github.com/ResearAI/DeepScientist) 二次开发；Pi 包结构参考 [metis-pi](https://github.com/Rycen7822/metis-pi)。研究循环与 Idea-Spark 参考 [MIRA](https://arxiv.org/abs/2610.02525)、[AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3)、[OSVerify](https://arxiv.org/abs/2610.18089)、[Agent4Sci](https://arxiv.org/abs/2610.28763) 与 [AIM](https://arxiv.org/abs/2609.38445)。其他来源见[英文 README](README.md#foundation-and-references)。

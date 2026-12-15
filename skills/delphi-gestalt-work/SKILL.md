@@ -5,14 +5,14 @@ description: Cooperatively investigate, reproduce, or build research artifacts w
 
 # Gestalt-Work (`workflow: "gestalt_work"`)
 
-## 1. Routing & Setup
-- **Use** when 2 or 4 peer workers dynamically split work, claim tasks atomically, publish early `FACT`/`FAIL`/`DONE` updates, and let parent integrate one deliverable. *(Independent reviews → `delphi-ponder-forge`/`delphi-idea-spark`.)*
-- **`open`**: Mode `async_collaboration`; default `worker_count` is `2` (`input_path` `{"worker_count":4}` for 4).
+## 1. Routing & Worker Selection
+- **Use** for parallelizable investigation, reproduction, or builds where peers claim tasks, publish early `FACT`/`FAIL`/`DONE` snapshots, and parent integrates 1 deliverable. *(NO blind review/adversarial verification → `delphi-idea-spark`/`delphi-ponder-forge`.)*
+- **`open` (`mode:"async_collaboration"`) — `worker_count`**: **`2`** *(default)* for coupled builds/repros; **`4`** (`{"worker_count":4}`) ONLY for 4+ loosely coupled tracks.
 
 ## 2. Hard Invariants
-- **Ownership**: `ka_delphi` owns queue, atomic claims, snapshots, receipts ONLY. **Host** owns launch/wait/message/cancel & model limits. **Parent** owns goal, budget, `prepare`/`record`/`collect`, abandoned-claim release, integration, `finish`. **Workers** use `status`/`update` (or CLI) in private workspace/scratch; NEVER overwrite project source or spawn agents.
-- **Mutations & claims**: `open`/`prepare`/`record`/`update`/`collect`/`finish` ALL require `request_id` (fresh for new intent; exact reuse ONLY on retry). <=1 unfinished claim/worker; `release`/`done` need `claim_version`; `depends_on` exposes `ready`/`missing_inputs` (claim ready only). `apply` copies to a fresh private dir.
-- **Observed facts**: Record `started`/`ended`/`failed`/`cancelled`/`not_started` from real host outcomes (silence != terminal). Confirm all workers terminal/`not_started` before `finish`. Labels/collect != scientific approval.
+- **Ownership**: `ka_delphi`=queue/claims/snapshots/receipts; **Host**=launch/wait/message/cancel/limits; **Parent**=goal/budget/`prepare`/`record`/`collect`/abandoned-claim release/integration/`finish`; **Workers**=`status`/`update`(or CLI) in private workspace/scratch, NEVER overwrite project source/spawn agents.
+- **Mutations/claims**: `open`/`prepare`/`record`/`update`/`collect`/`finish` ALL need `request_id` (fresh=new intent; reuse=retry only). <=1 active claim/worker; `release`/`done` need `claim_version`; `depends_on`→`ready`/`missing_inputs` (claim ready only). `apply`→fresh private dir.
+- **Observed facts**: Record `started`/`ended`/`failed`/`cancelled`/`not_started` from real host outcomes (silence!=terminal). Confirm all workers terminal/`not_started` before `finish`. Labels/collect!=scientific approval.
 
 ## 3. `ka_delphi` Actions (`project`, `workflow:"gestalt_work"`, `action`)
 
@@ -30,12 +30,12 @@ description: Cooperatively investigate, reproduce, or build research artifacts w
 `create`(`title`), `reserve`(`agent_id`,`title`), `batch`(`items[]`+`depends_on`), `dependencies`(`task_id`,`depends_on`), `claim`(`agent_id`,`task_id`), `release`(`agent_id`,`task_id`,`claim_version`), `note`(`agent_id`,`kind:FACT|FAIL|DONE`,`summary`), `done`(`agent_id`,`task_id`,`claim_version`,`summary`), `apply`(`agent_id`,`publication_id`).
 
 ## 4. Parent Flow (`[DELPHI]`=`ka_delphi`)
-1. **Open**: `[DELPHI]` `open` (`goal`, new `request_id`, opt `{"worker_count":4}`). `[FILE]` Read `instruction_path` (`policy.md`) once.
-2. **Prepare**: `[DELPHI]` `prepare` per slot with distinct `agent_id` (`worker-1`, `worker-2`,...) + new `request_id`.
-3. **Launch/Record**: `[HOST]` Launch with full `instructions`+`cli_command`. `[DELPHI]` `record` (`started`+`host_agent_id`, or `not_started` without it).
-4. **Observe**: `[HOST]` Workers collaborate via `status`/`update`; host wait/message only for real deps. `[DELPHI]` Record `ended`/`failed`/`cancelled` (**omit `host_agent_id`**). Release abandoned claims ONLY after owner terminal. Write fail → `[FILE]` save full reply to `file_path`.
-5. **Collect/Finish**: `[GATE]` Confirm all workers terminal/`not_started`. `[DELPHI]` `collect`(`receipt_paths`). `[FILE]` Integrate source & write `<FINAL_PATH>`. `[DELPHI]` `finish`(`file_path`, `status`, opt `{"reason":"..."}`).
+1. **Open**: `[DELPHI]` `open`(`goal`, new `request_id`, opt `{"worker_count":4}`). `[FILE]` Read `instruction_path`(`policy.md`) once.
+2. **Prepare**: `[DELPHI]` `prepare`/slot (`agent_id`=`worker-1`,`worker-2`,...) + new `request_id`.
+3. **Launch/Record**: `[HOST]` Launch w/ full `instructions`+`cli_command`. `[DELPHI]` `record`(`started`+`host_agent_id`, or `not_started` without).
+4. **Observe**: `[HOST]` Workers use `status`/`update`; wait/message only for real deps. `[DELPHI]` Record `ended`/`failed`/`cancelled` (**omit `host_agent_id`**). Release abandoned claims ONLY after owner terminal. Write fail→`[FILE]` save reply to `file_path`.
+5. **Collect/Finish**: `[GATE]` All workers terminal/`not_started`. `[DELPHI]` `collect`(`receipt_paths`). `[FILE]` Integrate & write `<FINAL_PATH>`. `[DELPHI]` `finish`(`file_path`,`status`, opt `{"reason":"..."}`).
 
 ## 5. Extensions
-- **Coordination (`coordination_templates`)**: Load [COORDINATION.md](../../delphi/COORDINATION.md) ONLY for `batch_prepare`/`followup` (new worker in freed slot)/`record_delivery`/`message`/`record_message`/`recover_delivery`/shared `status` (separate cursor).
+- **Coordination**: Load [COORDINATION.md](../../delphi/COORDINATION.md) ONLY for `batch_prepare`/`followup` (new worker in freed slot)/`record_delivery`/`message`/`record_message`/`recover_delivery`/shared `status` (separate cursor).
 - **CLI fallback**: `cli_command` or [HOSTS.md](../../delphi/HOSTS.md).

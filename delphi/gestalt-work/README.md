@@ -4,10 +4,14 @@ DeLM v3-style asynchronous cooperation for research investigation, reproduction,
 
 Design reference: [DeLM v3](https://arxiv.org/abs/2606.10662v3) and [research implementation](https://github.com/yuzhenmao/DeLM).
 
-## 1. Layout & Core Configuration
+## 1. When to Choose, Layout & Core Configuration
 
-- **Tool invocation**: `/skill:delphi-gestalt-work` or `ka_delphi` (`workflow: "gestalt_work"`).
-- **Mode & workers**: `mode: "async_collaboration"`, default `worker_count: 2` (pass `input_path` JSON `{"worker_count": 4}` on `open` for 4 workers).
+- **Choose `gestalt_work` when**: The task is a **parallelizable investigation, reproduction, prototype, or multi-artifact build** where peer workers benefit from dynamically claiming tasks (`depends_on` DAG) and sharing early `FACT`/`FAIL`/`DONE` snapshots while the parent integrates one final deliverable.
+- **Do NOT choose when**: You need blind independent review/ideation (`idea_spark`) or adversarial multi-axis verification without peer draft exchange (`ponder_forge`).
+- **Choosing `worker_count`** (`mode: "async_collaboration"`):
+  - **`2`** *(default)*: Most cooperative reproductions, code/analysis splits, or tightly coupled builds.
+  - **`4`** *(pass `input_path` JSON `{"worker_count": 4}` on `open`)*: Large workstreams that partition cleanly into 4+ loosely coupled modules or reading/build tracks.
+- **Tool invocation**: `/skill:delphi-gestalt-work` (Pi) / `delphi-gestalt-work` (AGY) via `ka_delphi` (`workflow: "gestalt_work"`).
 - **Directories**:
   - State: `<project>/.kvasir/delphi/gestalt-work`
   - Worker private workspace & notes: `<project>/.work/gestalt-work/<run>/<worker>`

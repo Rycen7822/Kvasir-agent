@@ -8,8 +8,11 @@ description: >-
 
 # Research Search
 
-## 1. Routing & Sources
+## 1. Routing, Search Modes & Sources
 - **Use** Kvasir's three read-only discovery MCP servers (`alphaxiv`, `paperswithcode`, `huggingface`) for papers, code, benchmarks, models, datasets, and researcher context. On Pi, discover deferred tools via `tool_search` or `codemode` before calling them.
+- **Choose search mode**:
+  - **Targeted lookup** *(known paper, benchmark, repo, or model)*: query ONLY the single matched server below (skip the 2×2 survey).
+  - **New problem / escaping stagnation** *(open direction search or stuck local optimum)*: run the **2×2 orthogonal survey** (Sec 3 Step 2) across servers **before** reading the baseline codebase.
 
 | Source | Best For | Key Tools |
 | --- | --- | --- |

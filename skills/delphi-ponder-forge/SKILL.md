@@ -5,14 +5,16 @@ description: Solve complex research, coding, design, analysis, or math problems 
 
 # Ponder-Forge (`workflow: "ponder_forge"`)
 
-## 1. Routing & Effort
-- **Use** for one complex problem needing decomposition, independent workers, conflict arbitration, and final verification. *(Ideas/proposals → `delphi-idea-spark`; peer claims → `delphi-gestalt-work`.)*
-- **`effort` (`open`)**: `max` *(default)* = 6-step strategy + 5 skeptic rules (2–3 independent axes/sub-question, reinvest in weakest claims, >=2 corroboration + `local_verifier`, dedicated disproof, full `final_verifier` re-derivation). `high` = 6-step base workflow + `final_verifier`.
+## 1. Routing & Effort Selection
+- **Use** to solve ONE complex problem via decomposition, independent workers, conflict arbitration, and verification. *(Ideation/review→`delphi-idea-spark`; peer builds→`delphi-gestalt-work`.)*
+- **Choose `effort` (`open`)**:
+  - `max` *(default)*: **High-stakes/ambiguous/proof-heavy/contentious problems** → 6-step strategy + 5 skeptic rules (2–3 independent axes/sub-question, reinvest in weak claims, >=2 corroboration + `local_verifier`, disproof wave, full `final_verifier` re-derivation).
+  - `high`: **Tighter budget/latency or cleaner low-controversy decomposition** → 6-step base workflow + single independent `final_verifier`.
 
 ## 2. Hard Invariants
-- **Ownership**: `ka_delphi` stores strategy, board, templates, receipts ONLY (never runs models/agents). **Host** owns launch/reuse/wait/cancel & model limits. **Parent** owns `ka_delphi` writes, board resolutions, and scientific decisions. **Workers** write UTF-8 reports to `file_path` (scratch: `scratch_path`); NEVER call Delphi tools or spawn teams.
-- **Idempotency**: Omit unused fields. Fresh `request_id` per new `open`/`prepare`/`verify`/`update`; exact reuse ONLY on retry (never redispatch a running agent). Follow `next_call` & templates. `collect` != resolution/certification.
-- **Upstream labels in `controller.md`**: `add_task`, `collect_reports`, `submit_report`, `/outputs`, `/workspace` are conceptual — use `ka_delphi`, host tools, and project paths.
+- **Ownership**: `ka_delphi`=strategy/board/templates/receipts ONLY. **Host**=launch/reuse/wait/cancel/limits. **Parent**=`ka_delphi` writes, board resolutions, decisions. **Workers**=write UTF-8 reports to `file_path` (scratch:`scratch_path`); NEVER call Delphi tools or spawn teams.
+- **Idempotency**: Omit unused fields; fresh `request_id` per new `open`/`prepare`/`verify`/`update`; reuse ONLY on retry (never redispatch running agent). Follow `next_call`/templates. `collect`!=resolution/certification.
+- **`controller.md` labels**: `add_task`, `collect_reports`, `submit_report`, `/outputs`, `/workspace` are conceptual — use `ka_delphi`, host tools, and project paths.
 
 ## 3. `ka_delphi` Actions (`project`, `workflow:"ponder_forge"`, `action`)
 
@@ -29,18 +31,18 @@ description: Solve complex research, coding, design, analysis, or math problems 
 |`update`|`run_id`,`input_path`,`request_id`|—|Coordination ops ONLY (Sec 5).|
 
 ## 4. Execution Flow (`[DELPHI]`=`ka_delphi`)
-1. **Open**: `[DELPHI]` `open` (`effort`, new `request_id`). `[FILE]` Read `instruction_path` (`controller.md`) once.
-2. **Plan**: `[DECIDE]` Frame/decompose (do not solve). `[FILE]` Edit `input_templates.plan` (`open`|`in_progress`|`resolved`|`cancelled`). `[DELPHI]` `plan` (**omit `request_id`**).
-3. **Loop** *(while any board item is `open`/`in_progress`)*:
-   - `[FILE]` Edit `input_templates.prepare` → `[DELPHI]` `prepare` (new `request_id`).
-   - `[HOST]` Launch/reuse by logical `agent` role with full `instructions`, `file_path`, `scratch_path`.
-   - `[DELPHI]` **After confirmed launch**, `record` (`started`, `host_agent_id`).
-   - `[HOST]` Wait via host tool. Cancel → `record(cancelled)`. Write fail → `[FILE]` save full reply to `file_path`.
-   - `[DELPHI]` `collect` (`receipt_paths`).
-   - `[DECIDE]` Gap → reuse `agent`; conflict → `verify(local)`; `max` weak claim → independent axes/disproof; settled/dead end → `plan` (`resolved`/`cancelled`+`notes`); budget stop → Step 5 (`partial`).
-4. **Verify** *(until `CONFIRMED`)*: `[FILE]` Verbatim-merge `<DRAFT_PATH>` → `verify(final, draft_path)` → Step 3. Revise or return to Step 2/3 if flawed.
-5. **Close**: `[HOST]` Stop unneeded agents & record cancellations. `[DELPHI]` `finish` (`completed`, omit `input_path`; or `partial`+`{"reason":"..."}`).
+1. **Open**: `[DELPHI]` `open`(`effort`, new `request_id`). `[FILE]` Read `instruction_path`(`controller.md`) once.
+2. **Plan**: `[DECIDE]` Decompose (don't solve). `[FILE]` Edit `plan` template (`open`|`in_progress`|`resolved`|`cancelled`). `[DELPHI]` `plan` (**omit `request_id`**).
+3. **Loop** *(while any board item `open`/`in_progress`)*:
+   - `[FILE]` Edit `prepare` template→`[DELPHI]` `prepare` (new `request_id`).
+   - `[HOST]` Launch/reuse by `agent` role w/ full `instructions`,`file_path`,`scratch_path`.
+   - `[DELPHI]` **After confirmed launch**, `record`(`started`,`host_agent_id`).
+   - `[HOST]` Wait via host. Cancel→`record(cancelled)`. Write fail→`[FILE]` save reply to `file_path`.
+   - `[DELPHI]` `collect`(`receipt_paths`).
+   - `[DECIDE]` Gap→reuse `agent`; conflict→`verify(local)`; `max` weak claim→axes/disproof; settled/dead→`plan`(`resolved`/`cancelled`+`notes`); budget stop→Step 5 (`partial`).
+4. **Verify** *(until `CONFIRMED`)*: `[FILE]` Verbatim-merge `<DRAFT_PATH>`→`verify(final, draft_path)`→Step 3. Revise or loop if flawed.
+5. **Close**: `[HOST]` Stop unneeded agents & record cancellations. `[DELPHI]` `finish`(`completed`, omit `input_path`; or `partial`+`{"reason":"..."}`).
 
 ## 5. Extensions
-- **Coordination (`coordination_templates`)**: Stay on Steps 1–5 by default; load [COORDINATION.md](../../delphi/COORDINATION.md) ONLY for `batch_prepare`/`followup`/`record_delivery`/`message`/`record_message`/`recover_delivery`/incremental `status` (reviews & verifiers forbid peer exchange).
+- **Coordination**: Default to Steps 1–5; load [COORDINATION.md](../../delphi/COORDINATION.md) ONLY for `batch_prepare`/`followup`/`record_delivery`/`message`/`record_message`/`recover_delivery`/incremental `status` (reviews/verifiers forbid peer exchange).
 - **CLI fallback**: [HOSTS.md](../../delphi/HOSTS.md).

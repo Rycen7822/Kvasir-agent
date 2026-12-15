@@ -6,11 +6,18 @@ The extension uses the active Pi session as the Actor, obtains one advisory Crit
 
 | Command | Effect |
 | --- | --- |
-| `/research start [--rounds N --minutes N --launches N] GOAL` | Explicitly start; defaults: 4 investigations, 60 minutes, 8 distinct managed launch requests |
-| `/research status [ID]` | Inspect current or saved cycle state |
+| `/research start [--rounds N --minutes N --launches N] [--contract PATH --max-pivots N --max-supplements N --pivot-policy ...] GOAL` | Explicitly start; defaults: 4 rounds, 60 min, 8 launch requests, no frozen contract (add contract flags ONLY when user explicitly asks) |
+| `/research status [ID]` | Inspect current or saved cycle state (includes `stagnation_warning` and `meta_review_notice`) |
 | `/research pause` | Finish the current investigation and stop before another decision |
 | `/research stop` | Cancel model work and request cleanup of this cycle's managed experiments |
-| `/research resume ID` | Explicitly resume a paused/interrupted cycle within the original budget |
+| `/research resume ID` | Explicitly resume a paused/interrupted cycle within the original budget and pivot/supplement counts |
+
+**Choosing contract mode & `pivot_policy`**:
+- **Default (no contract)**: Best for rapid exploratory iteration where you want freedom to adjust direction interactively; never auto-create a contract without explicit user request.
+- **Opt-in frozen contract** (`--contract PATH` / `--pivot-policy ...`): Use when you want hard guardrails against scope-narrowing and runaway method switching:
+  - `allow_alternatives` *(default when contract enabled)*: stay on the primary method until fairly refuted, then allow up to `max_pivots` (default `1`) to backup/alternative methods.
+  - `fixed_method`: stay strictly on one method (blocks automatic pivots; stop honestly if refuted).
+  - `replication`: reproduce/verify an existing method or result without substituting a different method.
 
 Start/resume require Pi to be idle and the project to have existing evidence state. A finished, stopped or budget-limited cycle cannot be resumed. Installation and ordinary chat never start a loop. A failed model call produces a partial handover; the loop does not retry it indefinitely. A missing Actor decision pauses the cycle. Critic failure is advisory and allows an evidence-based decision; file/state failures interrupt and restore the ordinary tool set.
 
@@ -32,7 +39,7 @@ Work orders state the question, competing explanation/hypothesis, smallest usefu
 4. Save a full handover and rebuild context at the round boundary.
 5. Preserve dataset/split, sampling/voting, inference budget and tuning conditions for comparisons; separate iterative **proxy** feedback from held-out **gold** confirmation; require structural/architecture changes to name preserved invariants and pass a small runnable/validity check before full spend.
 6. Require costly experiments to name the competing hypotheses they separate; test boundary/OOD behavior before promoting candidates with added free parameters or boundary constants; prefer minimal surgical repair over broad rebuilds when only 1–2 localized errors remain; use limited confirmation or a minimal single-factor control when warranted, then explain a fixed candidate without silently optimizing it.
-7. Preserve negative results, failures, divergent seeds, missing data and limitations as valid outcomes, and flag local-search stagnation when 2+ consecutive rounds tweak the same direction without informative gain.
+7. Preserve negative results, failures, divergent seeds, missing data and limitations as valid outcomes; flag local-search stagnation when 2+ consecutive rounds make no original-scope incumbent progress, emit deterministic `meta_review_notice` at `>=2` consecutive `refine_incumbent` rounds or `>=50%` budget midpoint to catch exploration collapse, and run the optional read-only [trajectory audit](research/templates/trajectory-audit.md) only when requested or before finalizing high-stakes claims.
 
 These are decision aids rather than mandatory experiment stages. No mandatory scientific approval gate, repeated evidence-fixing loop or content checksum is introduced. A complete process can refute a hypothesis or fail to improve a candidate.
 

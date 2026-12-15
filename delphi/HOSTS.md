@@ -29,7 +29,7 @@
 | Workflow | Host & Lifecycle Specifics |
 | --- | --- |
 | `ponder_forge` | Record confirmed starts via `action="record"` (`task_id`, `status="started"`, `host_agent_id`); confirmed cancellations via `status="cancelled"` (omit `host_agent_id`). Reuse the same native agent for serial follow-ups by logical role name when supported. Keep full FrontierAgent `high`/`max` strategies intact. |
-| `idea_spark` | Modes: `open_discussion` *(default)*, `deep_exploration`, `breadth_exploration`. Exploration reviews stay independent (no peer exchange). Registration != scientific approval. `breadth_exploration` delivers `IdeaPortfolio` + selected `IdeaCard` files ONLY — no implementation or experiments. |
+| `idea_spark` | Set `mode` explicitly by input/goal (never rely on API default `open_discussion` for new ideation): `open_discussion` (red-team/rebut/gate an existing concrete idea), `breadth_exploration` (diverge & compare multiple orthogonal directions into a 3-tier `IdeaPortfolio` + `IdeaCard`s; no code/experiments), `deep_exploration` (drill one gap/direction into one audited `ResearchProposal`; no experiments). Exploration reviews stay independent (no peer exchange). Registration != scientific approval. |
 | `gestalt_work` | Launches 2 workers by default (4 with `{"worker_count":4}` on `open`) with complementary initial directions and the complete goal. Record real `started`/`ended`/`failed`/`cancelled`/`not_started` outcomes; confirm all prepared workers are terminal/`not_started` before `finish`. Workers hold <=1 unfinished claim, publish partial results early, and import snapshots into fresh private dirs; parent integrates shared source. |
 
 ## 5. Optional Shared Coordination

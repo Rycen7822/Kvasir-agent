@@ -2,13 +2,21 @@
 
 Shared SQLite ledger, typed artifacts, checkpoints, and complete-file handovers for research ideation and review via `ka_delphi`. Native host tools execute assignments; the parent owns scientific decisions. See [../HOSTS.md](../HOSTS.md).
 
-## 1. Workflow Modes
+## 1. Workflow Modes & Selection Rules
 
-| Mode | Purpose & Deliverable |
-| --- | --- |
-| `open_discussion` *(default)* | Independent review, rebuttal, re-review, and parent-recorded terminal gate for an existing idea |
-| `deep_exploration` | Sourced mechanism candidate, focused review/revision loop, and one `ResearchProposal` (no experiments) |
-| `breadth_exploration` | AIM-style `IdeaPortfolio` index + selected `IdeaCard` files (ideas only; NO implementation or experiments) |
+`workflow_mode` is fixed when a room is opened (switching modes requires opening a new room and passing prior files as inputs). **Do NOT rely on the API default (`open_discussion`) when the user is asking for new ideas or a proposal.**
+
+| Mode | Choose When (Input & Goal) | Do NOT Choose When | Deliverable |
+| --- | --- | --- | --- |
+| `open_discussion` *(API default if omitted)* | You **already have ONE concrete idea or draft proposal** and want independent red-team review (`PriorArtBreaker`, `FeasibilityBreaker`, `SkepticalAC`, `ExperimentPlanner`), rebuttal, re-review, and a formal terminal verdict (`accepted` / `rejected` / `needs_more_evidence`). | You only have a research problem/topic and need to invent new directions or build a method from scratch. | Audited review/rebuttal ledger + parent-recorded `GateDecision`. |
+| `breadth_exploration` | You have a **research problem or open design space** (no committed single route yet) and want to **diverge across multiple orthogonal mechanisms**, cluster them by mechanism, filter with low false-reject risk (`Tier 1/2/3`), and compare candidates before committing. | You already committed to one mechanism and want one complete paper-ready method proposal; or you want code/experiments executed. | Mechanism-clustered `IdeaPortfolio` (`Tier 1` selected / `Tier 2` uncertain / `Tier 3` eliminated + `Distilled Lessons`) + separate `IdeaCard` files (NO code/experiments). |
+| `deep_exploration` | You have a **problem axis** (or **one chosen direction** from `breadth_exploration`) and want to **drill deep into ONE sourced mechanism `C<n>`** (`GapFinder` → `Innovator` → `Reviewer`/audit → `ProposalWriter` → 4-pillar `ProposalAuditor`) into a concrete, self-contained proposal. | You want to survey/compare multiple competing directions first (use `breadth_exploration`), or merely review/gate an already-written idea (use `open_discussion`). | One audited `ResearchProposal` (NO code/experiments). |
+
+**Decision order & chaining**:
+1. Existing concrete idea to stress-test / rebut / accept-or-reject → **`open_discussion`**.
+2. Open problem needing multiple distinct directions to compare → **`breadth_exploration`**.
+3. Problem axis (or one chosen direction) needing one deep, audited methodological proposal → **`deep_exploration`**.
+4. **Ambiguous ideation request** (no existing idea given, unclear whether user wants breadth vs. one deep proposal): ask briefly before opening, or chain explicitly across rooms: **`breadth_exploration` → pick 1 `Tier 1` `IdeaCard` → new room in `deep_exploration` (or `open_discussion`)**.
 
 ## 2. Native Usage & File Delivery Contract
 

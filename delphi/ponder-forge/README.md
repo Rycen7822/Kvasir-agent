@@ -8,10 +8,16 @@ FrontierAgent Apodex 1.1 **high/max** team strategies (default: `max`) paired wi
 - **Unified CLI**: `python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi ponder-forge <command>`
 - **Direct CLI**: `python3 /absolute/plugin/root/delphi/ponder-forge/cli.py <command>` *(defaults to `<cwd>/.kvasir/delphi`; overridden by `DELPHI_HOME` or `--state-dir`)*
 
-## Strategy Tiers
+## Strategy Tiers & When to Choose
 
-- **`high`**: Complete 6-step FrontierAgent base workflow — understand/decompose, assign complementary roles, fill gaps, verbatim-merge atoms, independent `final_verifier`, revise and submit.
-- **`max`** *(default)*: Exact `high` workflow **plus** all 5 upstream skeptic obligations (2–3 independent axes per nontrivial sub-question, reinvesting in weakest/unresolved/disconfirming evidence, >=2-agent corroboration + `local_verifier` arbitration on conflict, dedicated disproof wave, full `final_verifier` re-derivation with different queries). The `<team_effort>` tag is appended last; `team_effort` does NOT set the model's own reasoning effort.
+Choose `ponder_forge` over `idea_spark` (ideation/review only) and `gestalt_work` (peer cooperative building) when you need to **solve one hard, complex problem** via structured decomposition, independent workers, conflict arbitration, and independent final verification.
+
+| `effort` | Choose When | Workflow Obligations |
+| --- | --- | --- |
+| **`max`** *(default)* | High-stakes, ambiguous, proof-heavy, or contentious problems where false confidence is costly and claims need independent disproof and re-derivation. | Exact `high` workflow **plus** all 5 upstream skeptic rules: 2–3 independent axes per nontrivial sub-question, reinvesting in weakest/unresolved/disconfirming evidence, `>=2`-agent corroboration + `local_verifier` arbitration on conflict, dedicated disproof wave, and full `final_verifier` re-derivation with different queries. |
+| **`high`** | Tighter token/time budget or a complex problem that decomposes into cleaner, lower-controversy sub-tasks where a single independent `final_verifier` pass is sufficient. | Complete 6-step FrontierAgent base workflow: understand/decompose, assign complementary roles, fill gaps, verbatim-merge atoms, independent `final_verifier`, revise and submit. |
+
+- The `<team_effort>` tag is appended last; `team_effort` does NOT set the model's own reasoning effort.
 - **Profiles**: Optional domain hints ONLY — never fixed team rosters.
 
 ## Quickstart & Lifecycle (CLI)

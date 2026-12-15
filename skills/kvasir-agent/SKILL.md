@@ -6,12 +6,11 @@ description: Run research experiments and inspect project-local evidence with Kv
 # Research Evidence (`kvasir-agent`)
 
 ## 1. Routing & Ownership
-- **Use** these three research tools when the task needs managed experiments or recorded evidence.
-- **Native host**: Pi handles research reasoning, literature searches, document editing, code, tests, Git, and task coordination natively.
-- **Project scope**: Pass `project` as the absolute research project directory (NEVER a plugin installation directory). `spec_path` resolves within `project`.
+- **Use** these 3 tools when the next experiment/evidence step is clear. *(Sustained iteration→`research-cycle`; multi-agent ideation/solving/builds→`delphi-idea-spark`/`delphi-ponder-forge`/`delphi-gestalt-work`.)*
+- **Host & project**: Pi handles reasoning, literature, edits, code, tests, Git, and coordination natively. Pass `project` as the absolute research project dir (NEVER plugin install dir); `spec_path` resolves inside `project`.
 
 ## 2. Hard Invariants
-- **Strict action args**: Always supply `action` on `ka_experiment` and `ka_evidence`, and **omit parameters belonging to the other action** (`run` forbids `run_id`; `stop` forbids `spec_path`/`idempotency_key`). Tools return bounded summaries and file paths — read only referenced detail relevant to the task.
+- **Strict action args**: Always supply `action` on `ka_experiment`/`ka_evidence` and **omit the other action's params** (`run` forbids `run_id`; `stop` forbids `spec_path`/`idempotency_key`). Tools return bounded summaries + paths — read only relevant detail.
 - **Idempotency & run safety**: Use a stable `idempotency_key` for the same `RunSpec` — repeating it returns the saved run and original snapshots even after separate input documents are edited. Deliberately running again requires a **new** key. A start receipt does NOT prove completion; poll status after useful work or at a reasonable interval. If a wrapper is interrupted, report that uncertainty — NEVER auto-launch a replacement.
 - **Epistemic boundaries**: A recorded result is NOT a scientifically validated conclusion; missing evidence stays unknown. Preserve uncertainty and negative findings via native file editing; do NOT repeat checks or rerun successful experiments just to clear labels.
 

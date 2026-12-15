@@ -11,35 +11,28 @@ license: MIT
 
 Convert PDFs (born-digital or scanned) and office/web/audio documents into structured Markdown (`paper.md`), lossless JSON (`DoclingDocument`), parsed tables (`TableFormer`), LaTeX formulas, and figure crops.
 
-## 1. Isolated `uv` Environment
-
-Keep `docling` out of the project's main Python env (never run global `pip install docling`). Set `DOCLING_ENV`: use `<project>/.agents/envs/docling` if present, else `${KVASIR_DOCLING_ENV:-$HOME/.cache/kvasir-agent/docling-env}`.
+## 1. Isolated `uv` Environment & Output
+Keep `docling` out of the project's main Python env (no global `pip install docling`). Set `DOCLING_ENV`: `<project>/.agents/envs/docling` if present, else `${KVASIR_DOCLING_ENV:-$HOME/.cache/kvasir-agent/docling-env}`. Write outputs to `.work/docling/<Topic>/<stem>/` (never dump raw outputs into `references/` or project source).
 
 ```bash
-# One-time setup (copies env_template/pyproject.toml + WSL2 GPU sitecustomize.py & uv sync)
-bash <SKILL_DIR>/scripts/setup_env.sh "$DOCLING_ENV"
-
-# Paper helper or direct CLI (fallback if uv env absent: uvx --from docling docling ...)
-uv run --project "$DOCLING_ENV" python <SKILL_DIR>/scripts/read_paper.py <source> [flags]
-uv run --project "$DOCLING_ENV" docling <args>
+bash <SKILL_DIR>/scripts/setup_env.sh "$DOCLING_ENV"                      # one-time uv sync + WSL2 CUDA shim
+uv run --project "$DOCLING_ENV" python <SKILL_DIR>/scripts/read_paper.py <src> [flags]  # or fallback: uvx --from docling docling ...
 ```
 
-## 2. Output Discipline
-
-Write Docling outputs to `.work/docling/<Topic>/<stem>/` (default for `read_paper.py`). Never dump raw output dirs into `references/` or project source; keep synthesized notes separate.
-
-## 3. Paper Reading Workflows
+## 2. Mode & Pipeline Routing
+- **Entrypoint**: Academic PDFs → `read_paper.py` (`Fast Skim` for triage/slicing; `Deep Read` for exact equations/tables/figures). Non-PDFs (DOCX/PPTX/XLSX/HTML/CSV/audio/XML) or custom export flags → direct `docling` CLI (Sec 3).
+- **`--pipeline`**: `standard` *(default)* born-digital PDFs; `vlm` scanned/broken-font/dense plots; `native` fast raw text only.
 
 1. **Fast Skim** *(triage / Abstract+Method / long PDFs; skips OCR & formulas)*:
    ```bash
    uv run --project "$DOCLING_ENV" python <SKILL_DIR>/scripts/read_paper.py paper.pdf --out .work/docling/<name> --pages 1-4
    ```
-   Writes `paper.md`, `tables/table_XX_pYY.{md,csv}`, `figures/`, and `metadata.json` (`toc`, counts, `device_used`, `elapsed_seconds`, `warnings`).
+   Writes `paper.md`, `tables/*.{md,csv}`, `figures/`, `metadata.json` (`toc`, counts, `device_used`, `elapsed_seconds`, `warnings`).
 2. **Deep Read** *(exact equations, benchmark tables, figure crops)*:
    ```bash
    uv run --project "$DOCLING_ENV" python <SKILL_DIR>/scripts/read_paper.py paper.pdf --out .work/docling/<name> --formulas --images --device auto
    ```
-   **Order**: (1) `metadata.json` (`toc`, counts, `warnings`) → (2) `paper.md` → (3) `tables/table_XX_pYY.{md,csv}` → (4) `figures/index.md` & inspect `figures/fig_XX_pYY.png` visually (never guess chart numbers) → (5) dense plots/equations: `--pages 5-6 --page-images` (`pages/page_05.png`) or `--pipeline vlm`.
+   **Order**: `metadata.json` → `paper.md` → `tables/*.{md,csv}` → `figures/index.md` + visually inspect `figures/*.png` (never guess chart numbers) → dense plots/equations: `--pages 5-6 --page-images` (`pages/page_05.png`) or `--pipeline vlm`.
 
 | `read_paper.py` Flag | Default | Purpose |
 | --- | --- | --- |
@@ -51,7 +44,7 @@ Write Docling outputs to `.work/docling/<Topic>/<stem>/` (default for `read_pape
 | `--pipeline standard\|vlm\|native` / `--vlm-model` | `standard` | VLM or raw Native pipeline |
 | `--json` / `--device auto\|cpu\|cuda` | off / `auto` | Save `paper.json` / probe CUDA w/ CPU fallback |
 
-## 4. Direct `docling` CLI (One-Off / Non-PDF)
+## 3. Direct `docling` CLI (Non-PDF / Custom Export)
 
 ```bash
 DOCLING="uv run --project $DOCLING_ENV docling"
@@ -61,10 +54,8 @@ $DOCLING https://arxiv.org/pdf/2408.09869 --to md --no-ocr --image-export-mode p
 $DOCLING scanned.pdf --pipeline vlm --page-range 1-4 --output .work/docling/cli_out/
 ```
 
-## 5. References & Troubleshooting
+## 4. References & Troubleshooting
 
 Load on demand: [read_paper.py](scripts/read_paper.py) · [setup_env.sh](scripts/setup_env.sh) · [cli.md](references/cli.md) · [python-sdk.md](references/python-sdk.md) · [extraction.md](references/extraction.md) · [rag.md](references/rag.md) · [service-client.md](references/service-client.md) · [slim-packaging.md](references/slim-packaging.md).
 
-- **Report**: `status`, `device_used` (`cuda`/`cpu`), `page_count`.
-- **Near-empty / garbled / `U+FFFD`**: retry `--ocr`, `--replace-broken-text-layer`, or `--pipeline vlm`.
-- **GPU safety**: `--device auto` probes a real CUDA op first; `env_template/sitecustomize.py` preloads WSL2 NVIDIA libs. Use `--device cpu` if VRAM is busy.
+- **Report**: `status`, `device_used` (`cuda`/`cpu`), `page_count`. **Garbled/`U+FFFD`**: retry `--ocr`, `--replace-broken-text-layer`, or `--pipeline vlm`. **GPU**: `--device auto` probes CUDA first (`sitecustomize.py` preloads WSL2 NVIDIA libs); use `--device cpu` if VRAM is busy.

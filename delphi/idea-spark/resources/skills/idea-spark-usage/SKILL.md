@@ -21,13 +21,16 @@ Shared SQLite ledger + complete-file delivery. The host owns models, tools, and 
 
 ## 2. `[PARENT-ONLY]` Mode Selection
 
-| `workflow_mode` | Purpose | Load |
-| --- | --- | --- |
-| `open_discussion` *(default & legacy rooms)* | Independent review, rebuttal, re-review, and recorded terminal gate for an existing idea | [open-discussion.md](references/modes/open-discussion.md) |
-| `deep_exploration` | Find a methodological gap, develop one sourced candidate `C<n>`, review/revise, write `ResearchProposal` (no experiments) | [deep-exploration.md](references/modes/deep-exploration.md) |
-| `breadth_exploration` | Generate, organize, review, and select an `IdeaPortfolio` + `IdeaCard` files (ideation ONLY — no implementation/experiments) | [breadth-exploration.md](references/modes/breadth-exploration.md) |
+Select `workflow_mode` explicitly from the user's **input state and target deliverable** before calling `open` — **NEVER silently rely on the `open_discussion` default when generating new ideas or a proposal.**
 
-- Mode is stored per room (`idea_spark_room_create` accepts `workflow_mode`; read via `idea_spark_room_status`). To switch modes, create a new room and pass prior files with origin references.
+| `workflow_mode` | Choose When (Input & Goal) | Do NOT Use When | Deliverable & Load |
+| --- | --- | --- | --- |
+| `open_discussion` *(API default & legacy rooms)* | User **already supplies a concrete idea/draft** and wants independent red-team review, rebuttal, re-review, and a terminal accept/reject gate | No concrete idea exists yet (problem-only ideation) | Terminal `GateDecision` · [open-discussion.md](references/modes/open-discussion.md) |
+| `breadth_exploration` | User supplies a **problem/topic without a locked direction** and wants **multiple orthogonal mechanisms** clustered, reviewed, and triaged into 3 tiers before committing | Already committed to one mechanism needing a full proposal | `IdeaPortfolio` + tiered `IdeaCard` files (ideation ONLY, no code/experiments) · [breadth-exploration.md](references/modes/breadth-exploration.md) |
+| `deep_exploration` | User supplies a **problem axis** (or **1 selected `IdeaCard`**) and wants to **develop ONE sourced mechanism `C<n>`** from gap analysis through 4-pillar proposal audit | Comparing many competing directions first, or only gating an existing draft | One audited `ResearchProposal` (no code/experiments) · [deep-exploration.md](references/modes/deep-exploration.md) |
+
+- **Ordered decision rule**: (1) Existing idea to critique/rebut/gate → `open_discussion`; (2) Open problem needing multiple competing directions → `breadth_exploration`; (3) Focused gap/direction needing one complete methodological proposal → `deep_exploration`. If an ideation request is ambiguous between breadth and depth, ask briefly before opening (or chain rooms: `breadth_exploration` → pick 1 `Tier 1` `IdeaCard` → open a new `deep_exploration` or `open_discussion` room with prior files).
+- Mode is fixed per room (`idea_spark_room_create` accepts `workflow_mode`; read via `idea_spark_room_status`). Switching modes always creates a new room passing prior files with origin references.
 - **Resuming a room (`[PARENT-ONLY]`)**: Read room status, `workflow_state`, `pending_receipts`, and `next_inputs`; save phase/candidate/next_action via `workflow checkpoint` before launching new work.
 
 ## 3. Hard Boundary: `[PARENT-ONLY]` vs `[SUBAGENT-ONLY]`
