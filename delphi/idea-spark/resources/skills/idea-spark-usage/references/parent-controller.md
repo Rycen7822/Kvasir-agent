@@ -1,46 +1,47 @@
-# Parent Controller Reference
+# Parent Controller Reference (`[PARENT-ONLY]`)
 
-Use this reference for the parent that orchestrates a room. The parent must keep the phase loop moving according to the selected mode and explicit checkpoint.
+Use when orchestrating an Idea-Spark room. Keep the phase loop advancing via explicit checkpoints, native host execution, and durable file collection.
 
-## Mode and task ownership
+Below, `idea-spark` abbreviates `python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark` (see `HOSTS.md`).
 
-Create the room with `workflow_mode=open_discussion`, `deep_exploration` or `breadth_exploration`; default and legacy rooms use open discussion. Read the selected [open](modes/open-discussion.md), [deep](modes/deep-exploration.md) or [breadth](modes/breadth-exploration.md) workflow. The host owns native launches, follow-ups, waits and cancellation. The parent owns scientific decisions, room metadata and collection.
+## 1. Mode & Ownership
 
-Record current phase, relevant artifact IDs, candidate label, next action, input artifact IDs and pending receipt paths with `workflow checkpoint`. Record the task's actual budget in that checkpoint when useful; numeric counters are explicit values, not automatically incremented by delivery retries.
+- Create the room with `workflow_mode` (`open_discussion` *(default/legacy)* | `deep_exploration` | `breadth_exploration`) and load ONLY the matching doc: [open-discussion.md](modes/open-discussion.md), [deep-exploration.md](modes/deep-exploration.md), or [breadth-exploration.md](modes/breadth-exploration.md).
+- Native host owns launches, follow-ups, waits, and cancellation; parent owns scientific decisions, checkpoints, and collection.
 
-## Prepare, wait, collect, decide
+## 2. Parent Phase Loop
 
-1. Prepare a fresh delivery for each assignment. Select the primary type and pass an exact phase and round_id; deep mode can use C1/C2 candidate labels as round_id.
-2. Save the returned receipt path in `pending_receipts` before native launch. Give the worker its complete role instructions, exact inputs, separate `.work/delphi/<artifact_id>/` scratch directory and absolute output path.
-3. Launch through the actual native interface. Record observed launch failures and use finite waits. File presence alone does not prove worker completion.
-4. After native completion or cancellation, collect and inspect complete files. Recover a failed write from the full native final reply before considering another research assignment.
-5. Interpret the content, save useful links/needs and update phase/next action. Only substantive new research or revision receives a new delivery.
-6. Continue or finish according to the selected mode. Read the checkpoint on resumption; load additional instructions only for the next task.
+1. `[CLI / TOOL]` **Prepare delivery**: Allocate a fresh delivery per assignment with exact `phase`, `round_id` (deep mode uses `C1`/`C2`), and primary `artifact_type`:
+   ```sh
+   idea-spark files prepare --room-id ROOM --agent-id prior-art-r1 --role PriorArtBreaker \
+     --round-id r1 --phase review --type PriorArtEvidence --title "Prior art review"
+   ```
+2. `[CLI / TOOL]` **Checkpoint before launch**: Record `phase`, `pending_receipts`, `next_action`, relevant artifact IDs, and explicit numeric counters (retries never auto-increment counters):
+   ```sh
+   idea-spark workflow checkpoint --room-id ROOM --json-file .work/checkpoint.json
+   ```
+3. `[HOST]` **Launch & wait**: Pass the worker its complete role instructions, exact input paths, isolated `.work/delphi/<artifact_id>/` scratch directory, and absolute `file_path`. Use finite waits and record observed launch failures. File presence alone NEVER proves worker completion.
+4. `[FILE]` **Recover write failures first**: If a finished worker failed to write `file_path`, save its full native reply body to `file_path` BEFORE collecting or considering another assignment.
+5. `[CLI / TOOL]` **Collect receipts**: Register completed deliveries after observed native completion/cancellation (per-receipt isolated; one failed receipt never discards another worker's delivery):
+   ```sh
+   idea-spark files collect /absolute/receipt-a.json /absolute/receipt-b.json
+   ```
+6. `[DECIDE]` **Inspect & update**: Read complete files, optionally call `idea_spark_artifact_link` (`evolves_from`, `cites`, `critiques`), `idea_spark_message_post`, `idea_spark_need_create`, or `idea_spark_need_update` when useful (do not claim-split every sentence), update `workflow checkpoint`, and continue or finish.
 
-`idea-spark` below abbreviates the complete absolute prefix from HOSTS.md.
+## 3. Recovery & Edge-Case Rules
 
-```sh
-idea-spark files prepare --room-id ROOM --agent-id prior-art-r1 --role PriorArtBreaker --round-id r1 --phase review --type PriorArtEvidence --title "Prior art review"
-idea-spark files collect /absolute/receipt-a.json /absolute/receipt-b.json
-idea-spark workflow checkpoint --room-id ROOM --json-file .work/checkpoint.json
-```
+- **Collection failed**: Retry `files collect` with the **same** receipt path — preserves `artifact_id` and existing review status.
+- **Checkpoint failed after collect**: Read the registered artifact and retry the explicit checkpoint — do NOT rerun research or double-increment `revision_count`.
+- **Both file and reply unusable**: Retry a critical role AT MOST ONCE with a sharper brief if budget remains; otherwise record missing work and pick a bounded next action.
+- **Revisions & independence**: Revisions ALWAYS get a fresh file + artifact ID (never overwrite prior deliveries). Identical prose from independent reviewers stays separate.
+- **Wait semantics**: Native host wait observes running worker processes; ledger `idea_spark_round_wait` observes ledger arrivals ONLY.
 
-Receipts and result files live beside the selected database under `deliveries/<artifact_id>/`. They are durable project state. Collection registers the producer and artifact together; a failed receipt does not discard another worker's successful result.
+## 4. Terminal Completion Contracts
 
-## Recovery and independent contributions
+| Mode | Terminal Action / Payload | Required Post-Check |
+| --- | --- | --- |
+| `open_discussion` | `idea_spark_gate_record` with `"close_room": true` (or `ka_delphi(action="finish")`) | Confirm `has_terminal_gate` is `true`. |
+| `deep_exploration` | Checkpoint `{"status":"completed","final_artifact_id":"<ResearchProposal id>"}` OR `{"status":"stopped","stop_reason":"...","final_artifact_id":"<optional stage MetaReview>"}` | Wait/cancel pending host workers first; confirm `is_terminal` is `true`. Does NOT assert experiments succeeded. |
+| `breadth_exploration` | Checkpoint `{"status":"completed","final_artifact_id":"<IdeaPortfolio id>","selected_candidate_artifact_ids":["<IdeaCard id>"]}` OR `{"status":"stopped","stop_reason":"..."}` | Ideas only (no experiments or gate required); confirm `is_terminal` is `true`. Optional resume fields: `idea_pool_artifact_id`, `round_index`. |
 
-Retry `files collect` with the same receipt when registration fails. It preserves delivery identity and existing review status. If checkpoint writing fails after collection, read the registered artifact and retry the explicit checkpoint; do not repeat research or increment the revision count. A retry payload can be merged repeatedly without creating a new task.
-
-A new revision gets a fresh file and artifact, optionally linked with `evolves_from`; do not overwrite delivered work. Identical prose from independent reviewers remains independent. The parent may add `idea_spark_artifact_link`, `idea_spark_message_post`, `idea_spark_need_create` or `idea_spark_need_update` when useful. Avoid splitting every sentence into a claim/edge.
-
-When both the file and full native reply are unusable, retry a critical role once with a sharper brief if budget remains, or record the missing work and choose a bounded next action. Native wait and ledger `idea_spark_round_wait` serve different purposes: the latter observes ledger arrivals, not running processes.
-
-## Completion
-
-Open discussion records `idea_spark_gate_record(close_room=true)`; confirm `has_terminal_gate=true`.
-
-Deep exploration saves `status=completed` with an already registered ResearchProposal file, or `status=stopped` with a nonempty stop_reason and any available stage report. Confirm `is_terminal=true`. Neither outcome asserts that experiments succeeded. Stop/cancel outstanding native workers through the host and record actual outcomes.
-
-Breadth exploration saves `status=completed` with an already registered IdeaPortfolio index and `selected_candidate_artifact_ids` for the selected IdeaCard files. For resumption, `idea_pool_artifact_id` can identify a collected direction-map snapshot and `round_index` records the current round. Stop with a reason and any usable stage file when the budget is spent. This mode produces ideas only; no implementation, experiment or acceptance gate is required.
-
-The deterministic export is not automatically suitable as a human handoff report. Use [handoff-report](handoff-report.md) when needed.
+For a researcher-facing deliverable (distinct from raw `idea_spark_room_export`), load [handoff-report.md](handoff-report.md).

@@ -1,18 +1,19 @@
-# Open Discussion
+# Mode: Open Discussion (`workflow_mode: "open_discussion"`)
 
-Use only for rooms with `workflow_mode=open_discussion`. Review an existing idea through independent criticism, reply and re-review. The parent collects complete files and records decisions.
+Review an existing research idea through independent criticism, rebuttal, re-review, and a parent-recorded terminal gate.
 
-## Workflow
+## Round Flow (`r0` → `r4` → `handoff`)
 
-1. `r0/seed`: save ResearchGoal, IdeaCard and EvaluationRubric.
-2. `r1/review`: independent PriorArtBreaker, FeasibilityBreaker, SkepticalAC or ExperimentPlanner inspect the idea. Choose roles relevant to the question; collect their full reports.
-3. `r2/rebuttal`: AuthorAdvocate and any necessary repair role respond to specific objections. Deliver Rebuttal, RevisionPlan, ExperimentPlan or baseline repairs with input references.
-4. `r3/re-review`: reviewers read the revised files, state resolved and unresolved issues, and deliver MetaReview or ScoreCard. Persist important outstanding needs when useful.
-5. `r4/gate`: Gatekeeper delivers the proposed decision; the parent reviews and calls `idea_spark_gate_record` with `close_room=true`. Verify `has_terminal_gate=true`.
-6. `final/handoff`: export the ledger and write a standalone handoff when requested.
+- **`r0 / seed`**: Save `ResearchGoal`, `IdeaCard`, and `EvaluationRubric`; save checkpoint.
+- **`r1 / review`**: Dispatch relevant independent reviewers (`PriorArtBreaker`, `FeasibilityBreaker`, `SkepticalAC`, `ExperimentPlanner`), collect complete files, and save checkpoint. *(Independent reports stay distinct even when they agree.)*
+- **`r2 / rebuttal`**: Dispatch `AuthorAdvocate` and any needed repair role (`SchemaSurgeon`, `BaselineRepair`) to answer specific objections with `Rebuttal`, `RevisionPlan`, `ExperimentPlan`, or baseline repairs citing input paths/IDs; collect and save checkpoint.
+- **`r3 / re-review`**: Reviewers inspect revised files, state resolved vs. unresolved issues, and deliver `MetaReview` or `ScoreCard`. Persist important outstanding `OpenNeed` entries when useful; save checkpoint.
+- **`r4 / gate`**: `Gatekeeper` delivers its proposed decision in its file. Parent reviews and calls `idea_spark_gate_record` (CLI requires `"close_room": true`; `ka_delphi` sets it automatically and does not accept `close_room` in the finish JSON). Verify `has_terminal_gate` is `true`.
+- **`final / handoff`**: Export the ledger and write a standalone handoff report when requested.
 
-r1, r2 and r3 are progress checkpoints. Save the verified phase and next action, then continue while the authorized review is active. A message, child summary or parent synthesis alone does not establish the final gate.
+## Hard Invariants
 
-Use finite waits and the parent's file recovery policy. If the planned review budget is exhausted, record a truthful `needs_more_evidence` gate rather than looping until every need is resolved. Users can stop work; report that interruption as observed. Refresh instructions when uncertain and resume from the room checkpoint.
-
-The parent owns the gate and its rationale. Independently delivered reviewer reports remain distinct even when they agree.
+- `r1`, `r2`, and `r3` are progress checkpoints ONLY — a message, child summary, or parent synthesis NEVER closes the room.
+- Use finite waits and the parent's file recovery policy. If the review budget is exhausted, record a truthful `decision: "needs_more_evidence"` gate instead of looping indefinitely.
+- On user stop/interruption, report the interruption as observed; resume later from the room checkpoint.
+- The parent alone owns the gate decision and its rationale.

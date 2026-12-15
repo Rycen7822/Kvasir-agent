@@ -1,66 +1,56 @@
 # Idea-Spark
 
-Idea-Spark is a Delphi workflow in the Kvasir-agent Pi plugin. It maintains typed artifacts, discussion rooms, messages, needs, decisions and file handovers in a shared SQLite ledger. Pi's installed native agent capability executes assignments; the parent interprets results. See the [host contract](../HOSTS.md).
+Shared SQLite ledger, typed artifacts, checkpoints, and complete-file handovers for research ideation and review via `ka_delphi`. Native host tools execute assignments; the parent owns scientific decisions. See [../HOSTS.md](../HOSTS.md).
 
-## Modes
+## 1. Workflow Modes
 
-| Mode | Deliverable |
+| Mode | Purpose & Deliverable |
 | --- | --- |
-| `open_discussion` | Independent review, rebuttal, re-review and a recorded gate for an existing idea |
-| `deep_exploration` | A sourced mechanism candidate, focused review/revision and a ResearchProposal |
-| `breadth_exploration` | An AIM-inspired IdeaPortfolio and selected IdeaCards without implementation or experiments |
+| `open_discussion` *(default)* | Independent review, rebuttal, re-review, and parent-recorded terminal gate for an existing idea |
+| `deep_exploration` | Sourced mechanism candidate, focused review/revision loop, and one `ResearchProposal` (no experiments) |
+| `breadth_exploration` | AIM-style `IdeaPortfolio` index + selected `IdeaCard` files (ideas only; NO implementation or experiments) |
 
-Start with `/skill:delphi-idea-spark`, then use `ka_delphi(workflow=idea_spark)`. Open returns instruction paths, input templates and the next call. Read only the selected mode/role references. Parent preparation allocates durable outputs and receipts; workers keep scratch notes and deliver complete files. The parent collects after actual native completion. A completed delivery does not establish scientific validity.
+## 2. Native Usage & File Delivery Contract
 
-## CLI
+1. Start via `/skill:delphi-idea-spark` (`ka_delphi`, `workflow: "idea_spark"`, `action: "open"`).
+2. Read ONLY the returned `instruction_path` (selected mode policy) and the role references you actually assign.
+3. Parent prepares durable `file_path` + `receipt_path`; workers write complete UTF-8 Markdown files (scratch notes in `.work`) and return the absolute path (or full body on write failure).
+4. Parent collects `receipt_paths` ONLY after observed native completion. Identical prose from independent reviewers stays separate (no content-hash deduplication). Revisions allocate fresh paths/receipts. Delivery != scientific validity.
 
-Use the complete installed prefix, with an explicit project state directory:
+## 3. CLI Entrypoints & Local Ledger Handlers
 
 ```sh
+# Prefix (always pass explicit --state-dir shared by parent and workers):
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark call idea_spark_room_create --json-file room.json
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark schema idea_spark_room_create
+
+# Direct file delivery helpers:
+python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark files prepare \
+  --room-id ROOM --agent-id reviewer-r1 --role PriorArtBreaker --round-id r1 --phase review --type PriorArtEvidence --title "Prior art review"
+python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark files collect /absolute/receipt-a.json /absolute/receipt-b.json
 ```
 
-JSON files carry substantive multiline payloads; `--stdin` is also supported. The component console script remains available for maintenance. Direct CLI defaults to `<cwd>/.kvasir/delphi`, and `DELPHI_HOME` selects another explicit root. Use `IDEA_SPARK_DB` and `IDEA_SPARK_EXPORT_DIR` for existing custom locations. Hermes registration and its tool-mode switch have been removed; old config keys do not expose model tools.
+*(Use `--json-file` for multiline Markdown payloads; `--stdin` is also supported. Direct CLI defaults to `<cwd>/.kvasir/delphi`, overridable via `DELPHI_HOME`, `IDEA_SPARK_DB`, `IDEA_SPARK_EXPORT_DIR`. Hermes registration is retired.)*
 
-The following operation names remain local ledger handlers for CLI use; Pi exposes one aggregated `ka_delphi`:
-
-| Operations | Purpose |
+| Local Ledger Handlers (`idea-spark call <OP>`) | Purpose |
 | --- | --- |
-| `idea_spark_room_create`, `idea_spark_room_join`, `idea_spark_room_status`, `idea_spark_room_export` | Room state and export |
-| `idea_spark_message_post`, `idea_spark_message_read`, `idea_spark_round_wait` | Messages and finite barriers |
-| `idea_spark_artifact_create`, `idea_spark_artifact_read`, `idea_spark_artifact_link`, `idea_spark_artifact_status_update` | Typed artifacts and relations |
-| `idea_spark_gate_record`, `idea_spark_need_create`, `idea_spark_need_update` | Parent decisions and unresolved needs |
+| `idea_spark_room_create`, `idea_spark_room_join`, `idea_spark_room_status`, `idea_spark_room_export` | Room lifecycle, status, and Markdown export |
+| `idea_spark_message_post`, `idea_spark_message_read`, `idea_spark_round_wait` | Messages and finite ledger arrival barriers |
+| `idea_spark_artifact_create`, `idea_spark_artifact_read`, `idea_spark_artifact_link`, `idea_spark_artifact_status_update` | Typed artifacts, relations, and status updates |
+| `idea_spark_gate_record`, `idea_spark_need_create`, `idea_spark_need_update` | Parent gate decisions and open needs |
 
-## Realtime browser dashboard
+## 4. Realtime Local Management Dashboard (Optional Monitor)
 
-The local management dashboard is started explicitly:
+Start the local management dashboard explicitly:
 
 ```sh
 DELPHI_HOME=/absolute/project/.kvasir/delphi python3 dashboard.py --host 127.0.0.1 --port 8765
 ```
 
-Open `http://127.0.0.1:8765/` or `/room/<room_id>`. After room creation, give the returned room_url only after verifying dashboard reachability; a configured URL alone does not prove a live server. Use dashboard_base_url for another port and check_dashboard=true for a reachability result.
+- Open `http://127.0.0.1:8765/` or `/room/<room_id>`. Surface `room_url` ONLY after verifying reachability (`check_dashboard: true` / `dashboard_base_url` on room create).
+- The sidebar selects rooms or subagents; EventSource/SSE updates preserve history position; the EN/中文 switch stores its preference in browser local storage; artifacts expand full files on demand.
+- Status is read-only; room deletion is a separate explicit local operation guarded by `room_delete_enabled` + `confirm=<room_id>`. The dashboard NEVER launches agents or edits research contributions.
 
-The desktop layout fills the viewport. A sidebar selects rooms or subagents; the conversation pane displays messages and expandable artifacts. Body and auxiliary text use 16px, headings 18px. EventSource/SSE updates preserve the current history position. The EN/中文 switch stores its preference in browser local storage. Status is read-only; deletion is a separate explicit local room operation guarded by room_delete_enabled and confirm=<room_id>. The dashboard does not launch agents or edit research contributions.
+## 5. Development & Testing
 
-## Engine development
-
-The Python modules implement ledger/export, workflow state, file collection and the dashboard. Resources hold on-demand role/mode policies. Run `python3 -m pytest -q tests` from this component directory. Root API tests cover unified Delphi dispatch. Temporary investigation/install checks belong in the root `.work/`.
-
-## Native worker file delivery
-
-
-The default worker contract uses durable files and parent collection. Prepare one output per assignment with the selected absolute shared CLI prefix:
-
-```sh
-python3 /absolute/Kvasir-agent/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark files prepare --room-id ROOM --agent-id reviewer-r1 --role PriorArtBreaker --round-id r1 --phase review --type PriorArtEvidence --title "Prior art review"
-```
-
-Give the worker the returned `file_path` and a separate `.work` scratch directory. It writes the complete Markdown report and returns the absolute path. If writing fails it returns the complete substantive reply, which the parent saves to the prepared file. Wait for native completion, then register one or more receipts:
-
-```sh
-python3 /absolute/Kvasir-agent/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark files collect /absolute/receipt-a.json /absolute/receipt-b.json
-```
-
-The collector saves each artifact reference independently, binds the receipt to the selected database and retries by artifact ID. Identical bodies from different reviewers are separate contributions. `idea_spark_artifact_read`, room exports and the dashboard expose absolute file paths; the dashboard expands the complete file on demand. Keep delivered files available and allocate a new receipt/path for revisions. The parent records links, needs and final gates; file delivery does not approve research conclusions. No hooks or additional model tools are required.
+Run `python3 -m pytest -q tests` from `delphi/idea-spark/`; root API tests cover unified `ka_delphi` dispatch. Keep temporary checks in root `.work/`.

@@ -1,44 +1,37 @@
 ---
 name: idea-spark-usage
-description: Run open discussion, deep proposal exploration or AIM-inspired breadth ideation using native agents and durable file delivery.
+description: Run open_discussion, deep_exploration, or breadth_exploration via Idea-Spark's SQLite ledger, native agents, and durable file delivery.
 version: 0.3.0
 license: MIT
 ---
 
-# Idea-Spark Usage
+# Idea-Spark Usage (Role & Mode Router)
 
-Idea-Spark provides a shared SQLite ledger and complete-file delivery. The host owns models, tools and native agent lifetimes. The parent interprets research outputs and decides the next action.
+Shared SQLite ledger + complete-file delivery. The host owns models, tools, and native agent lifetimes; the parent owns research decisions and checkpoints. For Pi native tool calls, use `/skill:delphi-idea-spark` (`ka_delphi`). For CLI fallback, resolve the absolute prefix from [HOSTS.md](../../../../HOSTS.md):
+`python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark`
 
-Pi uses the root Delphi skill and aggregated ka_delphi tool; this internal reference also documents CLI delivery. Resolve the absolute prefix from the [host contract](../../../../HOSTS.md): `python3 <plugin-root>/delphi/cli.py --state-dir <project>/.kvasir/delphi idea-spark`. Below, `idea-spark` abbreviates that prefix.
+## 1. Role Routing — Choose EXACTLY ONE Lane First
 
-## Role routing — choose exactly one lane first
+| Who You Are | Load These References ONLY |
+| --- | --- |
+| **`[PARENT-ONLY]` Parent / orchestrator** | Load [parent-controller.md](references/parent-controller.md), select ONE mode below, and load ONLY that mode doc. |
+| **`[SUBAGENT-ONLY]` Subagent / worker** | Load [subagent-contract.md](references/subagent-contract.md) and ONLY the single assigned role reference. Do NOT load parent docs. |
+| **`[PARENT-ONLY]` Human handoff deliverable** | Load [handoff-report.md](references/handoff-report.md) on demand. |
+| **CLI / dashboard / enum lookup** | Load [cli-dashboard.md](references/cli-dashboard.md) on demand. |
 
-- **[PARENT-ONLY] Parent/main agent:** read [parent-controller](references/parent-controller.md), select the mode, then load only its workflow.
-- **[SUBAGENT-ONLY] Subagent/child agent:** follow [subagent-contract](references/subagent-contract.md) and the one role supplied in your assignment. The parent supplies complete task instructions and input/output paths.
-- **[PARENT-ONLY] Human handoff:** load [handoff-report](references/handoff-report.md) when preparing a researcher-facing deliverable.
-- **Mechanics lookup:** load [cli-dashboard](references/cli-dashboard.md) only for exact operations, dashboard or configuration details.
+## 2. `[PARENT-ONLY]` Mode Selection
 
-## [PARENT-ONLY] Select the room workflow
-
-| Mode | Input and purpose | Read |
+| `workflow_mode` | Purpose | Load |
 | --- | --- | --- |
-| `open_discussion` | Review an existing idea through independent review, rebuttal, re-review and a recorded gate | [Open discussion](references/modes/open-discussion.md) |
-| `deep_exploration` | Find a methodological gap, develop one sourced mechanism candidate, review/revise it and write a proposal | [Deep exploration](references/modes/deep-exploration.md) |
-| `breadth_exploration` | Organize, compare and combine multiple research ideas without implementation or experiments | [Breadth exploration](references/modes/breadth-exploration.md) |
+| `open_discussion` *(default & legacy rooms)* | Independent review, rebuttal, re-review, and recorded terminal gate for an existing idea | [open-discussion.md](references/modes/open-discussion.md) |
+| `deep_exploration` | Find a methodological gap, develop one sourced candidate `C<n>`, review/revise, write `ResearchProposal` (no experiments) | [deep-exploration.md](references/modes/deep-exploration.md) |
+| `breadth_exploration` | Generate, organize, review, and select an `IdeaPortfolio` + `IdeaCard` files (ideation ONLY — no implementation/experiments) | [breadth-exploration.md](references/modes/breadth-exploration.md) |
 
-Use an explicit user choice. With no choice, create an open_discussion room; old rooms without mode metadata also resolve to this mode. `idea_spark_room_create` accepts `workflow_mode` and stores it in room metadata. Read an existing room's mode from `idea_spark_room_status`. To change modes after starting, create another room and pass relevant files with origin room/artifact references.
+- Mode is stored per room (`idea_spark_room_create` accepts `workflow_mode`; read via `idea_spark_room_status`). To switch modes, create a new room and pass prior files with origin references.
+- **Resuming a room (`[PARENT-ONLY]`)**: Read room status, `workflow_state`, `pending_receipts`, and `next_inputs`; save phase/candidate/next_action via `workflow checkpoint` before launching new work.
 
-## [PARENT-ONLY] Resume from the checkpoint
+## 3. Hard Boundary: `[PARENT-ONLY]` vs `[SUBAGENT-ONLY]`
 
-Do not follow this section from a subagent prompt unless explicitly assigned to orchestrate the room.
-
-Read room status, `workflow_state`, pending receipts and the input files for `next_action`. Save phase, active candidate and next action through `workflow checkpoint` before launching more work. Temporary notes stay in the project's `.work`; room metadata is the shared checkpoint used by the dashboard and resumed parent.
-
-Refresh the relevant role or mode instruction only when needed. Open discussion follows its r1–r4 contract. Deep and breadth exploration follow the current research decision and budget; they can finish as completed or stopped without a terminal gate. Breadth delivers an IdeaPortfolio index and selected IdeaCard files, with rankings and uncertainty kept separate from experimental validation.
-
-## Hard boundary: [PARENT-ONLY] vs [SUBAGENT-ONLY]
-
-- **[PARENT-ONLY]** Create rooms, allocate deliveries, launch/wait/cancel native workers, collect files, interpret findings, update the checkpoint and finish the room.
-- **[SUBAGENT-ONLY]** Read assigned inputs, research one task, keep scratch notes, write the full assigned file and return its absolute path. If writing fails, return the full body.
-- **[SUBAGENT-ONLY]** The parent manages ledger writes, links, needs and gates. Readers and reviewers do not change the active candidate or close the room.
-- A completed worker or registered file establishes delivery, not scientific validity. Material revisions and independent reviewers receive new files and identities; collecting the same receipt again does not repeat research.
+- **`[PARENT-ONLY]`**: Create rooms, prepare deliveries, launch/wait/cancel native workers, collect receipts, read full files, record links/needs/checkpoints, and close/finish the room.
+- **`[SUBAGENT-ONLY]`**: Read assigned inputs, execute ONE assigned task in ONE phase, keep scratch notes in `.work`, write the complete UTF-8 Markdown file to `file_path`, and return its absolute path (or full body on write failure). NEVER change active candidates, edit checkpoints, record gates, or spawn agents.
+- **Shared invariants**: Delivery/registration != scientific validity. Revisions and independent reviewers ALWAYS receive fresh files and identities; re-collecting a receipt never repeats research. Exploration modes finish as `completed` or `stopped` without a terminal gate.

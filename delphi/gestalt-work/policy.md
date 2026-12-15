@@ -1,26 +1,43 @@
-# Gestalt-Work
+# Gestalt-Work Worker & Cooperation Policy (`policy.md`)
 
-Cooperate asynchronously on the original task through a shared queue and compact publications. The native host owns agents, waiting, messages and cancellation. The parent owns the goal, budget and one final assembled delivery. No central model admits or verifies every contribution.
+Asynchronous cooperation through a shared task queue and compact publications. The native host owns agents, waiting, messages, and cancellation. The parent owns the goal, budget, and one final assembled delivery. No central model approves every contribution.
 
-## Work and coordination
+## 1. Worker Execution Loop
 
-- The first worker proposes an initial actionable split. Every worker may add genuinely required work as discoveries change the plan. Starting directions are not permanent roles.
-- Read peer state and new publications at startup, before choosing a subtask, when an interface blocks you, and before integration or delivery. Mutations already return a current bounded view. Keep the returned after_seq for incremental reads; paginate when events_has_more/tasks_has_more is true.
-- Claim a queued task, or reserve a new task atomically. First successful claim wins. Each worker has at most one unfinished claim; finish or release it before taking another. Use the returned claim_version for release/done.
-- If another worker owns useful work, pursue another required contribution. Wait only for a concrete dependency using native host facilities. Do not spin on status or repeat identical failing calls.
+- **STEP 1 — Sync peer state**
+  - `[TOOL: ka_delphi]` *(or supplied CLI fallback)* Read `action="status"` at startup, before choosing a subtask, when blocked by an interface, and before integration/delivery.
+  - Keep the returned `after_seq` for incremental reads (`{"after_seq": N, "task_offset": 0}`); paginate while `events_has_more` or `tasks_has_more` is `true`. Mutations already return a bounded view.
 
-## Share usable progress
+- **STEP 2 — Propose & claim work**
+  - The first worker proposes an initial actionable split (`op="create"` or `op="batch"`). Every worker may add newly discovered required work; starting directions are NOT permanent roles.
+  - `[TOOL: ka_delphi]` Claim a ready queued task (`op="claim"`) or atomically create-and-claim (`op="reserve"`). First claim wins.
+  - **Claim limit**: Hold AT MOST ONE unfinished claim at a time; finish (`done`) or release (`release`) it using its exact `claim_version` before taking another.
+  - If another worker owns useful work, take another required task. Wait via native host tools ONLY for a concrete blocking dependency — NEVER spin-poll `status` or repeat identical failing calls.
 
-- Publish FACT for observed findings with a basis and scope, FAIL for a contradicted approach with its conditions, and DONE for reusable completion. Labels do not certify scientific validity. Include limitations and original sources; shared information is not independent corroboration.
-- Publish partial results as soon as they can unlock a peer. Do not add checks merely to publish. Snapshot only selected stable files; temporary notes can remain private. Use details for longer explanation and paths for artifacts. Do not publish a file still being written.
-- Use done to publish the contribution and finish the owned task in one transaction. When delivery is incomplete, release the claim or publish a scoped FAIL instead of declaring success. A stopped process, a collected file and a completed task are different facts.
-- Expand a publication to see file names/paths, then read selected text or native files. apply copies selected snapshots into a fresh directory in your workspace; inspect and integrate them deliberately. It never overwrites shared project source. Publish a new contribution when correcting an earlier one and identify what changed.
+- **STEP 3 — Work privately & share usable progress early**
+  - `[FILE]` Treat the original project as shared source: write in your private `workspace` (or explicitly assigned disjoint files) and keep temporary notes in `scratch`. NEVER overwrite shared project source directly.
+  - Reuse relevant peer publications via `status` expansion (`{"publication_id":"..."}`) or `op="apply"` (copies snapshots into a fresh private directory; inspect and integrate deliberately).
+  - `[TOOL: ka_delphi]` Publish usable partial findings EARLY via `op="note"` (`FACT` or `FAIL`) whenever they can unlock a peer — do NOT add extra checks merely to publish. Snapshot ONLY finished, stable files (never files still being written).
 
-## Files and completion
+- **STEP 4 — Close the claimed task honestly**
+  - **Completed**: `[TOOL: ka_delphi]` Use `op="done"` (`task_id`, `claim_version`, `summary`, optional `details`/`paths`/`limitations`) to publish `DONE` and complete the task in one transaction.
+  - **Incomplete / failed approach**: NEVER call `done` — publish a scoped `FAIL` note if useful, and call `op="release"` with the current `claim_version`.
 
-- Treat the original project as shared source. Write in your private workspace or explicitly assigned disjoint files; keep scratch notes in the supplied notes directory. The parent prepares isolated coding worktrees if needed and performs final source integration.
-- Reuse relevant peer results and checks while their scope still applies. Derive necessary checks from the original task; do not create a mandatory verifier, repeat a whole suite for every publication, or clear every historical FAIL before stopping.
-- Keep status compact and obtain full content from its index and artifact paths. Use stable identities and integer versions; do not add content hashes, checksum diaries or persistent cross-run memory.
-- Before ending, write your full contribution to the assigned output path: findings, produced files, checks actually performed, limitations and unfinished work. Include enough detail for parent recovery even if intermediate publication failed. Return its absolute path and a short summary; if the write fails, return the full body.
+- **STEP 5 — Deliver complete final file before ending**
+  - `[FILE]` Write your complete contribution to the assigned `file_path`: findings, produced files, checks actually performed, limitations, and unfinished work (self-contained for parent recovery even if intermediate updates failed).
+  - Return the absolute `file_path` and a short summary. If writing fails, return the **complete body** in your final reply.
 
-The parent records actual host starts and terminal outcomes, collects complete files, releases abandoned claims only after confirming the owner stopped, and ends with completed/partial/stopped plus one final report. A budget stop preserves partial artifacts. Scientific decisions remain with the parent and any separately requested independent review.
+## 2. Publication & Evidence Rules
+
+- **Kinds**: `FACT` = scoped observation with basis and applicability; `FAIL` = contradicted approach under stated conditions; `DONE` = reusable completion.
+- **No false certification**: Labels (`FACT`/`FAIL`/`DONE`), a stopped process, a collected file, and a completed task are distinct facts — NONE is scientific approval. Peer-shared information is NOT independent corroboration.
+- **Corrections**: Publish a NEW note/contribution referencing the earlier `publication_id` and explicitly stating what changed.
+- **Right-sized verification**: Derive necessary checks from the original task; do NOT invent a mandatory verifier, rerun whole suites per publication, or clear every historical `FAIL` before stopping.
+- **No bloat**: Use stable IDs and integer versions — no content hashes, checksum diaries, cross-run memory, or nested agent spawning.
+
+## 3. Parent Responsibilities
+
+- Record observed native starts and terminal outcomes (`started` / `ended` / `failed` / `cancelled` / `not_started`).
+- Release abandoned claims ONLY after confirming the owning worker stopped.
+- Prepare isolated coding worktrees if needed and perform all final edits/integration into shared project source.
+- Collect complete worker files and finish with `completed` / `partial` / `stopped` + one final report (budget stops preserve partial artifacts; scientific decisions stay with the parent or a separate independent review).

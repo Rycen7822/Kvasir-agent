@@ -1,13 +1,30 @@
-# Native coordination and file handoffs
+# Shared Native Coordination & File Handoffs (`COORDINATION.md`)
 
-These operations use the existing `ka_delphi` tool for all three workflows. They prepare instructions and save observed facts; Pi owns agent execution, waiting, messages and cancellation. Read the selected workflow policy first. Ponder's complete high/max strategies and independent verification remain authoritative.
+Optional shared operations on `ka_delphi` across `idea_spark`, `ponder_forge`, and `gestalt_work`. Load this contract **ONLY** when using `coordination_templates`. Workflow policies, task boards, and independent verification rules remain authoritative.
 
-Open returns `coordination_templates` alongside the selected mode's templates. Use a template only when its operation is needed. Shared mutations use `action=update`, the existing room_id/run_id, input_path and request_id. New intent needs a new request ID; uncertain retries keep the original ID and input. Operations never dispatch a model.
+## 1. Tool Call Envelope & Hard Invariants
 
-## Batch preparation and collection
+- **Mutations**: `[TOOL: ka_delphi]` `action="update"`, `project`, `workflow`, scope ID (`room_id` for `idea_spark`, `run_id` for `ponder_forge`/`gestalt_work`), fresh `request_id` (reuse exact ID + input ONLY on retry), and `input_path` pointing to an operation JSON with `op`.
+- **Incremental status**: `[TOOL: ka_delphi]` `action="status"`, `project`, `workflow`, scope ID, optional `limit` (default 20, max 50), and `input_path` pointing to `{"coordination": true, "after_seq": 0}`.
+- **Execution boundary**: Delphi NEVER dispatches models, waits, or sends messages — native host tools do. Storage lives under `<ABS_PROJECT>/.kvasir/delphi/mcp/coordination.sqlite3`.
+- **Distinct facts**: `prepared`, `file_exists`, and `collected` are separate facts.
+- **Peer-message isolation**: In `ponder_forge` and in `idea_spark` (`deep_exploration`/`breadth_exploration`), peer messaging (`from_delivery_id != "parent"`) is **rejected** unless BOTH endpoints have `phase` in `{discussion, synthesis, revision, integration}` AND neither is `independent_locked`. Ponder `local_verifier` and `final_verifier` are ALWAYS `independent_locked`.
+- **Custom roles**: Pass `role_path` (absolute UTF-8 file <= 32,000 chars). NEVER pass internal `role_text`.
 
-The `batch_prepare` input is a manifest of one to twenty focused contributions:
+## 2. Operation Schemas (`action="update"`, `input_path` JSON)
 
+| `op` | Required Fields | Optional Fields | Constraints & Limits |
+| --- | --- | --- | --- |
+| `batch_prepare` | `op`, `items` | — | 1–20 items with distinct short ASCII `id` and `agent_id`, `task` (<=16,000 chars); optional `title`, `role`, `role_path`, `inputs` (<=20), `phase` (default `independent`), `round_id`, `artifact_type` (Idea-Spark default `MetaReview`), `task_ids` (Ponder <=20). Does NOT increase host concurrency or Gestalt `worker_count`. |
+| `record_delivery` | `op`, `delivery_id`, `status` | `host_agent_id` | `status`: `started`\|`ended`\|`failed`\|`cancelled`\|`not_started`. `started` **requires** `host_agent_id`; terminal statuses **forbid** `host_agent_id`. |
+| `followup` | `op`, `delivery_id`, `task` | `phase` (default `revision`), `inputs`, `title` | Precondition: previous `delivery_id` is terminal (`ended`/`failed`/`cancelled`) **and** `collected=true`. Auto-appends previous `file_path` to `inputs`, preserves frozen `role_template_path` and verifier `independent_locked`. |
+| `message` | `op`, `to_delivery_id`, `message` | `from_delivery_id` (default `"parent"`), `input_paths` (<=20) | `message` <= 4,000 chars (full reports travel via `input_paths`). Subject to peer-message isolation above. |
+| `record_message` | `op`, `handoff_id`, `status` | — | `status`: `queued`\|`delivered`\|`failed` from actual host receipt (`queued` != recipient read). |
+| `recover_delivery` | `op`, `delivery_id`, `reply_path` | — | Precondition: `delivery_id` is terminal (`ended`/`failed`/`cancelled`, NOT `running`/`prepared`/`not_started`). Writes `file_path` ONLY if absent, then runs component `collect`. |
+
+### Valid JSON Templates
+
+Batch prepare:
 ```json
 {
   "op": "batch_prepare",
@@ -18,62 +35,73 @@ The `batch_prepare` input is a manifest of one to twenty focused contributions:
 }
 ```
 
-Item IDs and agent IDs are short ASCII identities. Optional fields include title, role, role_path, phase, round_id, artifact_type and task_ids. Idea-Spark uses artifact_type (default MetaReview) and its existing role/phase metadata. Ponder uses task_ids for its question board; the parent selects the assignments under the high/max policy. Gestalt uses its configured two/four worker slots. Batch size does not increase host concurrency or the Gestalt worker count.
-
-The result contains compact delivery descriptors, manifest_path, instruction_path per worker and a collect_call. Read each instruction file in full before launching through native tools. Save actual start identities, wait through the host and then invoke collect_call. Existing collection accepts receipt_paths in one call, returns per-entry outcomes and preserves successful imports when another file is missing. Never launch again merely because preparation was retried. A partial prepare can be retried with the same request ID; successful entries retain their identities and saved roles. When more entries become ready, the returned collect_call gets a fresh collection identity for the expanded list; do not reuse the earlier smaller batch's request ID.
-
-## Roles and focused followups
-
-A prepared contribution has a delivery_id, frozen role_template_path and complete instruction_path. Optional role_path reads a UTF-8 file at an absolute path. Default roles are saved too. The role snapshot is local to that contribution; it does not install a global persona or copy an agent's conversation memory. Changing preparation input requires a new request ID.
-
-`record_delivery` saves the native lifecycle for any workflow:
-
+Record native start (omit `host_agent_id` for `ended`/`failed`/`cancelled`/`not_started`):
 ```json
-{"op":"record_delivery","delivery_id":"DELIVERY_ID","status":"started","host_agent_id":"ACTUAL_NATIVE_ID"}
+{"op": "record_delivery", "delivery_id": "DELIVERY_ID", "status": "started", "host_agent_id": "ACTUAL_NATIVE_ID"}
 ```
 
-After an observed terminal outcome, send a new update with status ended, failed or cancelled and omit host_agent_id. Use not_started only if launch never created an agent. Prepared, file existence and imported content remain separate facts. Ponder/Gestalt also update their existing component lifecycle where supported. Ordinary component record calls remain usable. Legacy file collection does not require new enrollment.
-
-After a contribution is terminal and collected, prepare a focused supplement:
-
+Focused follow-up:
 ```json
-{"op":"followup","delivery_id":"DELIVERY_ID","task":"Resolve the remaining assumption","phase":"revision","inputs":[]}
+{"op": "followup", "delivery_id": "DELIVERY_ID", "task": "Resolve the remaining assumption", "phase": "revision", "inputs": []}
 ```
 
-The result has a new delivery identity and new output file, reuses the saved role and includes the previous file as input. suggested_host_agent_id lets the parent use native followup on the existing agent when supported; otherwise spawn with the full instructions and supplied input files. No new result overwrites the old contribution. Gestalt uses a free worker slot with a new logical worker identity; the old worker remains terminal. Verifier followups retain their verifier role and independent boundary.
-
-## Targeted native messages
-
-Use `message` with to_delivery_id, message, optional from_delivery_id (default parent) and input_paths. The result returns handoff_id, message_path, target_host_agent_id and native_operation. Send through the host's actual message tool when the target is running; otherwise relay from the parent or prepare a followup for a terminal contribution. Preparation is not proof of delivery. Record the actual host receipt with `record_message`, handoff_id and status queued/delivered/failed. A queued receipt is not proof that the recipient read the message.
-
-Open discussion and Gestalt allow peer requests. Ponder and Idea-Spark deep/breadth exploration reject peer exchange unless both contributions explicitly belong to discussion, synthesis, revision or integration. Ponder final/local verifiers remain independent in every phase. Parent messages remain available for focused task instructions and original materials; the parent preserves the selected policy's independence. Short messages are limited to 4,000 characters; complete reports travel by file paths. There is no new messaging server or automatic broadcast.
-
-## Delivery recovery
-
-Status returns recovery_action for enrolled contributions: wait_native, confirm_native_outcome, never_started, collect_file, save_full_reply_or_partial_finish or already_collected. These describe the next action from recorded native state and actual file presence; they do not claim scientific approval.
-
-When an observed terminal attempt did not write its file, save the complete native reply to a UTF-8 file and use:
-
+Targeted message & receipt:
 ```json
-{"op":"recover_delivery","delivery_id":"DELIVERY_ID","reply_path":"/absolute/full-native-reply.md"}
+{"op": "message", "from_delivery_id": "parent", "to_delivery_id": "DELIVERY_ID", "message": "Concrete request", "input_paths": []}
+```
+```json
+{"op": "record_message", "handoff_id": "HANDOFF_ID", "status": "delivered"}
 ```
 
-Recovery writes the prepared output only if absent, then uses the existing component importer. An existing output remains intact. A running attempt cannot be recovered this way. If the full reply was lost, the parent can request a focused retry or finish partial/stopped under the selected mode's existing contract; this feature imposes no new evidence or integrity gate.
+Missing-file recovery:
+```json
+{"op": "recover_delivery", "delivery_id": "DELIVERY_ID", "reply_path": "/absolute/full-native-reply.md"}
+```
 
-## Incremental status
+## 3. Native Lifecycle State Transitions (`record_delivery`)
 
-Normal status includes a compact coordination snapshot and an index_path containing all enrolled delivery metadata. For changes only, use an input file `{"coordination":true,"after_seq":0}` with action=status and limit (default twenty, maximum fifty). Keep the returned coordination.after_seq; continue while has_more is true. Repeating the same cursor returns the same events without consuming them. Events contain delivery/native/message facts or workflow result_path references; full replies and report bodies stay on disk.
+```text
+prepared  --[started + host_agent_id]-->  running   (fails if host_agent_id already has an active running delivery)
+prepared  --[not_started]-------------->  not_started
+running   --[ended|failed|cancelled]--->  terminal  (MUST omit host_agent_id; terminal cannot restart — use followup)
+```
 
-Gestalt's existing task/publication cursor remains separate: `{"after_seq":0,"task_offset":0}` queries its original store, while the coordination flag selects the shared handoff cursor. Task readiness is present in its regular task view. Status never sleeps or waits for a dependency.
+Component mirror behavior: `gestalt_work` mirrors all statuses to component `record`; `ponder_forge` mirrors `started` and `cancelled` (if not yet collected) to component `record`.
 
-Delivery metadata and cursors are scoped by workflow and room/run under `<project>/.kvasir/delphi/mcp`. They do not form a generic research memory or replace each mode's task board. Old component data stays readable; legacy deliveries enter the shared index when prepared through the current bridge. No automatic historical backfill or hash check is required.
+## 4. Operational Procedures
 
-## Common CLI fallback
+- **Batch prepare & collect**:
+  1. `[TOOL: ka_delphi]` Run `op="batch_prepare"`. Returns compact delivery descriptors, `manifest_path`, per-worker `instruction_path`, and `collect_call`. On partial item failure, retry with the **same** `request_id` to preserve already-succeeded identities.
+  2. `[FILE]` Read each returned `instruction_path` in full before launching.
+  3. `[HOST]` Launch prepared items within host limits (never redispatch an already-running item), then `[TOOL: ka_delphi]` record actual `started` and terminal outcomes via `op="record_delivery"`.
+  4. `[TOOL: ka_delphi]` Call the returned `collect_call`. If the ready receipt list later expands, use a **fresh** `request_id`.
+- **Focused follow-up (`op="followup"`)**:
+  - Use returned `suggested_host_agent_id` for native follow-up on the existing host agent when supported; otherwise spawn a new native worker using the returned `instruction_path` and inputs.
+  - Never overwrites the previous output file. In `gestalt_work`, creates a new worker identity in a freed slot while the old worker remains terminal.
+- **Targeted message (`op="message"` → `op="record_message"`)**:
+  - Returns `handoff_id`, `message_path`, `target_host_agent_id`, and `native_operation`.
+  - If returned `native_operation` is `send_message`, send via the host's actual message tool to `target_host_agent_id`.
+  - If `parent_relay` (target not running), relay from parent or prepare a `followup` for a terminal delivery.
+  - Record actual host receipt via `op="record_message"`.
+- **Recovery routing (`status` → `delivery.recovery_action`)**:
 
-Write the complete ka_delphi arguments to a JSON file, then call the same bridge without the native tool:
+| `recovery_action` | Next Step |
+| --- | --- |
+| `already_collected` | Done; no action needed. |
+| `wait_native` | Worker is still running; wait via native host tool. |
+| `confirm_native_outcome` | Check actual host state and record `started`, `not_started`, or terminal via `record_delivery`. |
+| `never_started` | Launch if still needed, or prepare a replacement. |
+| `collect_file` | Call `[TOOL: ka_delphi]` `action="collect"` with `receipt_paths`. |
+| `save_full_reply_or_partial_finish` | Save complete native reply to a UTF-8 file and run `op="recover_delivery"`; if reply was lost, run a focused retry or finish `partial`/`stopped`. |
+
+## 5. Incremental Status Cursor
+
+1. `[FILE]` Write `{"coordination": true, "after_seq": 0}` to `input_path`.
+2. `[TOOL: ka_delphi]` Call `action="status"` with `input_path` and optional `limit` (default 20, max 50). Status never sleeps.
+3. `[DECIDE]` Save returned `coordination.after_seq`; repeat while `coordination.has_more` is `true` (re-querying the same cursor is non-destructive). Normal `status` includes `index_path` with all enrolled delivery metadata; incremental events contain delivery/native/message facts or workflow `result_path` references while full bodies stay on disk. *(Separate from Gestalt's `{"after_seq","task_offset"}` cursor.)*
+
+## 6. Common CLI Fallback
 
 ```sh
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi call --json-file /absolute/project/call.json
 ```
-
-This form supports all three workflows and honors the explicit state directory. Existing component CLIs remain available. It supplies no native agent tools; use the host's actual launch, followup, message and cancellation capabilities.

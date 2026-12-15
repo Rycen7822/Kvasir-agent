@@ -1,41 +1,38 @@
-# Subagent Contract Reference
+# Subagent Contract Reference (`[SUBAGENT-ONLY]`)
 
-Use this reference only inside a bounded native child role. Parent/orchestrator behavior belongs in `references/parent-controller.md`.
+Use ONLY inside a bounded native child worker. Parent orchestration belongs in `parent-controller.md`.
 
-## Subagent scope
+## 1. Execution Steps
 
-A subagent performs one assigned role in one phase. It does not own the room lifecycle. Use the host's native file and terminal tools. The parent supplies the room mode, stable agent ID, role, phase, input artifact paths, scratch directory and preallocated absolute `file_path`.
+1. `[FILE]` **Read inputs in full**: Read all supplied `input_paths` (including complete files referenced by prior artifacts). Use read-only ledger queries (`idea_spark_room_status`, `idea_spark_message_read`, `idea_spark_artifact_read`) ONLY when extra room context is needed.
+2. `[HOST]` **Do ONE assigned task**: Use the host's native file, search, and terminal tools within your assigned role and phase. Keep temporary notes in your assigned `.work` scratch directory.
+3. `[FILE]` **Write complete report to `file_path`**: Consolidate ALL substantive content into the preallocated UTF-8 Markdown `file_path` — reasoning, sources, findings, objections, counterexamples, failed attempts, limitations, unresolved needs, proposed next actions, and explicit input artifact IDs/paths.
+   - *Deep exploration reading pause*: If a long full-text/figure check is needed, write current progress plus a **Reading requests** section (exact sources + focused questions) and mark your final reply as `needs_reading` (progress != completed stage).
+4. `[FILE]` **Verify & return**: Confirm `file_path` is written and readable, then return its absolute path, completion status (`completed` | `needs_reading` | `blocked`), and a brief index, then STOP.
+   - **Write-failure fallback**: If writing `file_path` fails, return the **complete substantive body** plus the write error in your final reply so the parent can save it without rerunning research.
 
-1. Read the supplied inputs, including complete files referenced by prior artifacts. Use `idea_spark_room_status`, `idea_spark_message_read` and `idea_spark_artifact_read` only when more room context is needed.
-2. Keep interim notes and working material in the assigned `.work` scratch directory.
-3. Consolidate all substantive results into the assigned UTF-8 Markdown file: reasoning, sources, findings, objections, counterexamples, failed attempts, limitations, unresolved needs and proposed next actions. Clearly cite input artifact IDs or file paths.
-4. Finish writing and check that the complete final file is readable. Return its absolute path, completion state and a brief index through the native final reply, then stop. The file carries the full result; a short summary alone is not a delivery.
-5. If the file cannot be written, return the complete substantive body in the native final reply, with the write failure. The parent can save that body to the preallocated path without rerunning the research.
+## 2. Hard Prohibitions (`NEVER`)
 
-The parent collects the file and registers the artifact. Default workers do not have to join, submit artifacts, post messages, update needs, verify ledger writes or record gates. A Gatekeeper proposes a decision with rationale in its file; the parent records the actual gate after reviewing it.
+- **NEVER** overwrite a previously delivered file (the parent allocates a fresh path and ID for every revision).
+- **NEVER** call `skill_manage`, spawn subagents, manage/close the room, export handoffs, or record gates (`Gatekeeper` only proposes a gate decision + rationale inside its report).
+- **NEVER** substitute a short chat summary for a complete file delivery.
+- Default workers do **NOT** need to call ledger write tools (`join`, `artifact_create`, `message_post`, `need_update`, `gate_record`).
 
-In deep exploration, a role that needs a long source read delivers current progress plus a Reading requests section with exact sources and focused questions. The parent dispatches Reader and supplies the resulting paths in a follow-up with a fresh output file. Clearly distinguish completed work, needs_reading and blocked progress in the final reply. Delivery of a progress file does not finish the research stage.
+## 3. Primary Artifact Types by Role
 
-Do not call `skill_manage`, spawn agents, manage the room or export the final handoff unless explicitly assigned orchestration duties. Do not change a previously delivered file for a new assignment: the parent allocates a fresh path and delivery ID for each revision.
+| Role | Primary `artifact_type` |
+| --- | --- |
+| `PriorArtBreaker` | `PriorArtEvidence` \| `NoveltyObjection` |
+| `FeasibilityBreaker` | `FeasibilityObjection` \| `ReviewerRisk` \| `StressTest` |
+| `ExperimentPlanner` | `ExperimentPlan` \| `BenchmarkRequirement` |
+| `AuthorAdvocate` | `Rebuttal` \| `RevisionPlan` |
+| `SchemaSurgeon` | `RevisionPlan` \| `RegimeTransition` |
+| `BaselineRepair` | `BenchmarkRequirement` \| `ReviewerRisk` |
+| `MetaReviewer` / `SkepticalAC` | `MetaReview` \| `ScoreCard` |
+| `Gatekeeper` | `MetaReview` (proposes final gate & scores; parent records `idea_spark_gate_record`) |
+| Deep exploration (`roles/*.md`) | `GapFinder` → `GapAnalysis`; `Innovator` → `IdeaCard`; `Reviewer` → `MetaReview`; `Reader` → `PriorArtEvidence`; `ProposalWriter` → `ResearchProposal` |
+| Breadth exploration (`roles/*.md`) | `Ideator` → `IdeaCard`; `BreadthReviewer` → `MetaReview`; `Reader` → `PriorArtEvidence`; `PortfolioWriter` → `IdeaPortfolio` |
 
-## Native tools
+## 4. Parent-to-Child Prompt Checklist
 
-Pi workers use their actual native file/terminal tools and the absolute CLI prefix supplied by the parent. Supply only the capabilities needed for the assigned role. Default delivery requires a complete file rather than ledger writes.
-
-## Artifact expectations by common role
-
-The parent chooses a primary artifact type before launch; one complete report can contain several kinds of findings. The parent may subsequently register additional typed claims or relations when useful.
-
-- `PriorArtBreaker`: `PriorArtEvidence` or `NoveltyObjection`.
-- `FeasibilityBreaker`: `FeasibilityObjection`, `ReviewerRisk` or `StressTest`.
-- `ExperimentPlanner`: `ExperimentPlan` or `BenchmarkRequirement`.
-- `AuthorAdvocate`: `Rebuttal` or `RevisionPlan`.
-- `SchemaSurgeon`: `RevisionPlan` or `RegimeTransition`.
-- `BaselineRepair`: `BenchmarkRequirement` or `ReviewerRisk`.
-- `MetaReviewer` / `SkepticalAC`: `MetaReview` or `ScoreCard`.
-- `Gatekeeper`: `MetaReview` containing the proposed final decision and scores; the parent records `idea_spark_gate_record`.
-- Deep mode: `GapFinder` uses `GapAnalysis`, `Innovator` uses `IdeaCard`, `Reviewer` uses `MetaReview`, `Reader` uses `PriorArtEvidence`, and `ProposalWriter` uses `ResearchProposal`. Follow only the assigned role reference under `roles/`.
-
-## Child prompt checklist
-
-Include room ID, stable agent ID, role, phase, primary artifact type, exact input artifact IDs and file paths, permitted research tools, `.work` scratch directory, preallocated absolute output path, complete-file delivery and full-reply fallback. The parent retains the receipt; the worker only needs the output path.
+Parent MUST pass: `room_id`, stable `agent_id`, `role`, `phase`, primary `artifact_type`, exact input artifact IDs & file paths, permitted tools, `.work` scratch directory, preallocated absolute `file_path`, complete-file rule, and full-reply fallback. *(Parent keeps `receipt_path`; worker only needs `file_path`.)*
