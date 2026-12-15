@@ -13,10 +13,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+DEFAULT_MAX_VRAM_RATIO = 0.70
+DEFAULT_MIN_FREE_VRAM_GB = 10.0
 
 
 def parse_page_range(spec: str | None) -> tuple[int, int] | None:
@@ -40,12 +45,108 @@ def parse_page_range(spec: str | None) -> tuple[int, int] | None:
     raise ValueError(f"Invalid --pages value {spec!r}; expected 'START-END' or 'PAGE' (1-indexed).")
 
 
-def resolve_device(requested: str) -> tuple[str, str | None, list[str]]:
-    """Verify CUDA kernel compatibility (e.g., Blackwell sm_120) before selecting GPU."""
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _selected_gpu_selector() -> str | None:
+    """Resolve the first visible GPU index/UUID from CUDA_VISIBLE_DEVICES, or '0' by default."""
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return "0"
+    tokens = [tok.strip() for tok in visible.split(",") if tok.strip()]
+    if not tokens or tokens[0] in {"-1", "NoDevFiles"}:
+        return None
+    return tokens[0]
+
+
+def _query_gpu_vram_nvidia_smi() -> tuple[str, float, float, float] | None:
+    """Query GPU (name, used_gib, total_gib, free_gib) via nvidia-smi without creating a CUDA context."""
+    selector = _selected_gpu_selector()
+    if selector is None:
+        return None
+    cmd = [
+        "nvidia-smi",
+        "-i",
+        selector,
+        "--query-gpu=name,memory.used,memory.total,memory.free",
+        "--format=csv,noheader,nounits",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    line = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip()), "")
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 4:
+        return None
+    try:
+        name = parts[0]
+        used_gib = float(parts[1]) / 1024.0
+        total_gib = float(parts[2]) / 1024.0
+        free_gib = float(parts[3]) / 1024.0
+    except ValueError:
+        return None
+    if total_gib <= 0:
+        return None
+    return name, used_gib, total_gib, free_gib
+
+
+def _apply_vram_guard(
+    req: str,
+    used_gib: float,
+    total_gib: float,
+    free_gib: float,
+    max_vram_ratio: float,
+    min_free_vram_gb: float,
+    warnings: list[str],
+    *,
+    before_cuda_init: bool,
+) -> bool:
+    """Return True if --device auto should fall back to CPU; always record a warning when VRAM is busy."""
+    used_ratio = (used_gib / total_gib) if total_gib > 0 else 1.0
+    if used_ratio < max_vram_ratio and free_gib >= min_free_vram_gb:
+        return False
+    busy = (
+        f"GPU VRAM busy ({used_gib:.1f}/{total_gib:.1f} GiB used, {used_ratio * 100:.0f}%, "
+        f"{free_gib:.1f} GiB free; limit <{max_vram_ratio * 100:.0f}% used and >={min_free_vram_gb:.1f} GiB free)"
+    )
+    if req == "auto":
+        suffix = " without initializing CUDA" if before_cuda_init else ""
+        warnings.append(f"{busy}; falling back to CPU{suffix}.")
+        return True
+    warnings.append(f"{busy}; proceeding on CUDA because --device cuda was explicitly requested.")
+    return False
+
+
+def resolve_device(
+    requested: str,
+    *,
+    max_vram_ratio: float = DEFAULT_MAX_VRAM_RATIO,
+    min_free_vram_gb: float = DEFAULT_MIN_FREE_VRAM_GB,
+) -> tuple[str, str | None, list[str]]:
+    """Verify GPU VRAM headroom and CUDA kernel compatibility before selecting GPU."""
     warnings: list[str] = []
     req = requested.lower().strip()
     if req == "cpu":
         return "cpu", None, warnings
+
+    # Check VRAM out-of-process via nvidia-smi first so a busy GPU never gets hit by a CUDA context allocation.
+    vram_info = _query_gpu_vram_nvidia_smi()
+    if vram_info is not None:
+        gpu_name, used_gib, total_gib, free_gib = vram_info
+        if _apply_vram_guard(
+            req, used_gib, total_gib, free_gib, max_vram_ratio, min_free_vram_gb, warnings, before_cuda_init=True
+        ):
+            return "cpu", gpu_name, warnings
 
     try:
         import torch
@@ -57,6 +158,16 @@ def resolve_device(requested: str) -> tuple[str, str | None, list[str]]:
             return "cpu", None, warnings
 
         gpu_name = torch.cuda.get_device_name(0)
+        if vram_info is None and hasattr(torch.cuda, "mem_get_info"):
+            free_b, total_b = torch.cuda.mem_get_info(0)
+            total_gib = total_b / (1024.0**3)
+            free_gib = free_b / (1024.0**3)
+            if _apply_vram_guard(
+                req, max(0.0, total_gib - free_gib), total_gib, free_gib,
+                max_vram_ratio, min_free_vram_gb, warnings, before_cuda_init=False,
+            ):
+                return "cpu", gpu_name, warnings
+
         x = torch.ones((4, 4), dtype=torch.float32, device="cuda")
         y = (x @ x).sum().item()
         if abs(y - 64.0) > 1e-3:
@@ -202,12 +313,30 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--vlm-model", type=str, default=None, help="Optional VLM preset name when --pipeline vlm.")
     parser.add_argument("--json", dest="save_json", action="store_true", default=False, help="Also save lossless DoclingDocument JSON.")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto", help="Accelerator device. Default: auto.")
+    parser.add_argument(
+        "--max-vram-ratio",
+        type=float,
+        default=_env_float("DOCLING_MAX_VRAM_RATIO", DEFAULT_MAX_VRAM_RATIO),
+        help="Max GPU VRAM usage ratio [0-1] under --device auto before falling back to CPU. Default: 0.70.",
+    )
+    parser.add_argument(
+        "--min-free-vram-gb",
+        type=float,
+        default=_env_float("DOCLING_MIN_FREE_VRAM_GB", DEFAULT_MIN_FREE_VRAM_GB),
+        help="Minimum free GPU VRAM (GiB) under --device auto before falling back to CPU. Default: 10.0.",
+    )
     parser.add_argument("--threads", type=int, default=8, help="CPU thread count. Default: 8.")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if not (0.0 < args.max_vram_ratio <= 1.0):
+        print(f"Error: --max-vram-ratio must be in (0, 1], got {args.max_vram_ratio}", file=sys.stderr)
+        return 2
+    if args.min_free_vram_gb < 0.0:
+        print(f"Error: --min-free-vram-gb must be >= 0, got {args.min_free_vram_gb}", file=sys.stderr)
+        return 2
     page_range = parse_page_range(args.pages)
     if not args.source.startswith(("http://", "https://")) and not Path(args.source).exists():
         print(f"Error: source file does not exist: {args.source}", file=sys.stderr)
@@ -220,7 +349,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.page_images:
         (out_dir / "pages").mkdir(parents=True, exist_ok=True)
 
-    device_str, gpu_name, warnings = resolve_device(args.device)
+    device_str, gpu_name, warnings = resolve_device(
+        args.device,
+        max_vram_ratio=args.max_vram_ratio,
+        min_free_vram_gb=args.min_free_vram_gb,
+    )
     t0 = time.perf_counter()
     converter = build_converter(args, device_str)
 

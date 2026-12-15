@@ -174,6 +174,9 @@ def _instructions(args: dict, worker: dict, inputs: dict) -> str:
             + "Use status on the same project/workflow/run. For incremental reads or expansion, use the read/expand template as input_path. "
             "For update choose and edit the matching template. Give every new mutation a fresh request_id; reuse it only for an uncertain retry of that exact input. "
             "Fallback call JSON and exact CLI command are supplied separately. Do not launch more agents. "
+            f"For heavy multi-file reads, log working notes to {Path(worker['scratch']) / 'notes.md'} and write "
+            "deliverables in segmented edits; NEVER read raw .pdf binaries directly with file-reading tools "
+            "(use Docling-parsed Markdown instead). "
             "Return the absolute complete-contribution path and a brief summary. If writing fails, return the complete body for parent collection.\n")
 
 

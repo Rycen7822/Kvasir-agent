@@ -12,6 +12,7 @@
 2. **No assumed execution**: A prepared assignment, elapsed time, or wait timeout NEVER proves that an agent started or finished.
 3. **`system_prompt` field**: Role text to include with the worker assignment — NOT a Pi API system-prompt override.
 4. **Idempotency (`request_id`)**: Use a fresh `request_id` for new allocations and all Gestalt mutations; reuse exact `request_id` + input ONLY on uncertain retries. Never auto-redispatch an already-running host agent.
+5. **No raw PDF reads & heavy-input scratch discipline**: Workers MUST NEVER call file-reading tools directly on raw `.pdf` binaries (line ranges do not slice PDFs and large PDFs can overflow context/summarization budgets — read Docling-parsed Markdown or parse via `docling` first). On heavy multi-file assignments, pass `scratch_path` explicitly and instruct workers to log per-source notes to `<scratch_path>/notes.md` while reading, build `file_path` in segmented edits, and re-read `file_path` before finishing.
 
 ## 3. Complete-File Worker Delivery Protocol (All Workflows)
 

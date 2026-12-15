@@ -22,6 +22,8 @@ Delphi supplies discussion/research state, policies, templates, and durable file
 4. **Idempotency**: Use a fresh `request_id` for every new allocation and every Gestalt mutation; reuse exact `request_id` + input ONLY on uncertain retries, and never redispatch an already-running subagent.
 5. **Independent review boundary**: Independent first-round reviews (Idea-Spark `deep_exploration`/`breadth_exploration`) and Ponder verifiers (`local_verifier`, `final_verifier`) MUST run in fresh `invoke_subagent` workers without peer `send_message` exchange.
 6. **Write-failure recovery**: If a finished subagent failed to write its assigned `file_path`, save its full reply text to `file_path` using `write_file` BEFORE calling `collect` (do not rerun research to recover a write error).
+7. **No raw PDF `read_file` calls**: NEVER call `read_file` directly on raw `.pdf` files (`StartLine`/`EndLine` do NOT slice binary PDFs — the full multi-MB PDF attaches as multimodal media and can crash context summarization with `no messages fit within the context token budget`). Always read Docling-parsed Markdown (`docling/paper.md`, `tables/*.md`) or parse first via `docling`; use `read_file` visually only on extracted `figures/*.png` or `pages/*.png`.
+8. **Heavy-input scratch notes & segmented delivery**: Always pass the preallocated `scratch_path` in `invoke_subagent` prompts (and reinforce this rule in custom `define_subagent` `SystemPrompt`s). When a worker reads multiple large artifacts or papers, require it to log per-source notes to `<scratch_path>/notes.md` while reading, write `file_path` in segmented edits, and re-read `file_path` before finishing instead of piling 15+ large reads into context for a one-shot write.
 
 ## 3. Complete-File Worker Protocol (AGY)
 

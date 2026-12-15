@@ -63,7 +63,13 @@ def worker_delivery(instructions: str, output: Path, scratch: Path) -> str:
     scratch.mkdir(parents=True, exist_ok=True)
     return (instructions + f"\n\n# Complete-file delivery\n"
             f"Write the complete research report to {output}. Keep temporary notes in {scratch}. "
-            "Read supplied input files in full when needed. Return the absolute output path and a brief summary. "
+            "Read supplied input files in full when needed. For multi-file or large inputs, log per-source "
+            f"key findings to {scratch / 'notes.md'} while reading, build {output} in segmented edits "
+            "(re-checking notes and sources), and re-read the completed file before finishing so compaction "
+            "cannot drop details. NEVER call a file-reading tool directly on raw .pdf binaries (line ranges "
+            "do not slice PDFs and multi-MB attachments can overflow context/summarization budgets); read "
+            "Docling-parsed Markdown (e.g., docling/paper.md, tables/*.md) or parse via the docling skill first. "
+            "Return the absolute output path and a brief summary. "
             "If writing fails, return the complete body. The parent collects and updates state; "
             "use native host tools for research, not Delphi ledger tools. Do not launch more agents.")
 
