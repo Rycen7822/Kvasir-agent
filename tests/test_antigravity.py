@@ -17,6 +17,7 @@ EXPECTED_AGY_SKILLS = {
     "kvasir-agent",
     "research-cycle",
     "research-search",
+    "docling",
     "delphi-idea-spark",
     "delphi-ponder-forge",
     "delphi-gestalt-work",
@@ -43,7 +44,9 @@ ALLOWED_PLUGIN_KEYS = {
 
 
 def test_antigravity_templates_have_no_personal_paths_or_secrets():
-    files = list(AGY_ROOT.rglob("*")) + [ROOT / "scripts" / "install_agy.py", INSTALL_SH, ROOT / "docs" / "INSTALL_AGY.md"]
+    files = list(AGY_ROOT.rglob("*")) + list((ROOT / "skills" / "docling").rglob("*")) + [
+        ROOT / "scripts" / "install_agy.py", INSTALL_SH, ROOT / "docs" / "INSTALL_AGY.md",
+    ]
     for path in files:
         if not path.is_file() or "__pycache__" in path.parts:
             continue
@@ -59,7 +62,7 @@ def test_antigravity_templates_have_no_personal_paths_or_secrets():
     assert len(manifest.get("suggestedPrompts", [])) <= 3
 
     # antigravity/skills/ must only hold AGY-specific skills (never duplicate shared root skills/).
-    assert {p.parent.name for p in (AGY_ROOT / "skills").glob("*/SKILL.md")} == {"research-cycle", "research-search"}
+    assert {p.parent.name for p in (AGY_ROOT / "skills").glob("*/SKILL.md")} == {"research-cycle"}
 
     # alphaXiv disabledTools must stay aligned with Pi's ALPHAXIV_HIDDEN_TOOLS.
     pi_alpha = (ROOT / "mcp" / "alphaxiv.ts").read_text(encoding="utf-8")
@@ -72,9 +75,9 @@ def test_antigravity_templates_have_no_personal_paths_or_secrets():
 def test_install_agy_project_scope_preserves_headers_and_unrelated_skills(tmp_path):
     project = tmp_path / "research-proj"
     project.mkdir()
-    unrelated_skill = project / ".agents" / "skills" / "docling" / "SKILL.md"
+    unrelated_skill = project / ".agents" / "skills" / "custom-linter" / "SKILL.md"
     unrelated_skill.parent.mkdir(parents=True)
-    unrelated_skill.write_text("---\nname: docling\n---\nUnrelated skill.\n", encoding="utf-8")
+    unrelated_skill.write_text("---\nname: custom-linter\n---\nUnrelated skill.\n", encoding="utf-8")
     plugin_dir = tmp_path / "agy-plugins" / "kvasir-agent"
 
     base_env = {k: v for k, v in os.environ.items() if k not in {"ALPHAXIV_API_KEY", "HF_TOKEN", "AGY_PLUGIN_DIR"}}
@@ -109,7 +112,7 @@ def test_install_agy_project_scope_preserves_headers_and_unrelated_skills(tmp_pa
     assert mcp_cfg["mcpServers"]["alphaxiv"]["headers"] == {"Authorization": "Bearer test-alpha-token"}
     assert mcp_cfg["mcpServers"]["huggingface"]["headers"] == {"Authorization": "Bearer test-hf-token"}
 
-    assert unrelated_skill.read_text(encoding="utf-8") == "---\nname: docling\n---\nUnrelated skill.\n"
+    assert unrelated_skill.read_text(encoding="utf-8") == "---\nname: custom-linter\n---\nUnrelated skill.\n"
     assert not (project / "Kvasir-agent").exists()
     assert not (project / "AGENTS.md").exists()
 
@@ -123,6 +126,13 @@ def test_install_agy_project_scope_preserves_headers_and_unrelated_skills(tmp_pa
         if md_path.parent.name in {"kvasir-agent", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work"}:
             assert "Antigravity (AGY) Host Binding" in body
             assert 'ServerName="kvasir-agent_core"' in body
+        elif md_path.parent.name == "research-search":
+            assert "Antigravity (AGY) Host Binding" in body
+            assert "kvasir-agent_alphaxiv" in body and "kvasir-agent_paperswithcode" in body and "kvasir-agent_huggingface" in body
+        elif md_path.parent.name == "docling":
+            assert "Antigravity (AGY) Host Binding" in body
+            assert "<SKILL_DIR>" not in body
+            assert str(ROOT / "skills" / "docling" / "scripts" / "read_paper.py") in body
         for target in re.findall(r"\]\(([^)]+)\)", body):
             if target.startswith("file://"):
                 assert Path(target.removeprefix("file://")).is_file(), f"Broken file:// link {target} in {md_path}"
@@ -156,11 +166,17 @@ def test_install_agy_project_scope_preserves_headers_and_unrelated_skills(tmp_pa
     assert gsummary["mcp_servers"] == ["core"] and gsummary["skills_scope"] == "global_plugin"
     assert ((global_plugin / "skills" / "delphi-ponder-forge") / "../../references/AGY_HOSTS.md").resolve().is_file()
 
-    # 4. Dry-run writes nothing; invalid relative project fails closed.
+    # 4. Dry-run writes nothing (including --setup-docling env resolution); invalid relative project fails closed.
     dry_plugin = tmp_path / "dry-plugin"
-    dproc = run_install("--plugin-dir", str(dry_plugin), "--skip-alphaxiv", "--dry-run", str(project))
-    assert dproc.returncode == 0 and not dry_plugin.exists()
-    assert "alphaxiv" not in json.loads(dproc.stdout)["mcp_servers"]
+    custom_docling = tmp_path / "docling-env"
+    dproc = run_install(
+        "--plugin-dir", str(dry_plugin), "--skip-alphaxiv", "--setup-docling", "--docling-env", str(custom_docling),
+        "--dry-run", str(project),
+    )
+    assert dproc.returncode == 0 and not dry_plugin.exists() and not custom_docling.exists()
+    dry_summary = json.loads(dproc.stdout)
+    assert "alphaxiv" not in dry_summary["mcp_servers"]
+    assert dry_summary["docling_env"] == str(custom_docling.resolve())
     assert run_install("--plugin-dir", str(dry_plugin), "relative/path").returncode != 0
 
 

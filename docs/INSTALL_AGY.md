@@ -12,10 +12,11 @@ Antigravity support ships two parts from `antigravity/`:
    - `references/AGY_HOSTS.md` — Antigravity native subagent & MCP tool contract for Delphi.
    - **Packaged directly from root `skills/`** (single source of truth; `install_agy.py` rewrites links and injects the AGY host binding block at install time — no duplicate copies in git):
      - `skills/kvasir-agent/SKILL.md` — managed experiments and evidence checks.
-     - `skills/delphi-idea-spark/SKILL.md`, `skills/delphi-ponder-forge/SKILL.md`, `skills/delphi-gestalt-work/SKILL.md` — Delphi workflows bound to Antigravity `call_mcp_tool`, `invoke_subagent`, `define_subagent`, `send_message`, reactive wakeup, and `manage_subagents`.
-   - **AGY-specific skills (`antigravity/skills/`)**:
-     - `skills/research-cycle/SKILL.md` — bounded sequential research cycle mapped to `ka_research_cycle` + fresh `research`/`self` subagents (differs from Pi's `/research` slash commands + `ka_research_step`).
      - `skills/research-search/SKILL.md` — read-only literature search across alphaXiv, Papers with Code, and Hugging Face MCP servers.
+     - `skills/docling/SKILL.md` — academic paper PDF & document reader in an isolated `uv` environment (`bash skills/docling/scripts/setup_env.sh` on demand).
+     - `skills/delphi-idea-spark/SKILL.md`, `skills/delphi-ponder-forge/SKILL.md`, `skills/delphi-gestalt-work/SKILL.md` — Delphi workflows bound to Antigravity `call_mcp_tool`, `invoke_subagent`, `define_subagent`, `send_message`, reactive wakeup, and `manage_subagents`.
+   - **AGY-specific skill (`antigravity/skills/`)**:
+     - `skills/research-cycle/SKILL.md` — bounded sequential research cycle mapped to `ka_research_cycle` + fresh `research`/`self` subagents (differs from Pi's `/research` slash commands + `ka_research_step`).
 
 ---
 
@@ -39,14 +40,21 @@ Follow these exact steps when a user asks you to install or update Kvasir-agent 
    ```
 3. **Determine target scope and optional credentials**:
    - **Default (recommended, project-scoped skills)**: use the user's active research project absolute path as `<ABS_PROJECT>`. Skills are written to `<ABS_PROJECT>/.agents/skills/` and `<ABS_PROJECT>/.agents/references/AGY_HOSTS.md` without touching unrelated skills.
-   - **Global skills (optional)**: pass `--global-skills` instead of `<ABS_PROJECT>` if the user wants all 6 Kvasir skills enabled globally inside `~/.gemini/config/plugins/kvasir-agent/`.
+   - **Global skills (optional)**: pass `--global-skills` instead of `<ABS_PROJECT>` if the user wants all 7 Kvasir skills enabled globally inside `~/.gemini/config/plugins/kvasir-agent/`.
    - **Plugin-only update (optional)**: pass `--plugin-only` to refresh only the MCP plugin bundle.
    - **Optional auth tokens**: if the user provides `ALPHAXIV_API_KEY` or `HF_TOKEN` in the environment, `install_agy.sh` writes `Authorization: Bearer ...` into `mcp_config.json` (mode `0600`). Re-running the installer automatically preserves existing `headers` in `mcp_config.json`. Never invent, log, or commit tokens.
    - **Offline / minimal MCP (optional)**: pass `--skip-alphaxiv` or `--no-remote-mcp` if requested.
+   - **Verify & optionally set up the isolated Docling `uv` environment** (required only if the user wants the `docling` skill for local PDF/document parsing):
+     - Never install `docling` into the project's main Python env or Kvasir's Python env.
+     - Target env path: reuse `<ABS_PROJECT>/.agents/envs/docling` if it already exists; otherwise use `${KVASIR_DOCLING_ENV:-$HOME/.cache/kvasir-agent/docling-env}` (or `--docling-env <PATH>`).
+     - Because Docling pulls Python 3.12 + PyTorch (~2–3 GB), either pass `--setup-docling` when the user requested Docling setup, or ask the user before running `bash <KVASIR_SOURCE_ROOT>/skills/docling/scripts/setup_env.sh <DOCLING_ENV>`.
 4. **Run the installer**:
    ```sh
    # Project-local skills (recommended)
    bash <KVASIR_SOURCE_ROOT>/scripts/install_agy.sh <ABS_PROJECT>
+
+   # Same, plus create/update the isolated Docling uv environment (requires `uv`)
+   bash <KVASIR_SOURCE_ROOT>/scripts/install_agy.sh --setup-docling <ABS_PROJECT>
 
    # Or global plugin skills (no project path needed)
    bash <KVASIR_SOURCE_ROOT>/scripts/install_agy.sh --global-skills
@@ -55,7 +63,12 @@ Follow these exact steps when a user asks you to install or update Kvasir-agent 
 5. **Verify the installation**:
    - Confirm `install_agy.sh` exited `0` and its built-in smoke check verified all 5 core tools (`ka_research_status`, `ka_experiment`, `ka_evidence`, `ka_delphi`, `ka_research_cycle`).
    - Confirm `~/.gemini/config/plugins/kvasir-agent/mcp_config.json` exists with mode `0600` and contains the resolved `KVASIR_SOURCE_ROOT`.
-   - Confirm rendered skills and `AGY_HOSTS.md` contain no unrendered `{{KVASIR_SOURCE_ROOT}}` placeholders.
+   - Confirm rendered skills and `AGY_HOSTS.md` contain no unrendered `{{KVASIR_SOURCE_ROOT}}` or `<SKILL_DIR>` placeholders.
+   - If Docling was set up (or `<ABS_PROJECT>/.agents/envs/docling` already exists), verify it with:
+     ```sh
+     uv run --project <DOCLING_ENV> docling --version
+     uv run --project <DOCLING_ENV> python <KVASIR_SOURCE_ROOT>/skills/docling/scripts/read_paper.py --help
+     ```
    - **Never** hand-edit `~/.gemini/config/config.json`. Tell the user they can check or toggle the plugin at `[kvasir-agent](customization://kvasir-agent)` (keyed on the install directory name).
 6. **Respect the initialization boundary**:
    - Do **not** run `scripts/init_project.sh` or create `<ABS_PROJECT>/Kvasir-agent/research.yaml` during installation unless the user explicitly asks to initialize research/experiment state.
@@ -73,7 +86,22 @@ python3 -m pip install -e .
 
 # Recommended: global MCP plugin + project-local skills in <project>/.agents/
 bash scripts/install_agy.sh /absolute/existing/research-project
+
+# Optional: also bootstrap the isolated Docling uv environment (requires `uv`, Python 3.12 + PyTorch)
+bash scripts/install_agy.sh --setup-docling /absolute/existing/research-project
 ```
+
+## Docling Local Environment (Optional)
+
+The `docling` skill uses a **dedicated isolated `uv` environment** (Python 3.12 + `docling` + WSL2 NVIDIA `sitecustomize.py` preload hook) so heavy PDF/PyTorch dependencies never conflict with your research project or Kvasir's core Python environment.
+
+- Pass `--setup-docling` (and optionally `--docling-env /path/to/env`) to `scripts/install_agy.sh`, **or** set it up anytime later via:
+  ```sh
+  # Default shared location: ~/.cache/kvasir-agent/docling-env (reuses <project>/.agents/envs/docling if present)
+  bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
+  uv run --project ~/.cache/kvasir-agent/docling-env docling --version
+  ```
+- Skip this step if you do not need local PDF/document parsing.
 
 To use a specific Python environment (e.g., conda or `.venv`):
 
@@ -106,7 +134,7 @@ git pull
 bash scripts/install_agy.sh /absolute/existing/research-project
 ```
 
-Re-running updates `plugin.json`, `bin/{kvasir_mcp.py,cycle_store.py}`, and the 6 Kvasir skills + `AGY_HOSTS.md` while preserving existing `headers` in `mcp_config.json`, unrelated `.agents/skills/*`, and existing `<project>/Kvasir-agent/` or `<project>/.kvasir/` data.
+Re-running updates `plugin.json`, `bin/{kvasir_mcp.py,cycle_store.py}`, and the 7 Kvasir skills + `AGY_HOSTS.md` while preserving existing `headers` in `mcp_config.json`, unrelated `.agents/skills/*`, and existing `<project>/Kvasir-agent/` or `<project>/.kvasir/` data.
 
 ## Explicit Project Initialization
 
@@ -121,5 +149,5 @@ Delphi workflows (`ka_delphi`) can open their own separate ledger under `<projec
 ## Uninstalling
 
 1. Remove or disable the plugin in Antigravity Customizations (`customization://kvasir-agent`), or remove `~/.gemini/config/plugins/kvasir-agent`.
-2. If you used project-local skills, remove `<project>/.agents/references/AGY_HOSTS.md` and the 6 Kvasir skill folders under `<project>/.agents/skills/` (`kvasir-agent`, `research-cycle`, `research-search`, `delphi-idea-spark`, `delphi-ponder-forge`, `delphi-gestalt-work`).
+2. If you used project-local skills, remove `<project>/.agents/references/AGY_HOSTS.md` and the 7 Kvasir skill folders under `<project>/.agents/skills/` (`kvasir-agent`, `research-cycle`, `research-search`, `docling`, `delphi-idea-spark`, `delphi-ponder-forge`, `delphi-gestalt-work`).
 3. Existing `<project>/Kvasir-agent/` and `<project>/.kvasir/` research data are left intact.

@@ -34,7 +34,16 @@ Follow these exact steps when a user asks you to install or update Kvasir-agent 
    python3 <KVASIR_SOURCE_ROOT>/scripts/doctor.py
    ```
    Confirm `"ok": true` and all 4 domain tools (`ka_research_status`, `ka_experiment`, `ka_evidence`, `ka_delphi`) with `"problems": []`.
-5. **Respect the initialization boundary & hand back**:
+5. **Optional — set up the isolated Docling `uv` environment** (required only if the user wants `/skill:docling` for local PDF/document parsing):
+   - Do **not** install `docling` into the project's main Python environment or Kvasir's own Python environment.
+   - Check if `<ABS_PROJECT>/.agents/envs/docling` already exists; otherwise use `${KVASIR_DOCLING_ENV:-$HOME/.cache/kvasir-agent/docling-env}` (shared across projects, keeping git repos clean).
+   - If the user asked for Docling setup (or confirm first if they didn't mention it, since it downloads PyTorch + Docling ~2–3 GB), verify `command -v uv` and run:
+     ```sh
+     bash <KVASIR_SOURCE_ROOT>/skills/docling/scripts/setup_env.sh <DOCLING_ENV>
+     uv run --project <DOCLING_ENV> docling --version
+     uv run --project <DOCLING_ENV> python <KVASIR_SOURCE_ROOT>/skills/docling/scripts/read_paper.py --help
+     ```
+6. **Respect the initialization boundary & hand back**:
    - Do **not** run `scripts/init_project.sh` or create `<ABS_PROJECT>/Kvasir-agent/research.yaml` unless the user explicitly asks to initialize research state.
    - Do **not** modify `AGENTS.md` or global Pi settings.
    - Remind the user to open a new Pi process in `<ABS_PROJECT>` so Pi loads the registered extensions and skills.
@@ -53,7 +62,7 @@ pi
 
 The installer uses `pi install -l --approve` (trusting project-local files for that explicit command) to register this checkout in that project's `.pi/settings.json`. It removes only the project's previous `kvasir-agent` MCP registration if one exists. Other servers and global host settings are preserved. `scripts/install.sh` delegates to the same installer. Pi loads the thin `extensions/kvasir.ts` entry and the root `skills/` directory. SDK packages are supplied by Pi at runtime; `npm ci` is for development checks.
 
-Open a new Pi process after installation or update. Four domain tools are available normally; the research decision tool is inactive until `/research start`. Use `/skill:kvasir-agent`, `/skill:research-cycle`, `/skill:delphi-idea-spark`, `/skill:delphi-ponder-forge` or `/skill:delphi-gestalt-work` as needed. Delphi uses the native delegation capability installed in the host; this package does not install another agent harness.
+Open a new Pi process after installation or update. Four domain tools are available normally; the research decision tool is inactive until `/research start`. Use `/skill:kvasir-agent`, `/skill:research-cycle`, `/skill:research-search`, `/skill:docling`, `/skill:delphi-idea-spark`, `/skill:delphi-ponder-forge` or `/skill:delphi-gestalt-work` as needed. Delphi uses the native delegation capability installed in the host; this package does not install another agent harness.
 
 ## Hugging Face MCP
 
@@ -76,6 +85,23 @@ The package registers `https://api.alphaxiv.org/mcp/v1` as `alphaxiv`. Unlike th
 ```
 
 Keep this file private and do not commit it. KV reads but never writes the key. Only the documented read-only research, researcher, library and notes tools are exposed through deferred discovery; follow, library mutation, metadata editing, upload and publishing tools stay hidden by default. Package updates and user `mcp.json` overrides follow the same lifecycle as the other MCP registrations.
+
+## Docling Local Environment (Optional)
+
+`/skill:docling` parses local academic PDFs and office/web documents into Markdown, tables, LaTeX formulas, and extracted figures. Because Docling requires Python 3.12 and PyTorch, it runs in a **separate isolated `uv` environment** rather than Kvasir's main Python environment (and includes `sitecustomize.py` to keep WSL2 NVIDIA driver libraries consistent on newer GPUs).
+
+```sh
+# Requires uv (https://docs.astral.sh/uv/); defaults to ~/.cache/kvasir-agent/docling-env
+bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
+
+# Or install into a specific project-local env directory:
+bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh /absolute/project/.agents/envs/docling
+
+# Verify
+uv run --project ~/.cache/kvasir-agent/docling-env docling --version
+```
+
+Skip this step if you do not need local PDF parsing; core Kvasir tools and Delphi do not require Docling.
 
 ## Project creation and old installations
 

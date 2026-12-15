@@ -1,6 +1,6 @@
 # Research workflow
 
-Kvasir-agent is a Pi plugin with four native domain tools, five optional skills and an explicitly started research loop. Pi supplies reasoning, file editing, literature work, coding and native agent coordination. The Python backend retains managed experiments and Delphi state; no MCP connection is required.
+Kvasir-agent is a Pi plugin with four native domain tools, seven optional skills (including `/skill:research-search` for read-only literature discovery and `/skill:docling` for isolated PDF/document parsing) and an explicitly started research loop. Pi supplies reasoning, file editing, literature work, coding and native agent coordination. The Python backend retains managed experiments and Delphi state; no MCP connection is required for the core tools.
 
 For one experiment, read [file contracts](EVIDENCE_SPECS.md), prepare the matching specifications, then call `ka_experiment` with `action=run`, `project`, `spec_path` and a stable `idempotency_key`. A start receipt is not completion. Use `ka_research_status` with the exact run ID; the independent wrapper saves metrics/logs and terminal facts after the calling request ends. Stop with `action=stop` and `run_id`, omitting run-only fields.
 

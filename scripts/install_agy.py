@@ -19,9 +19,9 @@ AGY_ONLY_SKILLS_SRC = AGY_ROOT / "skills"
 REF_SRC = AGY_ROOT / "references" / "AGY_HOSTS.md"
 
 # Shared skills packaged directly from root skills/ (single source of truth).
-SHARED_SKILL_NAMES = ("kvasir-agent", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work")
-# Only skills whose workflow differs from Pi or has no root skills/ counterpart live under antigravity/skills/.
-AGY_SPECIFIC_SKILL_NAMES = ("research-cycle", "research-search")
+SHARED_SKILL_NAMES = ("kvasir-agent", "research-search", "docling", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work")
+# Only skills whose workflow differs from Pi live under antigravity/skills/.
+AGY_SPECIFIC_SKILL_NAMES = ("research-cycle",)
 EXPECTED_TOOLS = {"ka_research_status", "ka_experiment", "ka_evidence", "ka_delphi", "ka_research_cycle"}
 PLACEHOLDER = "{{KVASIR_SOURCE_ROOT}}"
 REMOTE_AUTH_ENV = (("huggingface", "HF_TOKEN"), ("alphaxiv", "ALPHAXIV_API_KEY"))
@@ -113,6 +113,20 @@ def _render_template(path: Path, source_root: Path) -> str:
 
 
 def _agy_binding_block(skill_name: str, source_root: Path) -> str:
+    if skill_name == "docling":
+        skill_dir = source_root / "skills" / "docling"
+        return (
+            "> **Antigravity (AGY) Host Binding**: Run `setup_env.sh`, `read_paper.py`, and `docling` via "
+            "`run_command`; inspect extracted plots and page renders (`figures/*.png`, `pages/*.png`) visually "
+            f"with `read_file`. Skill scripts and reference manuals live under `{skill_dir}`."
+        )
+    if skill_name == "research-search":
+        return (
+            "> **Antigravity (AGY) Host Binding**: Invoke these read-only MCP servers via `call_mcp_tool` using "
+            "ServerNames `kvasir-agent_alphaxiv`, `kvasir-agent_paperswithcode`, and `kvasir-agent_huggingface`. "
+            "Read each target tool's schema under `<appDataDir>/mcp/<serverName>/<toolName>.json` before its first "
+            "call in a session."
+        )
     if skill_name == "kvasir-agent":
         return (
             '> **Antigravity (AGY) Host Binding**: Invoke `ka_research_status`, `ka_experiment`, and `ka_evidence` '
@@ -148,17 +162,17 @@ def _adapt_shared_skill(skill_name: str, src_path: Path, source_root: Path) -> s
         label, target = match.group(1), match.group(2)
         if target == "../../delphi/HOSTS.md":
             return "[AGY_HOSTS.md](../../references/AGY_HOSTS.md)"
-        if target.startswith("../../"):
-            resolved = (source_root / target.removeprefix("../../")).resolve()
-            if not resolved.exists():
-                raise SystemExit(f"Shared skill {src_path} links to missing repo target: {target}")
-            return f"[{label}](file://{resolved})"
-        return match.group(0)
+        if target.startswith(("http://", "https://", "file://", "customization://", "#")):
+            return match.group(0)
+        resolved = (src_path.parent / target).resolve()
+        if not resolved.exists() or not resolved.is_relative_to(source_root):
+            raise SystemExit(f"Shared skill {src_path} links to missing or external target: {target}")
+        return f"[{label}](file://{resolved})"
 
     text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _rewrite_link, text).replace(
         "`delphi/gestalt-work/README.md`",
         f"[gestalt-work/README.md](file://{source_root / 'delphi/gestalt-work/README.md'})",
-    )
+    ).replace("<SKILL_DIR>", str(src_path.parent.resolve()))
 
     binding = _agy_binding_block(skill_name, source_root)
     out: list[str] = []
@@ -240,6 +254,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--skip-alphaxiv", action="store_true", help="Omit the alphaXiv MCP server from mcp_config.json.")
     parser.add_argument("--no-remote-mcp", action="store_true", help="Configure only the local core MCP server.")
+    parser.add_argument("--setup-docling", action="store_true", help="Also create/update the isolated Docling uv environment.")
+    parser.add_argument("--docling-env", default=None, help="Target directory for the isolated Docling uv env (used with --setup-docling).")
     parser.add_argument("--dry-run", action="store_true", help="Print planned actions without writing files.")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON summary.")
     args = parser.parse_args(argv)
@@ -275,6 +291,15 @@ def main(argv: list[str] | None = None) -> int:
         skip_alphaxiv=args.skip_alphaxiv,
     )
 
+    docling_env: Path | None = None
+    if args.setup_docling:
+        if args.docling_env:
+            docling_env = Path(args.docling_env).expanduser().resolve()
+        elif args.project and (Path(args.project).resolve() / ".agents" / "envs" / "docling").is_dir():
+            docling_env = Path(args.project).resolve() / ".agents" / "envs" / "docling"
+        else:
+            docling_env = Path(os.environ.get("KVASIR_DOCLING_ENV") or (Path.home() / ".cache/kvasir-agent/docling-env")).expanduser().resolve()
+
     installed_skills = [name for name, _, _ in packaged_skills] if skills_target_root else []
     summary: dict[str, Any] = {
         "ok": True,
@@ -289,6 +314,7 @@ def main(argv: list[str] | None = None) -> int:
         "skills_target_root": str(skills_target_root) if skills_target_root else None,
         "skills": installed_skills,
         "skill_sources": {name: kind for name, kind, _ in packaged_skills} if skills_target_root else {},
+        "docling_env": str(docling_env) if docling_env else None,
     }
     if args.dry_run:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
@@ -304,6 +330,14 @@ def main(argv: list[str] | None = None) -> int:
             _atomic_write(skills_target_root / "skills" / name / "SKILL.md", rendered, 0o644)
 
     summary["tools"] = _smoke_check(args.python_bin, plugin_dir, source_root)
+    if docling_env is not None:
+        setup_proc = subprocess.run(
+            ["bash", str(source_root / "skills" / "docling" / "scripts" / "setup_env.sh"), str(docling_env)],
+            capture_output=True,
+            text=True,
+        )
+        if setup_proc.returncode != 0:
+            raise SystemExit(f"Docling environment setup failed: {(setup_proc.stderr or setup_proc.stdout).strip()}")
     if args.as_json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
@@ -315,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Installed {len(installed_skills)} AGY skills ({skills_scope}) at: {skills_target_root}")
         print(f"  Skills: {', '.join(installed_skills)}")
         print(f"  Host contract: {skills_target_root / 'references' / 'AGY_HOSTS.md'}")
+    if docling_env is not None:
+        print(f"Prepared isolated Docling uv environment at: {docling_env}")
     print(
         f"Next: ensure the plugin is enabled in Antigravity Customizations (customization://{plugin_dir.name}). "
         "Research state (<project>/Kvasir-agent/research.yaml) is NOT auto-initialized; run scripts/init_project.sh only when requested."

@@ -23,13 +23,13 @@ Open your research project in **Pi** or **Antigravity (AGY)** and paste the matc
 ### Prompt for Pi
 
 ```text
-Install Kvasir-agent for Pi in my current research project. Read `docs/INSTALL.md` from https://github.com/Rycen7822/Kvasir-agent (specifically the "Agent Install Runbook" section), follow every step to install and verify with `scripts/doctor.py`, and do NOT auto-initialize `Kvasir-agent/research.yaml` unless I explicitly ask.
+Install Kvasir-agent for Pi in my current research project. Read `docs/INSTALL.md` from https://github.com/Rycen7822/Kvasir-agent (specifically the "Agent Install Runbook" section), follow every step to install and verify with `scripts/doctor.py`, ask me whether to also set up the optional isolated Docling `uv` environment for local PDF reading (`skills/docling/scripts/setup_env.sh`), and do NOT auto-initialize `Kvasir-agent/research.yaml` unless I explicitly ask.
 ```
 
 ### Prompt for Antigravity (AGY)
 
 ```text
-Install Kvasir-agent for Antigravity (AGY) in my current research project. Read `docs/INSTALL_AGY.md` from https://github.com/Rycen7822/Kvasir-agent (specifically the "Agent Install Runbook" section), follow every step to install the plugin bundle and `.agents/` skills and run the MCP smoke checks, and do NOT auto-initialize `Kvasir-agent/research.yaml` or hand-edit `~/.gemini/config/config.json` unless I explicitly ask.
+Install Kvasir-agent for Antigravity (AGY) in my current research project. Read `docs/INSTALL_AGY.md` from https://github.com/Rycen7822/Kvasir-agent (specifically the "Agent Install Runbook" section), follow every step to install the plugin bundle and `.agents/` skills and run the MCP smoke checks, ask me whether to also set up the optional isolated Docling `uv` environment (`--setup-docling` / `skills/docling/scripts/setup_env.sh`), and do NOT auto-initialize `Kvasir-agent/research.yaml` or hand-edit `~/.gemini/config/config.json` unless I explicitly ask.
 ```
 
 ---
@@ -60,7 +60,17 @@ python3 -m pip install -e .
 bash scripts/install_agy.sh /absolute/existing/research-project
 ```
 
-By default, `install_agy.sh` installs the MCP plugin bundle into `~/.gemini/config/plugins/kvasir-agent/` (mode `0600` on `mcp_config.json`, preserving existing auth headers on updates) and renders the 6 AGY skills plus `AGY_HOSTS.md` into `<project>/.agents/`. Pass `--global-skills` instead of a project path to bundle skills inside the global plugin directory.
+By default, `install_agy.sh` installs the MCP plugin bundle into `~/.gemini/config/plugins/kvasir-agent/` (mode `0600` on `mcp_config.json`, preserving existing auth headers on updates) and renders the 7 AGY skills plus `AGY_HOSTS.md` into `<project>/.agents/`. Pass `--global-skills` instead of a project path to bundle skills inside the global plugin directory, and `--setup-docling` if you also want to bootstrap Docling's isolated `uv` environment.
+
+### Optional: Docling Local PDF Reader Environment (Pi & AGY)
+
+If you use the `docling` skill for local academic PDF/document parsing, create its isolated `uv` environment once (requires `uv`; keeps Python 3.12 + PyTorch separate from your project env):
+
+```sh
+bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
+```
+
+Defaults to `~/.cache/kvasir-agent/docling-env` (or pass `/absolute/project/.agents/envs/docling` for a project-local env). Core Kvasir tools and Delphi do not require Docling.
 
 ---
 
@@ -68,8 +78,8 @@ By default, `install_agy.sh` installs the MCP plugin bundle into `~/.gemini/conf
 
 Installation never initializes research state or edits `AGENTS.md` / global instructions. Explicitly create project evidence state through [manual maintenance](docs/ADMIN_CLI.md) (`bash scripts/init_project.sh /absolute/project`) when you want managed experiments or research cycles. Delphi's explicit `open` action creates its own ledger under `<project>/.kvasir/delphi`.
 
-- **Pi**: Use `/skill:kvasir-agent`, `/skill:research-cycle`, `/skill:delphi-idea-spark`, `/skill:delphi-ponder-forge`, or `/skill:delphi-gestalt-work`, and start bounded loops with `/research start [--rounds N --minutes N --launches N] GOAL`.
-- **Antigravity (AGY)**: Activates the matching skills from `.agents/skills/` (`kvasir-agent`, `research-cycle`, `research-search`, `delphi-idea-spark`, `delphi-ponder-forge`, `delphi-gestalt-work`) backed by `kvasir-agent_core` MCP tools and native AGY subagents (`invoke_subagent`, `define_subagent`, `send_message`, reactive wakeup, `manage_subagents`).
+- **Pi**: Use `/skill:kvasir-agent`, `/skill:research-cycle`, `/skill:research-search`, `/skill:docling`, `/skill:delphi-idea-spark`, `/skill:delphi-ponder-forge`, or `/skill:delphi-gestalt-work`, and start bounded loops with `/research start [--rounds N --minutes N --launches N] GOAL`.
+- **Antigravity (AGY)**: Activates the matching skills from `.agents/skills/` (`kvasir-agent`, `research-cycle`, `research-search`, `docling`, `delphi-idea-spark`, `delphi-ponder-forge`, `delphi-gestalt-work`) backed by `kvasir-agent_core` MCP tools and native AGY subagents (`invoke_subagent`, `define_subagent`, `send_message`, reactive wakeup, `manage_subagents`).
 
 The bounded research loop uses MIRA-inspired context reconstruction, one advisory read-only Critic, and fresh per-round Executors. AI-Scientist-v3-inspired work orders separate completion, hypothesis support, and improvement; preserve comparison conditions and negative results; and support limited confirmation or analysis of a fixed candidate. Actor/Critic use the selected model without training. The loop is separate from Delphi.
 

@@ -21,13 +21,13 @@
 ### Pi 安装提示词
 
 ```text
-请帮我为当前研究项目安装 Pi 版本的 Kvasir-agent。请读取仓库 https://github.com/Rycen7822/Kvasir-agent 中的 `docs/INSTALL.md`（重点按其中的 "Agent Install Runbook" 步骤执行），完成依赖检查、安装与 `scripts/doctor.py` 校验；除非我明确要求，否则不要自动初始化 `Kvasir-agent/research.yaml`。
+请帮我为当前研究项目安装 Pi 版本的 Kvasir-agent。请读取仓库 https://github.com/Rycen7822/Kvasir-agent 中的 `docs/INSTALL.md`（重点按其中的 "Agent Install Runbook" 步骤执行），完成依赖检查、安装与 `scripts/doctor.py` 校验，并询问我是否同时配置可选的 Docling 本地独立 `uv` 环境（`skills/docling/scripts/setup_env.sh`，用于本地 PDF/论文解析）；除非我明确要求，否则不要自动初始化 `Kvasir-agent/research.yaml`。
 ```
 
 ### Antigravity (AGY) 安装提示词
 
 ```text
-请帮我为当前研究项目安装 Antigravity (AGY) 版本的 Kvasir-agent。请读取仓库 https://github.com/Rycen7822/Kvasir-agent 中的 `docs/INSTALL_AGY.md`（重点按其中的 "Agent Install Runbook" 步骤执行），完成 MCP 插件包和项目 `.agents/` 技能安装与冒烟校验；除非我明确要求，否则不要自动初始化 `Kvasir-agent/research.yaml`，也不要手动编辑 `~/.gemini/config/config.json`。
+请帮我为当前研究项目安装 Antigravity (AGY) 版本的 Kvasir-agent。请读取仓库 https://github.com/Rycen7822/Kvasir-agent 中的 `docs/INSTALL_AGY.md`（重点按其中的 "Agent Install Runbook" 步骤执行），完成 MCP 插件包和项目 `.agents/` 技能安装与冒烟校验，并询问我是否同时配置可选的 Docling 本地独立 `uv` 环境（`--setup-docling` 或 `skills/docling/scripts/setup_env.sh`）；除非我明确要求，否则不要自动初始化 `Kvasir-agent/research.yaml`，也不要手动编辑 `~/.gemini/config/config.json`。
 ```
 
 ---
@@ -58,7 +58,17 @@ python3 -m pip install -e .
 bash scripts/install_agy.sh /absolute/existing/research-project
 ```
 
-默认情况下，`install_agy.sh` 会将 MCP 插件包安装到 `~/.gemini/config/plugins/kvasir-agent/`（`mcp_config.json` 权限为 `0600`，重复运行更新时自动保留已配置的鉴权 `headers`），并直接从根 `skills/`（单一事实源）打包适配 4 个共享技能，加上 AGY 专属的 `research-cycle`/`research-search` 与 `AGY_HOSTS.md` 一并安装到 `<project>/.agents/`（不影响项目内其他无关技能）。若希望技能随插件全局生效，可将项目路径替换为 `--global-skills`。
+默认情况下，`install_agy.sh` 会将 MCP 插件包安装到 `~/.gemini/config/plugins/kvasir-agent/`（`mcp_config.json` 权限为 `0600`，重复运行更新时自动保留已配置的鉴权 `headers`），并直接从根 `skills/`（单一事实源）打包适配 6 个共享技能（含 `research-search` 与 `docling`），加上 AGY 专属的 `research-cycle` 与 `AGY_HOSTS.md` 一并安装到 `<project>/.agents/`（不影响项目内其他无关技能）。若希望技能随插件全局生效，可将项目路径替换为 `--global-skills`；若同时需要配置 Docling 独立 `uv` 环境，可附加 `--setup-docling`。
+
+### 可选：配置 Docling 本地 PDF 解析环境（Pi 与 AGY 通用）
+
+如需使用 `docling` 技能在本地解析论文 PDF、公式、表格与插图，需单独初始化隔离的 `uv` 环境（需要 `uv`，会安装 Python 3.12 与 PyTorch，不污染研究项目主环境）：
+
+```sh
+bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
+```
+
+默认创建在 `~/.cache/kvasir-agent/docling-env`（也可显式传入 `/absolute/project/.agents/envs/docling` 放到项目内；如不使用本地 PDF 解析可跳过）。
 
 ---
 
@@ -75,8 +85,8 @@ MIRA 提供循环、选材和上下文机制；AI-Scientist-v3 提供工作单�
 
 安装不会启动研究、自动 init、修改 `AGENTS.md` 或全局宿主说明。需要托管实验或研究循环时，显式执行[维护 CLI](docs/ADMIN_CLI.md)（`bash scripts/init_project.sh /absolute/project`）创建最小研究状态。init 手册位于默认技能发现目录外。Delphi 的 `open` 操作可在 `<project>/.kvasir/delphi` 下独立创建工作流账本。
 
-- **Pi**：使用 `/skill:kvasir-agent`、`/skill:research-cycle`、`/skill:delphi-idea-spark`、`/skill:delphi-ponder-forge` 或 `/skill:delphi-gestalt-work`。
-- **Antigravity (AGY)**：使用 `.agents/skills/` 中的 `kvasir-agent`、`research-cycle`、`research-search`、`delphi-idea-spark`、`delphi-ponder-forge`、`delphi-gestalt-work` 技能。
+- **Pi**：使用 `/skill:kvasir-agent`、`/skill:research-cycle`、`/skill:research-search`、`/skill:docling`、`/skill:delphi-idea-spark`、`/skill:delphi-ponder-forge` 或 `/skill:delphi-gestalt-work`。
+- **Antigravity (AGY)**：使用 `.agents/skills/` 中的 `kvasir-agent`、`research-cycle`、`research-search`、`docling`、`delphi-idea-spark`、`delphi-ponder-forge`、`delphi-gestalt-work` 技能。
 
 Delphi 保留完整文件交付和宿主原生 agent 调度；研究循环不借用 Delphi。研究资料、想法、历史检索、版本、实验身份及已有数据均保留。详见[文件规范](docs/EVIDENCE_SPECS.md)、[研究记录](docs/RESEARCH_RECORDS.md)和[迁移说明](docs/TOOL_MIGRATION.md)。
 
