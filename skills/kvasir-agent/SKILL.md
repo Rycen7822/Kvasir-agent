@@ -3,34 +3,36 @@ name: kvasir-agent
 description: Run research experiments and inspect project-local evidence with Kvasir-agent.
 ---
 
-# Research evidence
+# Research Evidence (`kvasir-agent`)
 
-Use the three research tools when the task needs managed experiments or recorded evidence. Pi handles research reasoning, literature searches, document editing, code, tests, Git, and task coordination through its native capabilities. A recorded result is not a scientifically validated conclusion.
+## 1. Routing & Ownership
+- **Use** these three research tools when the task needs managed experiments or recorded evidence.
+- **Native host**: Pi handles research reasoning, literature searches, document editing, code, tests, Git, and task coordination natively.
+- **Project scope**: Pass `project` as the absolute research project directory (NEVER a plugin installation directory). `spec_path` resolves within `project`.
 
-## Choose an operation
+## 2. Hard Invariants
+- **Strict action args**: Always supply `action` on `ka_experiment` and `ka_evidence`, and **omit parameters belonging to the other action** (`run` forbids `run_id`; `stop` forbids `spec_path`/`idempotency_key`). Tools return bounded summaries and file paths — read only referenced detail relevant to the task.
+- **Idempotency & run safety**: Use a stable `idempotency_key` for the same `RunSpec` — repeating it returns the saved run and original snapshots even after separate input documents are edited. Deliberately running again requires a **new** key. A start receipt does NOT prove completion; poll status after useful work or at a reasonable interval. If a wrapper is interrupted, report that uncertainty — NEVER auto-launch a replacement.
+- **Epistemic boundaries**: A recorded result is NOT a scientifically validated conclusion; missing evidence stays unknown. Preserve uncertainty and negative findings via native file editing; do NOT repeat checks or rerun successful experiments just to clear labels.
 
-| Tool | Use |
-| --- | --- |
-| `ka_research_status` | Read saved project or run state without filesystem changes. |
-| `ka_experiment` | `action=run`: validate and start an authorized run; `action=stop`: stop a recorded run and preserve terminal facts. |
-| `ka_evidence` | `action=check`: inspect evidence and save a report; `action=import`: preserve external results with unverified origin. |
+## 3. Tools & Actions (`project` required on all)
 
-Pass `project` as the absolute research project directory. A specification path resolves within that project. Do not use a plugin installation directory as the research project. Tools return bounded summaries and file paths; read only the referenced detail relevant to the task.
+| Tool | `action` | Required | Optional / Forbidden | Behavior |
+| --- | --- | --- | --- | --- |
+| `ka_research_status` | — | `project` | Opt: `run_id` | Read saved project or run state without filesystem changes. |
+| `ka_experiment` | `run` | `project`, `action`, `spec_path`, `idempotency_key` | **Forbids** `run_id` | Validate `RunSpec` and start authorized managed run (matching key reuses saved run). |
+| `ka_experiment` | `stop` | `project`, `action`, `run_id` | **Forbids** `spec_path`, `idempotency_key` | Stop recorded run and preserve terminal facts. |
+| `ka_evidence` | `check` | `project`, `action`, `spec_path` | — | Inspect evidence via `CheckSpec` and save a report (returns report even when evidence is insufficient; claim checks resolve saved metrics & declared seeds). |
+| `ka_evidence` | `import` | `project`, `action`, `spec_path` | — | Preserve external results from import manifest marked `external_unverified`. |
 
-Always supply `action`. For `ka_experiment`, run requires `spec_path` and `idempotency_key`; stop requires `run_id`. Omit parameters belonging to the other action. For `ka_evidence`, both actions require `spec_path`: a CheckSpec for check, or an import manifest for import.
+## 4. Execution & Evidence Flow (`[FILE]`=native edit, `[TOOL]`=Kvasir tool, `[DECIDE]`=interpretation)
+1. **Prepare Spec (`[FILE]`)**: Read [file contracts](../../docs/EVIDENCE_SPECS.md) and load ONLY the matching example/schema. Write JSON specs via ordinary file tools. Environment records declare evaluator/dataset paths and the metric; experiments reference a completed baseline with available metrics and matching declared settings; ordinary records need no hashes.
+2. **Launch & Runtime Contract (`[TOOL]`)**: Call `ka_experiment(action="run", spec_path, idempotency_key)`. The subprocess receives `KVASIR_RUN_DIR`, `KVASIR_RUN_ID`, and `KVASIR_SEED` — store declared outputs under `KVASIR_RUN_DIR`. The wrapper writes logs, parses the metric, and records completion after the calling Pi request ends (it does not repeatedly hash inputs or outputs).
+3. **Observe & Check (`[TOOL]` → `[DECIDE]`)**: Poll `ka_research_status` (or cancel via `ka_experiment(action="stop")`); run `ka_evidence(action="check"|"import")` as needed. Keep status labels strictly separate:
+   - `completed`: process exit succeeded (does NOT prove unchanged bytes or scientific validity; metric issues do not rewrite successful process exit).
+   - `evidence_status=recorded`: metric and outputs were recorded (not scientific certification).
+   - `derivation_status=partial`: downstream result recording is incomplete.
+   - `external_unverified`: imported external artifact with unverified origin.
 
-## Managed experiments
-
-Read [file contracts](../../docs/EVIDENCE_SPECS.md) when preparing a run, check or import. Load only the matching example/schema. Write specifications using ordinary file tools. Environment records declare evaluator/dataset paths and the metric. An experiment references a completed baseline with available metrics and matching declared settings. Ordinary records need no hashes.
-
-Use a stable `idempotency_key` for the same RunSpec. Repeating it returns the saved run and original snapshots, even after separate input documents are edited. Deliberately running again requires a new key. A start receipt does not prove completion. Read status after useful work or with a reasonable polling interval. If a wrapper is interrupted, report that uncertainty; do not automatically launch a replacement.
-
-The process receives `KVASIR_RUN_DIR`, `KVASIR_RUN_ID` and `KVASIR_SEED`. Store declared outputs under that run directory. The wrapper writes logs, parses the metric and records completion after the calling Pi request ends. It does not repeatedly hash inputs or outputs.
-
-## Evidence interpretation
-
-`completed` records process success; `evidence_status=recorded` means its metric and outputs were recorded. Neither proves unchanged bytes or scientific validity. Metric issues do not rewrite successful process exit. `derivation_status=partial` means downstream result recording is incomplete. Preserve these distinctions.
-
-Checks return reports even when evidence is insufficient. Use the issues for the relevant decision; do not repeat checks or rerun successful experiments just to clear labels. Claim checks resolve saved metrics and declared seeds. External imports remain `external_unverified`. Keep uncertainty and negative findings using native file editing; missing evidence stays unknown.
-
-Load [research records and templates](../../docs/RESEARCH_RECORDS.md) only when recording sources, ideas, candidates or a saved-version review. Use the project research index to locate existing material and history. Detailed file contracts remain on disk.
+## 5. Extensions & Records
+- Load [research records and templates](../../docs/RESEARCH_RECORDS.md) ONLY when recording sources, ideas, candidates, or a saved-version review. Use the project research index to locate existing material and history; detailed file contracts remain on disk.
