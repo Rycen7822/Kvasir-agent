@@ -1,14 +1,66 @@
-# Kvasir-agent：Pi 与 Antigravity (AGY) 研究插件
+# Kvasir-agent
 
-[English](README.md) · [Pi 安装](docs/INSTALL.md) · [Antigravity 安装](docs/INSTALL_AGY.md) · [使用](docs/USAGE.md) · [工具](docs/TOOLS.md) · [研究循环](docs/RESEARCH_CYCLE.md)
+<p align="center">
+  <strong>面向 Pi 与 Antigravity (AGY) 的研究插件</strong><br />
+  有界 Actor–Critic 实验循环 · Delphi 多智能体协作工作流 · 托管实验与证据账本 · 文献检索 MCP · 本地学术 PDF 解析
+</p>
 
-面向 **Pi** 与 **Antigravity (AGY)** 的研究插件：提供 **4 个常驻核心领域工具、1 个显式启动的有界研究循环工具、可选研究技能、Delphi 多智能体协作工作流**，以及 **Hugging Face / Papers with Code / alphaXiv** 只读文献检索接入。宿主（Pi 或 Antigravity）负责交互、推理、文件与原生子智能体调度；Python 保留共享的研究、实验和 Delphi 引擎，不引入独立 harness 或策略训练。
+<p align="center">
+  <img src="https://img.shields.io/badge/release-v0.3.0-blue" alt="Release v0.3.0" />
+  <img src="https://img.shields.io/badge/hosts-Pi%20%7C%20Antigravity%20(AGY)-6f42c1" alt="宿主：Pi 与 Antigravity (AGY)" />
+  <img src="https://img.shields.io/badge/python-%E2%89%A53.10-3776ab" alt="Python >=3.10" />
+  <img src="https://img.shields.io/badge/node-%E2%89%A522.19%20(Pi)-339933" alt="Node.js >=22.19 (Pi)" />
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-informational" alt="平台：Linux | WSL2" />
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="#让-agent-自动安装推荐">快速安装</a> ·
+  <a href="#场景与模式选择指南">模式路由</a> ·
+  <a href="docs/INSTALL.md">Pi 安装</a> ·
+  <a href="docs/INSTALL_AGY.md">Antigravity 安装</a> ·
+  <a href="docs/USAGE.md">使用指南</a> ·
+  <a href="docs/TOOLS.md">工具说明</a> ·
+  <a href="docs/RESEARCH_CYCLE.md">研究循环</a>
+</p>
+
+---
+
+## 核心特性
+
+与强绑定自定义 harness 或需要策略训练的研究框架不同，**Kvasir-agent** 让宿主（**Pi** 或 **Antigravity**）保留完整的交互体验、模型选择、文件权限与原生子智能体调度，由共享 Python 引擎提供严谨的研究、实验与多智能体治理能力：
+
+- **有界研究循环（`research-cycle`）**：显式启动的 Actor–Critic–Executor 迭代实验循环，支持受保护原范围 `incumbent` 与 `diagnostic_lead` 分离、跨轮自动重建 `ledger.md`、只读 Git 变更摘要、防问题越改越小护栏（按需冻结目标契约、pivot/supplement 上限、跨循环负结果召回）以及确定性 `meta_review_notice` 防探索坍塌告警。
+- **Delphi 多智能体协作工作流（`ka_delphi`）**：基于文件交付与宿主原生子智能体的三大协作工作流：
+  - **Idea-Spark**：支持 `breadth_exploration`（互斥机制聚类 3 层 `IdeaPortfolio`、两阶段 Dense Rank、反扎堆派发）、`deep_exploration`（经 4 支柱与 `idea_mismatch` 归因对齐审计的单一 `ResearchProposal`）与 `open_discussion`（红队评审/反驳账本与 `GateDecision`）；遵循低漏杀单边验证（`False Reject > Missed Reject`），严格限定纯 ideation，不编造实验数据。
+  - **Ponder-Forge**：面向数学、系统设计、复杂分析与编码难题，提供任务分解、独立取证、对抗评审/反证（默认 `effort="max"`，可选 `"high"`）、冲突仲裁与 `final_verifier` 终审复推。
+  - **Gestalt-Work**：面向可并行拆分的复现与研发构建（`worker_count=2` 或 `4`），支持多 worker 动态认领任务并发布不可变早期阶段快照供父节点整合。
+- **托管实验与证据安全（`ka_experiment`、`ka_evidence`、`ka_research_status`）**：持久化的运行身份、环境/配置/种子/指标/产物追踪、超时与进程树清理、外部结果 `external_unverified` 溯源导入，严格区分进程退出状态与科学有效性。
+- **文献检索与本地学术 PDF 解析（`research-search`、`docling`）**：内置 **Hugging Face Hub**、**Papers with Code** 与 **alphaXiv** 只读 MCP 检索，并附带独立 `uv` 环境的 **Docling** 技能（含 WSL2 NVIDIA 驱动兼容层），支持高精度 Markdown、表格（`TableFormer`）、LaTeX 公式与图表提取。
+
+```mermaid
+flowchart LR
+  Host["宿主运行时<br/>Pi (原生 TS 扩展) · Antigravity (stdio MCP)"]
+  Skills["声明式 Skills (7 个)<br/>research-cycle · kvasir-agent · research-search<br/>docling · delphi-{idea-spark,ponder-forge,gestalt-work}"]
+  MCPs["只读文献检索 MCP<br/>Hugging Face · Papers with Code · alphaXiv"]
+  Engine["共享 Python 引擎<br/>有界研究循环 · 实验与证据账本 · Delphi 工作流"]
+  Docling["可选独立 uv 环境<br/>Docling 论文 PDF / 公式 / 图表解析"]
+
+  Host --> Skills
+  Host --> MCPs
+  Host --> Engine
+  Skills -. "PDF 与文档解析" .-> Docling
+```
+
+---
+
+## 工具一览
 
 | 工具 | 职责 |
 | --- | --- |
 | `ka_research_status` | 只读查询项目或指定运行，返回有限摘要和文件路径 |
-| `ka_experiment` | 启动/停止实验，保留身份、环境、配置、种子、指标、产物、超时及进程清理 |
-| `ka_evidence` | 检查相关证据，或保存外部结果及未验证来源 |
+| `ka_experiment` | 启动/停止托管实验，保留身份、环境、配置、种子、指标、产物、超时及进程清理 |
+| `ka_evidence` | 检查相关证据，或导入带 `external_unverified` 溯源的外部结果 |
 | `ka_delphi` | 多智能体工作流：Idea-Spark（`open_discussion` / `breadth_exploration` / `deep_exploration`）、Ponder-Forge（`high` / `max`）、Gestalt-Work（`2` / `4` 协程） |
 | `ka_research_step` *(Pi)* / `ka_research_cycle` *(AGY)* | 显式启动的有界顺序研究循环执行/状态管理；普通聊天中不自动启动 |
 
@@ -36,7 +88,7 @@
 
 ### Pi 版本（原生 TypeScript 扩展 + 技能）
 
-需要 Pi 1.3.0+、Node.js 22.19+、Linux/WSL2、Python 3.10+。完整选项与远程 MCP 鉴权见 [docs/INSTALL.md](docs/INSTALL.md)。
+需要 Pi 1.3.0+、Node.js 22.19+、Linux/WSL2、Python 3.10+。完整选项与远程 MCP 鉴权（`HF_TOKEN`、`ALPHAXIV_API_KEY` / `~/.pi/agent/auth.json`）见 [docs/INSTALL.md](docs/INSTALL.md)。
 
 ```sh
 git clone https://github.com/Rycen7822/Kvasir-agent.git /absolute/Kvasir-agent
@@ -58,11 +110,11 @@ python3 -m pip install -e .
 bash scripts/install_agy.sh /absolute/existing/research-project
 ```
 
-默认情况下，`install_agy.sh` 会将 MCP 插件包安装到 `~/.gemini/config/plugins/kvasir-agent/`（`mcp_config.json` 权限为 `0600`，重复运行更新时自动保留已配置的鉴权 `headers`），并直接从根 `skills/`（单一事实源）打包适配 6 个共享技能（含 `research-search` 与 `docling`），加上 AGY 专属的 `research-cycle` 与 `AGY_HOSTS.md` 一并安装到 `<project>/.agents/`（不影响项目内其他无关技能）。若希望技能随插件全局生效，可将项目路径替换为 `--global-skills`；若同时需要配置 Docling 独立 `uv` 环境，可附加 `--setup-docling`。
+默认情况下，`install_agy.sh` 会将 MCP 插件包安装到 `~/.gemini/config/plugins/kvasir-agent/`（`mcp_config.json` 权限为 `0600`，重复更新时自动保留已配置的鉴权 `headers`），并直接从根 `skills/`（单一事实源）打包适配 6 个共享技能，连同 AGY 专属 `research-cycle` 与 `AGY_HOSTS.md` 一并安装到 `<project>/.agents/`（不影响项目内其他无关技能）。若希望技能随插件全局生效，可将项目路径替换为 `--global-skills`；若同时需要配置 Docling 独立 `uv` 环境，可附加 `--setup-docling`。
 
 ### 可选：配置 Docling 本地 PDF 解析环境（Pi 与 AGY 通用）
 
-如需使用 `docling` 技能在本地解析论文 PDF、公式、表格与插图，需单独初始化隔离的 `uv` 环境（需要 `uv`，会安装 Python 3.12 与 PyTorch，不污染研究项目主环境）：
+如需使用 `docling` 技能在本地解析论文 PDF、公式、表格与插图，需单独初始化隔离的 `uv` 环境（需要 `uv`，会安装 Python 3.12 与 PyTorch 及 WSL2 CUDA 兼容层，不污染研究项目主环境）：
 
 ```sh
 bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
@@ -88,24 +140,47 @@ bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
 
 *(Idea-Spark 的 `mode` 按房间锁定；从广度过渡到深度时显式开新房间串联：`breadth_exploration` → 选 1 张 Tier-1 `IdeaCard` → 新建 `deep_exploration` 或 `open_discussion` 房间。详见 [delphi/README.md](delphi/README.md) 与 [delphi/idea-spark/README.md](delphi/idea-spark/README.md)。)*
 
-## 日常研究循环
+---
 
-- **Pi**：显式执行 `/research start --rounds 4 --minutes 60 --launches 8 研究目标`。主 Pi 充当 Actor；独立只读 Critic 基于跨轮账本（`ledger.md`）、受保护 `incumbent` 与只读 Git 变更摘要给出一次建议与显式 `Selected Evidence` 清单；Executor 每项调查使用新 Pi SDK 会话，写完整文件交付。`/research status` 查询，`pause` 在当前调查后暂停，`stop` 取消模型并请求清理本循环实验，`resume ID` 在原预算内显式恢复。
-- **Antigravity (AGY)**：通过 `research-cycle` 技能与 `kvasir-agent_core` 的 `ka_research_cycle` 工具管理同构的 v1 循环状态（含自动重建的 `observation.md`、`ledger.md`、`incumbent` 保护、停滞告警与 `meta_review_notice`），将 Actor（主 Agent）、只读 Critic（`research` 子智能体）与每轮新 Executor（`self` 或自定义子智能体）映射到 AGY 原生子智能体与响应式唤醒机制。
+## 设计原则与安全边界
 
-研究循环融合了 MIRA（分层循环、跨轮账本、结构化选材与防局部停滞/代理捷径/OOD 过拟合护栏）、ARIS（防问题越改越小、按需冻结目标契约、pivot/supplement 上限与跨循环负结果召回）、Agent4Sci（Tier-1/Tier-2 校准、确定性 `meta_review_notice` 反探索坍塌、定量冒烟与 3 类故障分诊、按需只读 `trajectory-audit.md`）以及 AI-Scientist-v3（执行/假设/改进分离与负结果记录）。Idea-Spark 融合了 OSVerify 单边验证（低漏杀三层分桶、4 支柱 `ProposalAudit`）与 AIM（互斥机制聚类、两阶段 Dense Rank、反扎堆派发、经审计 `Distilled Lessons` 与 `idea_mismatch` 归因对齐）。Actor–Critic 使用选定模型，不做训练；研究循环独立于 Delphi。
+- **严格显式初始化**：安装过程绝不会自动创建 `Kvasir-agent/research.yaml`、自动启动研究循环或修改 `AGENTS.md` / 宿主全局提示词。需要托管实验或研究循环时，显式执行[维护 CLI](docs/ADMIN_CLI.md)（`bash scripts/init_project.sh /absolute/project`）；Delphi 的 `open` 操作在 `<project>/.kvasir/delphi` 下独立维护账本。
+- **原生宿主调度**：Pi 通过 `/skill:...` 与 `/research start [--rounds N --minutes N --launches N] 研究目标` 驱动（Executor 每轮使用独立 Pi SDK 会话）；Antigravity 通过 `.agents/skills/` 与 `kvasir-agent_core` MCP 工具配合原生子智能体与响应式唤醒驱动。Actor 与 Critic 直接使用用户选定模型，不引入策略训练。
+- **进程退出 ≠ 科学有效**：实验封装器在调用回合结束后仍继续落盘记录；所有科学结论均以指标、证据记录与可追溯收据（含 `file:line`）为准。恢复循环时优先检查已有运行身份，不盲目重跑中断实验。
+- **研究循环与 Delphi 解耦**：有界实验循环不借用 Delphi，保证实验治理轻量清晰、想法发散与评审不受虚假运行污染。
 
-文件保存在 `<project>/Kvasir-agent/research/cycles/`；恢复先查已有请求/运行身份，不自动重跑中断实验。停止请求不等于进程已终止，仍以实际运行收据为准。
+---
 
-## 初始化与使用
+## 仓库结构
 
-安装不会启动研究、自动 init、修改 `AGENTS.md` 或全局宿主说明。需要托管实验或研究循环时，显式执行[维护 CLI](docs/ADMIN_CLI.md)（`bash scripts/init_project.sh /absolute/project`）创建最小研究状态。init 手册位于默认技能发现目录外。Delphi 的 `open` 操作可在 `<project>/.kvasir/delphi` 下独立创建工作流账本。
+```text
+Kvasir-agent/
+├── extensions/ & mcp/ & src/   # Pi 原生 TypeScript 扩展与延迟加载文献检索 MCP
+├── antigravity/                # Antigravity stdio MCP 插件适配器与 AGY 专属覆盖层
+├── kvasir_agent/               # 共享 Python 研究、实验与证据引擎
+├── delphi/                     # 多智能体引擎：idea-spark、ponder-forge、gestalt-work
+├── skills/                     # 单一事实源声明式技能（Pi 直接加载，AGY 安装时打包适配）
+├── scripts/                    # 安装脚本（install_pi.sh、install_agy.sh）、doctor.py、ka_admin.py
+├── docs/                       # 安装指南、工具契约、证据规范与研究循环模板
+└── manual/                     # 位于默认技能发现目录外的手工初始化手册
+```
 
-- **Pi**：使用 `/skill:kvasir-agent`、`/skill:research-cycle`、`/skill:research-search`、`/skill:docling`、`/skill:delphi-idea-spark`、`/skill:delphi-ponder-forge` 或 `/skill:delphi-gestalt-work`。
-- **Antigravity (AGY)**：使用 `.agents/skills/` 中的 `kvasir-agent`、`research-cycle`、`research-search`、`docling`、`delphi-idea-spark`、`delphi-ponder-forge`、`delphi-gestalt-work` 技能。
+---
 
-Delphi 保留完整文件交付和宿主原生 agent 调度；研究循环不借用 Delphi。研究资料、想法、历史检索、版本、实验身份及已有数据均保留。详见[文件规范](docs/EVIDENCE_SPECS.md)、[研究记录](docs/RESEARCH_RECORDS.md)和[迁移说明](docs/TOOL_MIGRATION.md)。
+## 文档导航
 
-## 项目来源
+- **安装与运维**：[Pi 安装](docs/INSTALL.md) · [Antigravity 安装](docs/INSTALL_AGY.md) · [手工初始化与维护](docs/ADMIN_CLI.md) · [迁移说明](docs/TOOL_MIGRATION.md)
+- **工作流与工具**：[使用指南](docs/USAGE.md) · [工具说明](docs/TOOLS.md) · [有界研究循环](docs/RESEARCH_CYCLE.md) · [Delphi 总览](delphi/README.md) · [Delphi 宿主映射](delphi/HOSTS.md)
+- **数据规范**：[文件契约](docs/EVIDENCE_SPECS.md) · [研究记录](docs/RESEARCH_RECORDS.md)
 
-本项目基于 [DeepScientist](https://github.com/ResearAI/DeepScientist) 二次开发；Pi 包结构参考 [metis-pi](https://github.com/Rycen7822/metis-pi)。研究循环与 Idea-Spark 参考 [MIRA](https://arxiv.org/abs/2610.02525)、[AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3)、[OSVerify](https://arxiv.org/abs/2610.18089)、[Agent4Sci](https://arxiv.org/abs/2610.28763) 与 [AIM](https://arxiv.org/abs/2609.38445)。其他来源见[英文 README](README.md#foundation-and-references)。
+---
+
+## 项目来源与参考
+
+本项目基于 [DeepScientist](https://github.com/ResearAI/DeepScientist) 二次开发，Pi 包结构参考 [metis-pi](https://github.com/Rycen7822/metis-pi)。
+
+研究循环护栏与 Delphi 工作流参考以下研究工作（不含其模型训练与独立编排框架）：
+
+- **有界研究循环与防坍塌机制**：[MIRA](https://arxiv.org/abs/2610.02525)、[Auto-claude-code-research-in-sleep (ARIS)](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep)、[Agent4Sci](https://arxiv.org/abs/2610.28763)、[AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3)
+- **想法管理与单边验证**：[OSVerify](https://arxiv.org/abs/2610.18089)、[AIM (Agentic Idea Management)](https://arxiv.org/abs/2609.38445)
+- **自主研究生态参考**：[autoresearch](https://github.com/karpathy/autoresearch)、[EvoScientist](https://github.com/EvoScientist/EvoScientist)、[ai-researcher](https://github.com/hkuds/ai-researcher)、[AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2)、[AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory)、[ml-intern](https://github.com/huggingface/ml-intern)

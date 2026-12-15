@@ -1,18 +1,68 @@
-# Kvasir-agent for Pi & Antigravity (AGY)
+# Kvasir-agent
 
-[中文](README.zh-CN.md) · [Install (Pi)](docs/INSTALL.md) · [Install (Antigravity)](docs/INSTALL_AGY.md) · [Usage](docs/USAGE.md) · [Tools](docs/TOOLS.md) · [Research loop](docs/RESEARCH_CYCLE.md)
+<p align="center">
+  <strong>Research plugin for Pi &amp; Antigravity (AGY)</strong><br />
+  Bounded Actor–Critic experiment loops, Delphi multi-agent workflows, managed evidence records, literature discovery MCPs, and local academic PDF parsing — without a standalone harness or model training.
+</p>
 
-A research plugin for **Pi** and **Antigravity (AGY)**: four ordinary domain tools, optional workflow skills, managed experiment records, Delphi multi-agent workflows, read-only literature discovery MCPs, and an explicitly started bounded research cycle. The host (Pi or Antigravity) owns the interactive agent, models, files, and native subagent delegation; Python provides the shared research, experiment, and Delphi engine without a standalone harness or policy training.
+<p align="center">
+  <img src="https://img.shields.io/badge/release-v0.3.0-blue" alt="Release v0.3.0" />
+  <img src="https://img.shields.io/badge/hosts-Pi%20%7C%20Antigravity%20(AGY)-6f42c1" alt="Hosts: Pi and Antigravity (AGY)" />
+  <img src="https://img.shields.io/badge/python-%E2%89%A53.10-3776ab" alt="Python >=3.10" />
+  <img src="https://img.shields.io/badge/node-%E2%89%A522.19%20(Pi)-339933" alt="Node.js >=22.19 (Pi)" />
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-informational" alt="Platform: Linux | WSL2" />
+</p>
+
+<p align="center">
+  <a href="README.zh-CN.md">中文</a> ·
+  <a href="#install-with-an-agent-recommended">Quick Install</a> ·
+  <a href="#choosing-the-right-workflow--mode">Workflow Routing</a> ·
+  <a href="docs/INSTALL.md">Install (Pi)</a> ·
+  <a href="docs/INSTALL_AGY.md">Install (Antigravity)</a> ·
+  <a href="docs/USAGE.md">Usage</a> ·
+  <a href="docs/TOOLS.md">Tools</a> ·
+  <a href="docs/RESEARCH_CYCLE.md">Research Loop</a>
+</p>
+
+---
+
+## Why Kvasir-agent?
+
+Most autonomous research frameworks force a heavy custom agent loop, opaque state, or model-specific wrappers. **Kvasir-agent** takes the opposite approach: your host (**Pi** or **Antigravity**) keeps full ownership of the interactive agent, models, files, and native subagent delegation, while Kvasir supplies a disciplined, host-agnostic research engine:
+
+- **Bounded Research Loop (`research-cycle`)** — Explicitly started Actor–Critic–Executor experiment iterations with protected original-scope `incumbent` vs. `diagnostic_lead`, cross-round `ledger.md`, read-only Git diff summaries, anti-scope-narrowing guardrails (opt-in frozen target contracts, pivot/supplement caps, cross-cycle `negative_result` recall), and deterministic `meta_review_notice` triggers against exploration collapse.
+- **Delphi Multi-Agent Workflows (`ka_delphi`)** — File-backed, host-native multi-agent rooms across three specialized workflows:
+  - **Idea-Spark**: `breadth_exploration` (mechanism-clustered 3-tier `IdeaPortfolio`, two-stage Dense Rank, anti-collapse dispatch), `deep_exploration` (single 4-pillar audited `ResearchProposal` with `idea_mismatch` attribution checks), and `open_discussion` (red-team review/rebuttal ledger & `GateDecision`), grounded in one-sided low-FNR verification (`False Reject > Missed Reject`) and strictly ideation-only.
+  - **Ponder-Forge**: Decompose hard analytical, mathematical, design, or coding problems with independent evidence workers, adversarial review/disproof (`effort="max"` default or `"high"`), conflict adjudication, and `final_verifier`-gated synthesis.
+  - **Gestalt-Work**: Parallelizable builds/reproductions (`worker_count=2` or `4`) where peers dynamically claim tasks and publish immutable early snapshots for parent integration.
+- **Managed Experiments & Evidence Safety (`ka_experiment`, `ka_evidence`, `ka_research_status`)** — Durable run identity, environment/seed/config/metric/artifact recording, timeout & process-tree cleanup, external unverified imports, and strict separation between process exit and scientific validity.
+- **Literature Discovery & Local PDF Parsing (`research-search`, `docling`)** — Built-in read-only MCP integrations for **Hugging Face Hub**, **Papers with Code**, and **alphaXiv**, plus an optional isolated `uv` **Docling** skill (with WSL2 GPU driver support) for structured Markdown, `TableFormer` tables, LaTeX formulas, and extracted figure PNGs.
+
+```mermaid
+flowchart LR
+  Host["Host Runtime<br/>Pi (TS Extensions) · Antigravity (stdio MCP)"]
+  Skills["Declarative Skills (7)<br/>research-cycle · kvasir-agent · research-search<br/>docling · delphi-{idea-spark,ponder-forge,gestalt-work}"]
+  MCPs["Read-Only Literature MCPs<br/>Hugging Face · Papers with Code · alphaXiv"]
+  Engine["Shared Python Engine<br/>Research Cycle · Experiment &amp; Evidence Store · Delphi"]
+  Docling["Optional Isolated uv Env<br/>Docling PDF / Formula / Figure Parser"]
+
+  Host --> Skills
+  Host --> MCPs
+  Host --> Engine
+  Skills -. "PDFs &amp; docs" .-> Docling
+```
+
+---
+
+## Tool Surface
 
 | Tool | Purpose |
 | --- | --- |
 | `ka_research_status` | Read bounded project/run state without writes |
-| `ka_experiment` | Run/stop managed experiments with identity, environment, seeds, metrics, artifacts, timeout and cleanup |
-| `ka_evidence` | Check relevant evidence or import external results with unverified provenance |
+| `ka_experiment` | Run/stop managed experiments with identity, environment, seeds, metrics, artifacts, timeout, and cleanup |
+| `ka_evidence` | Check relevant evidence or import external results with `external_unverified` provenance |
 | `ka_delphi` | Multi-agent workflows: Idea-Spark (`open_discussion` / `breadth_exploration` / `deep_exploration`), Ponder-Forge (`high` / `max`), Gestalt-Work (`2` / `4` workers) |
 | `ka_research_step` *(Pi)* / `ka_research_cycle` *(AGY)* | Bounded sequential research cycle execution/state; inactive unless explicitly started |
-
-Both hosts also ship optional read-only literature discovery registrations for **Hugging Face Hub**, **Papers with Code**, and **alphaXiv**.
 
 ---
 
@@ -38,7 +88,7 @@ Install Kvasir-agent for Antigravity (AGY) in my current research project. Read 
 
 ### Pi (native TypeScript extension + skills)
 
-Requires Pi 1.3.0+, Node.js 22.19+, Linux/WSL2, Python 3.10+. See [docs/INSTALL.md](docs/INSTALL.md) for full details and remote MCP authentication.
+Requires Pi 1.3.0+, Node.js 22.19+, Linux/WSL2, Python 3.10+. See [docs/INSTALL.md](docs/INSTALL.md) for full details and remote MCP authentication (`HF_TOKEN`, `ALPHAXIV_API_KEY` / `~/.pi/agent/auth.json`).
 
 ```sh
 git clone https://github.com/Rycen7822/Kvasir-agent.git /absolute/Kvasir-agent
@@ -60,11 +110,11 @@ python3 -m pip install -e .
 bash scripts/install_agy.sh /absolute/existing/research-project
 ```
 
-By default, `install_agy.sh` installs the MCP plugin bundle into `~/.gemini/config/plugins/kvasir-agent/` (mode `0600` on `mcp_config.json`, preserving existing auth headers on updates) and renders the 7 AGY skills plus `AGY_HOSTS.md` into `<project>/.agents/`. Pass `--global-skills` instead of a project path to bundle skills inside the global plugin directory, and `--setup-docling` if you also want to bootstrap Docling's isolated `uv` environment.
+By default, `install_agy.sh` installs the MCP plugin bundle into `~/.gemini/config/plugins/kvasir-agent/` (mode `0600` on `mcp_config.json`, preserving existing auth headers on updates) and renders the 7 AGY skills plus `AGY_HOSTS.md` into `<project>/.agents/` directly from the single-source root `skills/`. Pass `--global-skills` instead of a project path to bundle skills inside the global plugin directory, and `--setup-docling` if you also want to bootstrap Docling's isolated `uv` environment.
 
 ### Optional: Docling Local PDF Reader Environment (Pi & AGY)
 
-If you use the `docling` skill for local academic PDF/document parsing, create its isolated `uv` environment once (requires `uv`; keeps Python 3.12 + PyTorch separate from your project env):
+If you use the `docling` skill for local academic PDF/document parsing, create its isolated `uv` environment once (requires `uv`; keeps Python 3.12 + PyTorch separate from your project env and includes WSL2 CUDA driver preloading):
 
 ```sh
 bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
@@ -90,31 +140,49 @@ Defaults to `~/.cache/kvasir-agent/docling-env` (or pass `/absolute/project/.age
 
 *(Idea-Spark modes are fixed per room — chain across rooms when moving from breadth to depth: `breadth_exploration` → pick 1 Tier-1 `IdeaCard` → open a new `deep_exploration` or `open_discussion` room. See [delphi/README.md](delphi/README.md) and [delphi/idea-spark/README.md](delphi/idea-spark/README.md).)*
 
-## Usage & Workflow Overview
+---
 
-Installation never initializes research state or edits `AGENTS.md` / global instructions. Explicitly create project evidence state through [manual maintenance](docs/ADMIN_CLI.md) (`bash scripts/init_project.sh /absolute/project`) when you want managed experiments or research cycles. Delphi's explicit `open` action creates its own ledger under `<project>/.kvasir/delphi`.
+## Design Principles & Safety Boundaries
 
-- **Pi**: Use `/skill:kvasir-agent`, `/skill:research-cycle`, `/skill:research-search`, `/skill:docling`, `/skill:delphi-idea-spark`, `/skill:delphi-ponder-forge`, or `/skill:delphi-gestalt-work`, and start bounded loops with `/research start [--rounds N --minutes N --launches N] GOAL`.
-- **Antigravity (AGY)**: Activates the matching skills from `.agents/skills/` backed by `kvasir-agent_core` MCP tools and native AGY subagents (`invoke_subagent`, `define_subagent`, `send_message`, reactive wakeup, `manage_subagents`).
+- **Explicit Initialization Only**: Installation never creates `Kvasir-agent/research.yaml`, starts a research loop, or modifies `AGENTS.md` / global host instructions. Initialize project evidence state explicitly via [manual maintenance](docs/ADMIN_CLI.md) (`bash scripts/init_project.sh /absolute/project`). Delphi's explicit `open` action manages its own isolated ledger under `<project>/.kvasir/delphi`.
+- **Host-Native Delegation**: Pi uses `/skill:...` + `/research start [--rounds N --minutes N --launches N] GOAL` with fresh SDK executor sessions; Antigravity uses `.agents/skills/` + `kvasir-agent_core` MCP tools with native AGY subagents (`invoke_subagent`, `define_subagent`, `send_message`, reactive wakeup). Actor and Critic use your selected model directly with zero policy training.
+- **Process Exit ≠ Scientific Validity**: Experiment wrappers continue recording after a calling turn ends; scientific claims require explicit metrics, evidence records, and provenance (`file:line` / verified run receipts).
+- **Research Loop vs. Delphi**: The bounded research cycle and Delphi workflows are strictly separate so experiment governance stays lightweight and ideation stays clean of fabricated runs.
 
-The bounded research loop combines MIRA-inspired context reconstruction (`ledger.md`, protected original-scope `incumbent` vs. `diagnostic_lead`, read-only Git diff summaries, stagnation warnings, and deterministic `meta_review_notice` for exploration collapse / budget midpoints), ARIS anti-scope-narrowing guardrails (opt-in frozen target contracts, pivot/supplement caps, and cross-cycle `negative_result` recall), Agent4Sci discipline (Tier-1 vs. Tier-2 calibration, quantitative smoke tests, 3-way failure triage, validation-overfitting guards, and optional on-demand `trajectory-audit.md`), and AI-Scientist-v3 execution/hypothesis/improvement separation. Idea-Spark pairs OSVerify one-sided verification (`False Reject > Missed Reject`, 4-pillar `ProposalAudit`, 3-tier buckets) with AIM constrained mechanism clustering, two-stage Dense Rank, anti-collapse dispatch, audited `Distilled Lessons`, and `idea_mismatch` alignment. Actor/Critic use the selected model without training. The loop is separate from Delphi.
+---
 
-Experiment wrappers continue recording after a calling request ends. Ordinary research does not require content hashes or repeated byte checks. Scientific validity stays distinct from process completion. Read [file contracts](docs/EVIDENCE_SPECS.md), [research records](docs/RESEARCH_RECORDS.md), and [migration notes](docs/TOOL_MIGRATION.md) when needed.
+## Repository Layout
 
-The Pi package layout follows [metis-pi](https://github.com/Rycen7822/metis-pi): root npm package, thin extension entry, TypeScript modules, and optional skills; `antigravity/` adds the Antigravity MCP plugin adapter and AGY-only overlays, while `scripts/install_agy.sh` packages the shared skills directly from `skills/` at install time without duplicating them in the repository. Python preserves the shared research and Delphi engine. Legacy Codex entrypoints are retired.
+```text
+Kvasir-agent/
+├── extensions/ & mcp/ & src/   # Pi native TypeScript extension & deferred research MCPs
+├── antigravity/                # Antigravity stdio MCP plugin adapter & AGY-only overlays
+├── kvasir_agent/               # Shared Python research, experiment & evidence engine
+├── delphi/                     # Multi-agent engines: idea-spark, ponder-forge, gestalt-work
+├── skills/                     # Single-source declarative skills (shared by Pi & packaged for AGY)
+├── scripts/                    # Installers (install_pi.sh, install_agy.sh), doctor.py, ka_admin.py
+├── docs/                       # Install runbooks, tool contracts, evidence specs, research templates
+└── manual/                     # Out-of-discovery manual initialization guide
+```
+
+---
+
+## Documentation
+
+- **Setup**: [Install (Pi)](docs/INSTALL.md) · [Install (Antigravity)](docs/INSTALL_AGY.md) · [Manual Init & Maintenance](docs/ADMIN_CLI.md) · [Migration Notes](docs/TOOL_MIGRATION.md)
+- **Workflows**: [Usage Guide](docs/USAGE.md) · [Tools Reference](docs/TOOLS.md) · [Bounded Research Cycle](docs/RESEARCH_CYCLE.md) · [Delphi Overview](delphi/README.md) · [Delphi Host Mapping](delphi/HOSTS.md)
+- **Contracts**: [Evidence File Specs](docs/EVIDENCE_SPECS.md) · [Research Records](docs/RESEARCH_RECORDS.md)
+
+---
 
 ## Foundation and References
 
-This project is primarily a secondary development and research plugin development based on [DeepScientist](https://github.com/ResearAI/DeepScientist). The `Kvasir-agent` naming in this repository refers to this plugin adaptation layer rather than a claim of an independent upstream origin.
+This project is primarily a secondary development and research plugin adaptation based on [DeepScientist](https://github.com/ResearAI/DeepScientist), with its Pi package layout following [metis-pi](https://github.com/Rycen7822/metis-pi). The `Kvasir-agent` naming refers to this plugin adaptation layer rather than a claim of an independent upstream origin.
 
-The design and implementation also reference or draw inspiration from:
+The research loop, guardrails, and Delphi workflows also draw inspiration from:
 
-- [Auto-claude-code-research-in-sleep](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep)
-- [autoresearch](https://github.com/karpathy/autoresearch)
-- [EvoScientist](https://github.com/EvoScientist/EvoScientist)
-- [ai-researcher](https://github.com/hkuds/ai-researcher)
-- [AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2)
-- [AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory)
-- [ml-intern](https://github.com/huggingface/ml-intern)
+- **Bounded Research Loop & Anti-Collapse Discipline**: [MIRA](https://arxiv.org/abs/2610.02525), [Auto-claude-code-research-in-sleep (ARIS)](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep), [Agent4Sci](https://arxiv.org/abs/2610.28763), [The Agentic Scientist / AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3)
+- **Ideation & One-Sided Verification**: [OSVerify](https://arxiv.org/abs/2610.18089), [AIM (Agentic Idea Management)](https://arxiv.org/abs/2609.38445)
+- **Autonomous Research Ecosystem**: [autoresearch](https://github.com/karpathy/autoresearch), [EvoScientist](https://github.com/EvoScientist/EvoScientist), [ai-researcher](https://github.com/hkuds/ai-researcher), [AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2), [AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory), [ml-intern](https://github.com/huggingface/ml-intern)
 
-The research loop and Idea-Spark additionally reference [MIRA](https://arxiv.org/abs/2610.02525), [The Agentic Scientist / AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3), [OSVerify](https://arxiv.org/abs/2610.18089), [Agent4Sci](https://arxiv.org/abs/2610.28763), and [AIM](https://arxiv.org/abs/2609.38445). Their model-training and standalone orchestration machinery are not included.
+*(Model-training pipelines and standalone orchestration harnesses from upstream papers are intentionally excluded.)*
