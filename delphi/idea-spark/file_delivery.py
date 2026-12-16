@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -53,6 +54,32 @@ def prepare_file(args, *, artifact_id: str | None = None) -> dict:
     return {"success": True, "receipt_path": str(receipt_path), **receipt}
 
 
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_DISPLAY_MATH_RE = re.compile(r"\$\$.+?\$\$|\\\[.+?\\\]", re.DOTALL)
+_INLINE_MATH_RE = re.compile(r"(?<!\$)\$(?!\$|\s)[^$\n]+?(?<!\s)\$(?!\$)|\\\(.+?\\\)")
+
+
+def _ideacard_bloat_metrics(text: str) -> dict:
+    """Advisory Stage-1 IdeaCard size/equation telemetry (never rejects receipts)."""
+    stripped = _FENCED_CODE_RE.sub("", text)
+    display_eqs = len(_DISPLAY_MATH_RE.findall(stripped))
+    no_display = _DISPLAY_MATH_RE.sub("", stripped)
+    inline_math = len(_INLINE_MATH_RE.findall(no_display))
+    words = len(re.findall(r"\S+", text))
+    warnings = []
+    if display_eqs > 0:
+        warnings.append("stage1_display_equations_detected")
+    if words > 750:
+        warnings.append("stage1_ideacard_word_count_high")
+    return {
+        "word_count": words,
+        "char_count": len(text),
+        "display_equation_count": display_eqs,
+        "inline_math_count": inline_math,
+        "warnings": warnings,
+    }
+
+
 def collect_files(paths: list[str]) -> dict:
     """Each receipt is independent so one missing worker cannot lose other results."""
     results = []
@@ -68,7 +95,17 @@ def collect_files(paths: list[str]) -> dict:
             for field in ("artifact_id", "room_id", "artifact_type", "producer_agent", "file_path"):
                 if not isinstance(receipt.get(field), str) or not receipt[field].strip():
                     raise ValueError(f"receipt missing {field}")
-            result.update(json.loads(idea_spark_artifact_create(receipt)))
+            payload = dict(receipt)
+            bloat_metrics = None
+            file_path = Path(receipt["file_path"])
+            if receipt.get("artifact_type") == "IdeaCard" and file_path.is_file():
+                bloat_metrics = _ideacard_bloat_metrics(file_path.read_text(encoding="utf-8", errors="replace"))
+                content = dict(receipt.get("content") or {})
+                content["bloat_metrics"] = bloat_metrics
+                payload["content"] = content
+            result.update(json.loads(idea_spark_artifact_create(payload)))
+            if bloat_metrics is not None:
+                result["bloat_metrics"] = bloat_metrics
         except Exception as exc:
             result.update(success=False, error=str(exc))
         results.append(result)

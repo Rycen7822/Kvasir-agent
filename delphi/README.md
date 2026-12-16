@@ -14,11 +14,11 @@ Choose the workflow from the shape of the task first, then pick its explicit mod
 
 ### Sub-Mode Quick Guide
 
-- **`idea_spark` (`mode`, fixed per room — open a new room to switch)**:
-  - **`open_discussion`** *(API default — NEVER use for new ideation)*: You **already have 1 concrete idea/draft** and want independent red-team review, rebuttal, re-review, and a formal terminal `GateDecision`.
-  - **`breadth_exploration`**: You have an **open problem without a locked route** and want **multiple orthogonal mechanisms** clustered by mechanism and triaged into 3 tiers (`IdeaPortfolio` + `IdeaCard`s, no code/experiments).
-  - **`deep_exploration`**: You have **1 problem axis or 1 chosen direction** (e.g. a Tier-1 `IdeaCard` from `breadth_exploration`) and want **ONE audited `ResearchProposal`** (`GapFinder` → `Innovator` → `Reviewer`/audit → `ProposalWriter` → `ProposalAuditor`, no experiments).
-  - *Ambiguous ideation?* Ask briefly, or chain rooms: `breadth_exploration` → pick 1 Tier-1 `IdeaCard` → open a new `deep_exploration` (or `open_discussion`) room.
+- **`idea_spark` (`mode`, fixed per room — open a new room to switch; role-stratified reasoning `low/medium` → `medium/high` → `xhigh`)**:
+  - **`open_discussion`** *(API default — NEVER use for new ideation)*: You **already have 1 concrete idea/draft** and want independent red-team review (`high`), non-bloating rebuttal (`impossibility`/`regime`/`parameter` triage), re-review (`xhigh`), and a formal terminal `GateDecision`.
+  - **`breadth_exploration`**: You have an **open problem without a locked route** and want **concise math-free orthogonal `IdeaCard`s** (Core 4 ≤ 500 words, 0 display equations, Naive-Baseline 3-Branch Audit; Track B `medium` + Track A/screening `high`, neutralized single-pass screening + swap-consistent `A↔B` bottom-50% discard) organized into a slim 3-tier `IdeaPortfolio` (no code/experiments).
+  - **`deep_exploration`**: You have **1 problem axis or 1 locked Stage-1 `IdeaCard`** (e.g. from `breadth_exploration`) and want **ONE fixed-mechanism audited `ResearchProposal`** (`GapFinder` age-banded lineage → `Innovator` → `Reviewer`/audit → `ProposalWriter` [`xhigh`] → 4-pillar `ProposalAuditor` [`xhigh`], no experiments).
+  - *Ambiguous ideation?* Ask briefly, or chain rooms: `breadth_exploration` → lock 1 Tier-1 `IdeaCard` → open a new `deep_exploration` (or `open_discussion`) room.
 - **`ponder_forge` (`effort`)**: **`max`** *(default)* for high-stakes/ambiguous/controversial problems needing multi-axis corroboration, disproof waves, `local_verifier`, and full `final_verifier` re-derivation; **`high`** when budget/latency is tighter and sub-questions decompose cleanly with lower verification risk.
 - **`gestalt_work` (`worker_count`)**: **`2`** *(default)* for typical cooperative builds/reproductions; **`4`** (`{"worker_count": 4}`) when work splits cleanly into 4+ loosely coupled modules/tracks.
 

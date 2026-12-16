@@ -223,6 +223,48 @@ def test_file_delivery_batch_retry_and_project_binding(temp_idea_spark_db, tmp_p
     assert "different Delphi project" in _read_stdout_json(capsys)["deliveries"][0]["error"]
 
 
+def test_ideacard_collect_attaches_advisory_bloat_metrics_without_rejecting(temp_idea_spark_db, capsys):
+    from idea_spark.tools import idea_spark_artifact_read, idea_spark_room_create
+
+    room = json.loads(idea_spark_room_create({"title": "Bloat telemetry", "topic": "Parsimony"}))["room_id"]
+
+    def prepare_and_collect(agent_id, artifact_type, body):
+        assert cli.main([
+            "files", "prepare", "--room-id", room, "--agent-id", agent_id,
+            "--type", artifact_type, "--title", agent_id, "--round-id", "r1", "--phase", "ideate",
+        ]) == 0
+        prep = _read_stdout_json(capsys)
+        Path(prep["file_path"]).write_text(body, encoding="utf-8")
+        assert cli.main(["files", "collect", prep["receipt_path"]]) == 0
+        return _read_stdout_json(capsys)["deliveries"][0]
+
+    clean = prepare_and_collect("ideator-clean", "IdeaCard", "# Clean Card\nOne plain-language mechanism.")
+    assert clean["success"] is True
+    assert clean["bloat_metrics"]["display_equation_count"] == 0
+    assert clean["bloat_metrics"]["warnings"] == []
+
+    bloated_body = "# Bloated Card\n" + ("word " * 800) + "\n$$\nL = a + b\n$$\nInline $x_1$ and $x_2$.\n"
+    bloated = prepare_and_collect("ideator-bloated", "IdeaCard", bloated_body)
+    assert bloated["success"] is True
+    assert bloated["bloat_metrics"]["display_equation_count"] == 1
+    assert bloated["bloat_metrics"]["inline_math_count"] == 2
+    assert set(bloated["bloat_metrics"]["warnings"]) == {
+        "stage1_display_equations_detected",
+        "stage1_ideacard_word_count_high",
+    }
+
+    review = prepare_and_collect("reviewer-a", "MetaReview", "# Review\n$$\nx = 1\n$$\n")
+    assert review["success"] is True
+    assert "bloat_metrics" not in review
+
+    stored = {
+        a["artifact_id"]: a
+        for a in json.loads(idea_spark_artifact_read({"room_id": room}))["artifacts"]
+    }
+    assert stored[bloated["artifact_id"]]["content"]["bloat_metrics"] == bloated["bloat_metrics"]
+    assert "bloat_metrics" not in stored[review["artifact_id"]]["content"]
+
+
 @pytest.mark.parametrize(("mode", "final_type"), [
     ("deep_exploration", "ResearchProposal"), ("breadth_exploration", "IdeaPortfolio"),
 ])

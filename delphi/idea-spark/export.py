@@ -80,6 +80,15 @@ def _render_artifact_lines(artifacts: list[dict[str, Any]]) -> list[str]:
         )
         if artifact.get("file_path"):
             lines.append(f"  File: `{artifact['file_path']}`")
+        content = artifact.get("content")
+        metrics = content.get("bloat_metrics") if isinstance(content, dict) else None
+        if artifact.get("artifact_type") == "IdeaCard" and isinstance(metrics, dict) and metrics.get("warnings"):
+            lines.append(
+                f"  Bloat telemetry: words={metrics.get('word_count', 0)}, "
+                f"display_eqs={metrics.get('display_equation_count', 0)}, "
+                f"inline_math={metrics.get('inline_math_count', 0)}, "
+                f"warnings={','.join(metrics['warnings'])}"
+            )
     return lines
 
 

@@ -1,6 +1,6 @@
 # Idea-Spark
 
-Shared SQLite ledger, typed artifacts, checkpoints, and complete-file handovers for research ideation and review via `ka_delphi`. Native host tools execute assignments; the parent owns scientific decisions. See [../HOSTS.md](../HOSTS.md).
+Shared SQLite ledger, typed artifacts, checkpoints, advisory Stage-1 bloat telemetry, and complete-file handovers for research ideation and review via `ka_delphi`. Native host tools execute assignments; the parent owns scientific decisions. See [../HOSTS.md](../HOSTS.md).
 
 ## 1. Workflow Modes & Selection Rules
 
@@ -8,15 +8,26 @@ Shared SQLite ledger, typed artifacts, checkpoints, and complete-file handovers 
 
 | Mode | Choose When (Input & Goal) | Do NOT Choose When | Deliverable |
 | --- | --- | --- | --- |
-| `open_discussion` *(API default if omitted)* | You **already have ONE concrete idea or draft proposal** and want independent red-team review (`PriorArtBreaker`, `FeasibilityBreaker`, `SkepticalAC`, `ExperimentPlanner`), rebuttal, re-review, and a formal terminal verdict (`accepted` / `rejected` / `needs_more_evidence`). | You only have a research problem/topic and need to invent new directions or build a method from scratch. | Audited review/rebuttal ledger + parent-recorded `GateDecision`. |
-| `breadth_exploration` | You have a **research problem or open design space** (no committed single route yet) and want to **diverge across multiple orthogonal mechanisms**, cluster them by mechanism, filter with low false-reject risk (`Tier 1/2/3`), and compare candidates before committing. | You already committed to one mechanism and want one complete paper-ready method proposal; or you want code/experiments executed. | Mechanism-clustered `IdeaPortfolio` (`Tier 1` selected / `Tier 2` uncertain / `Tier 3` eliminated + `Distilled Lessons`) + separate `IdeaCard` files (NO code/experiments). |
-| `deep_exploration` | You have a **problem axis** (or **one chosen direction** from `breadth_exploration`) and want to **drill deep into ONE sourced mechanism `C<n>`** (`GapFinder` → `Innovator` → `Reviewer`/audit → `ProposalWriter` → 4-pillar `ProposalAuditor`) into a concrete, self-contained proposal. | You want to survey/compare multiple competing directions first (use `breadth_exploration`), or merely review/gate an already-written idea (use `open_discussion`). | One audited `ResearchProposal` (NO code/experiments). |
+| `open_discussion` *(API default if omitted)* | You **already have ONE concrete idea or draft proposal** and want independent red-team review (`PriorArtBreaker`, `FeasibilityBreaker`, `SkepticalAC`, `ExperimentPlanner`), non-bloating rebuttal, re-review, and a formal terminal verdict (`accepted` / `rejected` / `needs_more_evidence`). | You only have a research problem/topic and need to invent new directions or build a method from scratch. | Audited review/rebuttal ledger + parent-recorded `GateDecision`. |
+| `breadth_exploration` | You have a **research problem or open design space** (no committed single route yet) and want **concise math-free orthogonal `IdeaCard`s** via low-anchoring dual-track ideation (Track A subtractive lineage + Track B blind/cross-domain leap), neutralized screening + swap-consistent pairwise bottom-50% discard, and 3-tier triage before committing. | You already committed to one mechanism and want one complete paper-ready method proposal; or you want code/experiments executed. | Slim mechanism-clustered `IdeaPortfolio` (`Tier 1` selected / `Tier 2` uncertain / `Tier 3` eliminated + `Distilled Lessons`) + concise Stage-1 `IdeaCard` files (NO code/experiments). |
+| `deep_exploration` | You have a **problem axis** (or **one locked Stage-1 `IdeaCard`** from `breadth_exploration`) and want to **drill deep into ONE sourced mechanism `C<n>`** (`GapFinder` age-banded lineage → `Innovator` → `Reviewer`/audit → fixed-mechanism `ProposalWriter` → 4-pillar `ProposalAuditor`) into a concrete, self-contained proposal. | You want to survey/compare multiple competing directions first (use `breadth_exploration`), or merely review/gate an already-written idea (use `open_discussion`). | One audited fixed-mechanism `ResearchProposal` (NO code/experiments). |
 
 **Decision order & chaining**:
 1. Existing concrete idea to stress-test / rebut / accept-or-reject → **`open_discussion`**.
 2. Open problem needing multiple distinct directions to compare → **`breadth_exploration`**.
 3. Problem axis (or one chosen direction) needing one deep, audited methodological proposal → **`deep_exploration`**.
-4. **Ambiguous ideation request** (no existing idea given, unclear whether user wants breadth vs. one deep proposal): ask briefly before opening, or chain explicitly across rooms: **`breadth_exploration` → pick 1 `Tier 1` `IdeaCard` → new room in `deep_exploration` (or `open_discussion`)**.
+4. **Ambiguous ideation request** (no existing idea given, unclear whether user wants breadth vs. one deep proposal): ask briefly before opening, or chain explicitly across rooms: **`breadth_exploration` → lock 1 `Tier 1` `IdeaCard` → new room in `deep_exploration` (or `open_discussion`)**.
+
+## 1.5 Stage Decoupling, Anti-Bloat Discipline & Role-Stratified Reasoning
+
+- **Stage-1 `IdeaCard` vs. Stage-2 `ResearchProposal`**:
+  - Stage-1 `IdeaCard`s stay **concise and math-free** (Core 4 sections ≤ 450–500 words, 0 display equations, ONE core mechanism, Naive-Baseline 3-Branch Audit, 1-variable falsification MVE, `signature_terms[]` + cross-community `alias_terms[]`). `files collect` surfaces advisory `bloat_metrics` (`word_count`, `display_equation_count`, `warnings`) without hard-rejecting receipts.
+  - Stage-2 `ResearchProposal` freezes the locked core mechanism and resource ceiling, uses equations/pseudocode ONLY where removing central ambiguity, tracks `Additions Relative to Original IdeaCard`, and bans additive math patches for `regime` edge cases (`impossibility` blocks; `parameter` never blocks; broken core mechanisms regenerate fresh via `structural_requirement`).
+- **Role-stratified reasoning tiers** *(do NOT run every role at one reasoning level)*:
+  - `Reader` / `PortfolioWriter`: **`low`–`medium`**
+  - Stage-1 ideation (`BreadthIdeator` / `Innovator`): **Track B `medium`** (high-entropy blind/cross-domain leap) + **Track A `high`** (subtractive lineage & Naive-Baseline audit)
+  - `GapFinder` / `BreadthReviewer` / Stage-1 `Reviewer` / `r1` review: **`high`** *(lightweight breadth screening may use `medium`)*
+  - Stage-2 deep-dive & terminal audits (`ProposalWriter`, `ProposalAuditor`, `ObjectionValidator`, `FeedbackAuditor`, `r3`/`r4` gates): **`xhigh`** *(degrade to `high` if unsupported by model/host)*
 
 ## 2. Native Usage & File Delivery Contract
 

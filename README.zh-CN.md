@@ -32,7 +32,7 @@
 
 - **有界研究循环（`research-cycle`）**：显式启动的 Actor–Critic–Executor 迭代实验循环，支持受保护原范围 `incumbent` 与 `diagnostic_lead` 分离、跨轮自动重建 `ledger.md`、只读 Git 变更摘要、防问题越改越小护栏（按需冻结目标契约、pivot/supplement 上限、跨循环负结果召回）以及确定性 `meta_review_notice` 防探索坍塌告警。
 - **Delphi 多智能体协作工作流（`ka_delphi`）**：基于文件交付与宿主原生子智能体的三大协作工作流：
-  - **Idea-Spark**：支持 `breadth_exploration`（互斥机制聚类 3 层 `IdeaPortfolio`、两阶段 Dense Rank、反扎堆派发）、`deep_exploration`（经 4 支柱与 `idea_mismatch` 归因对齐审计的单一 `ResearchProposal`）与 `open_discussion`（红队评审/反驳账本与 `GateDecision`）；遵循低漏杀单边验证（`False Reject > Missed Reject`），严格限定纯 ideation，不编造实验数据。
+  - **Idea-Spark**：采用 **Stage-1/Stage-2 解耦、反过度工程化/反硬凑数学堆叠** 与 **按认知角色分层推理**（`Reader`/`PortfolioWriter` 用 `low`–`medium`，Track B 盲抽发散用 `medium` + Track A 减法谱系/速筛用 `high`，Stage-2 深挖蓝图与终审门控用 `xhigh`）并附带非阻断式 `IdeaCard` 膨胀遥测：支持 `breadth_exploration`（低锚定双轨发散生成 ≤500 词无公式 `IdeaCard`、去光环单轮速筛 + 交换一致 `A↔B` 淘汰后 50%、精简 3 层 `IdeaPortfolio`）、`deep_exploration`（分代方法谱系树 `GapFinder` → 锁定单核机制 → 4 支柱反膨胀审计的固定机制 `ResearchProposal`）与 `open_discussion`（红队评审、非膨胀反驳与 `GateDecision`）；严格纯 ideation，不编造实验数据。
   - **Ponder-Forge**：面向数学、系统设计、复杂分析与编码难题，提供任务分解、独立取证、对抗评审/反证（默认 `effort="max"`，可选 `"high"`）、冲突仲裁与 `final_verifier` 终审复推。
   - **Gestalt-Work**：面向可并行拆分的复现与研发构建（`worker_count=2` 或 `4`），支持多 worker 动态认领任务并发布不可变早期阶段快照供父节点整合。
 - **托管实验与证据安全（`ka_experiment`、`ka_evidence`、`ka_research_status`）**：持久化的运行身份、环境/配置/种子/指标/产物追踪、超时与进程树清理、外部结果 `external_unverified` 溯源导入，严格区分进程退出状态与科学有效性。
@@ -131,8 +131,8 @@ bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
 | **持续迭代跑实验**（有界轮次、托管运行、最优候选保护与防局部停滞） | `research-cycle` | Pi `/research start ...` 或 AGY `ka_research_cycle`（冻结 `contract` 仅在用户明确要求时开启） | 受保护 `incumbent`、跨轮 `ledger.md`、运行收据、`report.md` |
 | **单次托管实验或证据检查**（下一步动作已非常明确） | `kvasir-agent` | `ka_experiment`（`run`/`stop`）、`ka_evidence`（`check`/`import`）、`ka_research_status` | 运行记录、检查报告或 `external_unverified` 导入 |
 | **手里已有 1 个具体 Idea / 草案** → 需要红队审稿、反驳、复审与正式采纳/拒稿结论 | `delphi-idea-spark` | `mode="open_discussion"` *(API 默认值，**严禁用于从零构思新方向**)* | 审计后的评审/反驳账本 + 终端 `GateDecision` |
-| **只有研究问题、路线未定** → 需要先发散并横向对比多条正交机制再决定押哪条 | `delphi-idea-spark` | `mode="breadth_exploration"` *(纯 ideation，不写代码/不跑实验)* | 按机制聚类的 3 层 `IdeaPortfolio` + 独立 `IdeaCard` |
-| **已有单个痛点轴或 1 条选定方向** → 需要纵深打透为一份完整方法论方案 | `delphi-idea-spark` | `mode="deep_exploration"` *(不跑实验)* | 经 4 支柱审计的单一 `ResearchProposal` |
+| **只有研究问题、路线未定** → 需要先发散并横向对比多条正交机制再决定押哪条 | `delphi-idea-spark` | `mode="breadth_exploration"` *(纯 ideation；Track B `medium` + Track A/速筛 `high`)* | 精简 3 层 `IdeaPortfolio` + 无公式 `IdeaCard` |
+| **已有单个痛点轴或 1 条选定方向** → 需要纵深打透为一份完整方法论方案 | `delphi-idea-spark` | `mode="deep_exploration"` *(不跑实验；Stage-2 与终审 `xhigh`)* | 固定机制的 4 支柱审计 `ResearchProposal` |
 | **攻克 1 个复杂难题**（数学/设计/分析/编码），需要分解、独立论证、冲突仲裁与终审复推 | `delphi-ponder-forge` | `effort="max"` *(默认，高风险/需反证波次)* 或 `"high"` *(预算更紧)* | 经 `final_verifier` 验证的完整答案 |
 | **可并行拆分的复现/研发构建**，需要多 worker 动态认领任务并共享早期阶段快照 | `delphi-gestalt-work` | `worker_count=2` *(默认)* 或 `4` *(可干净拆成 4+ 低耦合模块时)* | 父节点整合后的最终交付物 + 不可变发布快照 |
 | **文献 / 基准 / 模型调研**（先做 2×2 正交调研再去读 baseline 代码） | `research-search` | 只读 `alphaxiv`、`paperswithcode`、`huggingface` MCP | 带溯源的论文、代码、榜单与去风险分析 |
@@ -182,5 +182,5 @@ Kvasir-agent/
 研究循环护栏与 Delphi 工作流参考以下研究工作（不含其模型训练与独立编排框架）：
 
 - **有界研究循环与防坍塌机制**：[MIRA](https://arxiv.org/abs/2610.02525)、[Auto-claude-code-research-in-sleep (ARIS)](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep)、[Agent4Sci](https://arxiv.org/abs/2610.28763)、[AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3)
-- **想法管理与单边验证**：[OSVerify](https://arxiv.org/abs/2610.18089)、[AIM (Agentic Idea Management)](https://arxiv.org/abs/2609.38445)
+- **想法管理、研究品味、反膨胀与单边验证**：[OSVerify](https://arxiv.org/abs/2610.18089)、[AIM](https://arxiv.org/abs/2609.38445)、[ResearchStudio-Idea](https://github.com/microsoft/ResearchStudio)、[IdeaScientist](https://github.com/jiarui-liu/IdeaScientist)、[InsightPro](https://github.com/Einsia/InsightPro)、[BVSR](https://github.com/zou-group/BVSR)、[TasteGap](https://github.com/ziyuuc/TasteGap)、[Old Ideas, Novel Problems](https://github.com/allenai/novelty-eval)、[Second Opinions or Echoes](https://github.com/yuxiangwei0808/llm-review-panels)
 - **自主研究生态参考**：[autoresearch](https://github.com/karpathy/autoresearch)、[EvoScientist](https://github.com/EvoScientist/EvoScientist)、[ai-researcher](https://github.com/hkuds/ai-researcher)、[AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2)、[AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory)、[ml-intern](https://github.com/huggingface/ml-intern)
