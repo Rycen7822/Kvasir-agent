@@ -38,6 +38,7 @@
     "README.md",
     "README.zh-CN.md",
     "!**/__pycache__/**",
+    "!**/.venv/**",
     "!**/tests/**",
     "!**/worknotes/**",
     "!delphi/tmp/**",

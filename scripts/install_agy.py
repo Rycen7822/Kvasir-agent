@@ -19,7 +19,11 @@ AGY_ONLY_SKILLS_SRC = AGY_ROOT / "skills"
 REF_SRC = AGY_ROOT / "references" / "AGY_HOSTS.md"
 
 # Shared skills packaged directly from root skills/ (single source of truth).
-SHARED_SKILL_NAMES = ("kvasir-agent", "research-search", "docling", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work")
+SHARED_SKILL_NAMES = ("kvasir-agent", "research-search", "docling", "paper-draw", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work")
+# Self-contained skills whose scripts/references/assets are installed strictly inside their own skill subdirectory.
+SELF_CONTAINED_SKILL_PAYLOADS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "paper-draw": (("scripts", "references", "assets", "env_template"), ("NOTICE",)),
+}
 # Only skills whose workflow differs from Pi live under antigravity/skills/.
 AGY_SPECIFIC_SKILL_NAMES = ("research-cycle",)
 EXPECTED_TOOLS = {"ka_research_status", "ka_experiment", "ka_evidence", "ka_delphi", "ka_research_cycle"}
@@ -27,18 +31,41 @@ PLACEHOLDER = "{{KVASIR_SOURCE_ROOT}}"
 REMOTE_AUTH_ENV = (("huggingface", "HF_TOKEN"), ("alphaxiv", "ALPHAXIV_API_KEY"))
 
 
-def _atomic_write(target: Path, content: str, mode: int = 0o644) -> None:
+def _atomic_write_bytes(target: Path, data: bytes, mode: int = 0o644) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
         os.chmod(tmp, mode)
         os.replace(tmp, target)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _atomic_write(target: Path, content: str, mode: int = 0o644) -> None:
+    _atomic_write_bytes(target, content.encode("utf-8"), mode)
+
+
+def _sync_skill_payload(src_skill_dir: Path, dst_skill_dir: Path, subdirs: tuple[str, ...], extra_files: tuple[str, ...]) -> None:
+    """Copy self-contained skill files into dst_skill_dir without deleting local .venv or user assets."""
+    for rel_file in extra_files:
+        src = src_skill_dir / rel_file
+        if src.is_file():
+            mode = 0o755 if os.access(src, os.X_OK) else 0o644
+            _atomic_write_bytes(dst_skill_dir / rel_file, src.read_bytes(), mode)
+    for subdir in subdirs:
+        root = src_skill_dir / subdir
+        if not root.is_dir():
+            continue
+        for src in sorted(root.rglob("*")):
+            if not src.is_file() or "__pycache__" in src.parts or ".venv" in src.parts or src.suffix in {".pyc", ".pyo"}:
+                continue
+            rel = src.relative_to(src_skill_dir)
+            mode = 0o755 if os.access(src, os.X_OK) else 0o644
+            _atomic_write_bytes(dst_skill_dir / rel, src.read_bytes(), mode)
 
 
 def _check_python(python_bin: str) -> None:
@@ -112,7 +139,16 @@ def _render_template(path: Path, source_root: Path) -> str:
     return rendered
 
 
-def _agy_binding_block(skill_name: str, source_root: Path) -> str:
+def _agy_binding_block(skill_name: str, source_root: Path, target_skill_dir: Path | None = None) -> str:
+    if skill_name == "paper-draw":
+        skill_dir = target_skill_dir or (source_root / "skills" / "paper-draw")
+        return (
+            "> **Antigravity (AGY) Host Binding**: Manual-only (`/paper-draw`). Run skill-local scripts strictly from "
+            f"`{skill_dir}/scripts/` via `run_command` (bootstrap `{skill_dir}/.venv` with `setup_env.sh`; never "
+            "install globally). Dispatch Helpers/Planners/Artists via `invoke_subagent` (`TypeName=\"self\"`), "
+            "Proofreaders via read-only `invoke_subagent`, continue turns with `send_message`, inspect 3x PNGs "
+            "via `read_file`, and use `image-generator` for optional small white-background illustrations."
+        )
     if skill_name == "docling":
         skill_dir = source_root / "skills" / "docling"
         return (
@@ -154,9 +190,12 @@ def _agy_binding_block(skill_name: str, source_root: Path) -> str:
     )
 
 
-def _adapt_shared_skill(skill_name: str, src_path: Path, source_root: Path) -> str:
+def _adapt_shared_skill(
+    skill_name: str, src_path: Path, source_root: Path, target_skill_dir: Path | None = None
+) -> str:
     """Package a shared root skills/<name>/SKILL.md for Antigravity without duplicating it in git."""
     text = src_path.read_text(encoding="utf-8")
+    self_contained = skill_name in SELF_CONTAINED_SKILL_PAYLOADS
 
     def _rewrite_link(match: re.Match[str]) -> str:
         label, target = match.group(1), match.group(2)
@@ -167,14 +206,17 @@ def _adapt_shared_skill(skill_name: str, src_path: Path, source_root: Path) -> s
         resolved = (src_path.parent / target).resolve()
         if not resolved.exists() or not resolved.is_relative_to(source_root):
             raise SystemExit(f"Shared skill {src_path} links to missing or external target: {target}")
+        if self_contained and resolved.is_relative_to(src_path.parent.resolve()):
+            return match.group(0)
         return f"[{label}](file://{resolved})"
 
+    skill_dir_value = str(target_skill_dir) if (self_contained and target_skill_dir is not None) else str(src_path.parent.resolve())
     text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _rewrite_link, text).replace(
         "`delphi/gestalt-work/README.md`",
         f"[gestalt-work/README.md](file://{source_root / 'delphi/gestalt-work/README.md'})",
-    ).replace("<SKILL_DIR>", str(src_path.parent.resolve()))
+    ).replace("<SKILL_DIR>", skill_dir_value)
 
-    binding = _agy_binding_block(skill_name, source_root)
+    binding = _agy_binding_block(skill_name, source_root, target_skill_dir=target_skill_dir)
     out: list[str] = []
     inserted = False
     in_frontmatter = False
@@ -192,13 +234,15 @@ def _adapt_shared_skill(skill_name: str, src_path: Path, source_root: Path) -> s
     return "\n".join(out).rstrip() + "\n"
 
 
-def _collect_packaged_skills(source_root: Path) -> list[tuple[str, str, str]]:
+def _collect_packaged_skills(source_root: Path, skills_target_root: Path | None = None) -> list[tuple[str, str, str]]:
     packaged: list[tuple[str, str, str]] = []
     for name in SHARED_SKILL_NAMES:
         src = SHARED_SKILLS_SRC / name / "SKILL.md"
         if not src.is_file():
             raise SystemExit(f"Missing shared skill source: {src}")
-        packaged.append((name, "packaged_from_root_skills", _adapt_shared_skill(name, src, source_root)))
+        target_skill_dir = (skills_target_root / "skills" / name) if skills_target_root is not None else None
+        kind = "self_contained_skill_bundle" if name in SELF_CONTAINED_SKILL_PAYLOADS else "packaged_from_root_skills"
+        packaged.append((name, kind, _adapt_shared_skill(name, src, source_root, target_skill_dir=target_skill_dir)))
     for name in AGY_SPECIFIC_SKILL_NAMES:
         src = AGY_ONLY_SKILLS_SRC / name / "SKILL.md"
         if not src.is_file():
@@ -274,7 +318,6 @@ def main(argv: list[str] | None = None) -> int:
     source_root = SOURCE_ROOT.resolve()
     plugin_dir = Path(args.plugin_dir).expanduser().resolve()
     mcp_config_path = plugin_dir / "mcp_config.json"
-    packaged_skills = _collect_packaged_skills(source_root)
 
     if args.project:
         skills_target_root, skills_scope = Path(args.project).resolve() / ".agents", "project"
@@ -282,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
         skills_target_root, skills_scope = plugin_dir, "global_plugin"
     else:
         skills_target_root, skills_scope = None, "none"
+
+    packaged_skills = _collect_packaged_skills(source_root, skills_target_root)
 
     mcp_config, auth_configured = _build_mcp_config(
         python_bin=args.python_bin,
@@ -327,7 +372,11 @@ def main(argv: list[str] | None = None) -> int:
     if skills_target_root is not None:
         _atomic_write(skills_target_root / "references" / "AGY_HOSTS.md", _render_template(REF_SRC, source_root), 0o644)
         for name, _, rendered in packaged_skills:
-            _atomic_write(skills_target_root / "skills" / name / "SKILL.md", rendered, 0o644)
+            dst_skill_dir = skills_target_root / "skills" / name
+            if name in SELF_CONTAINED_SKILL_PAYLOADS:
+                subdirs, extra_files = SELF_CONTAINED_SKILL_PAYLOADS[name]
+                _sync_skill_payload(SHARED_SKILLS_SRC / name, dst_skill_dir, subdirs, extra_files)
+            _atomic_write(dst_skill_dir / "SKILL.md", rendered, 0o644)
 
     summary["tools"] = _smoke_check(args.python_bin, plugin_dir, source_root)
     if docling_env is not None:

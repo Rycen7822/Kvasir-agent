@@ -19,7 +19,8 @@ def test_active_skills_and_manual_is_outside_discovery():
     skill_root = manifest["pi"]["skills"][0]
     active = sorted((ROOT / skill_root).rglob("SKILL.md"))
     assert {path.parent.name for path in active} == {
-        "kvasir-agent", "research-cycle", "research-search", "docling", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work"}
+        "kvasir-agent", "research-cycle", "research-search", "docling", "paper-draw", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work"}
+    assert "disable-model-invocation: true" in (ROOT / skill_root / "paper-draw" / "SKILL.md").read_text()
     manual = ROOT / "manual/init/SKILL.md"
     assert manual.is_file() and not manual.is_relative_to(ROOT / skill_root)
     surface = json.dumps(manifest) + "".join(path.read_text() for path in active) + json.dumps(tools_list_payload())

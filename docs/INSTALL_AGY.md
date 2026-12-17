@@ -14,6 +14,7 @@ Antigravity support ships two parts from `antigravity/`:
      - `skills/kvasir-agent/SKILL.md` — managed experiments and evidence checks.
      - `skills/research-search/SKILL.md` — read-only literature search across alphaXiv, Papers with Code, and Hugging Face MCP servers.
      - `skills/docling/SKILL.md` — academic paper PDF & document reader in an isolated `uv` environment (`bash skills/docling/scripts/setup_env.sh` on demand).
+     - `skills/paper-draw/` *(manual-only `/paper-draw`, `disable-model-invocation: true`)* — self-contained multi-artist workflow for LaTeX paper figures & tables; all deterministic scripts (`scripts/`), guides (`references/`), and fonts/reference pool (`assets/`) are installed strictly inside `<project>/.agents/skills/paper-draw/` (never globally). Bootstrap its local venv on demand via `bash <project>/.agents/skills/paper-draw/scripts/setup_env.sh`.
      - `skills/delphi-idea-spark/SKILL.md`, `skills/delphi-ponder-forge/SKILL.md`, `skills/delphi-gestalt-work/SKILL.md` — Delphi workflows bound to Antigravity `call_mcp_tool`, `invoke_subagent`, `define_subagent`, `send_message`, reactive wakeup, and `manage_subagents`.
    - **AGY-specific skill (`antigravity/skills/`)**:
      - `skills/research-cycle/SKILL.md` — bounded sequential research cycle mapped to `ka_research_cycle` + fresh `research`/`self` subagents (differs from Pi's `/research` slash commands + `ka_research_step`).
@@ -40,7 +41,7 @@ Follow these exact steps when a user asks you to install or update Kvasir-agent 
    ```
 3. **Determine target scope and optional credentials**:
    - **Default (recommended, project-scoped skills)**: use the user's active research project absolute path as `<ABS_PROJECT>`. Skills are written to `<ABS_PROJECT>/.agents/skills/` and `<ABS_PROJECT>/.agents/references/AGY_HOSTS.md` without touching unrelated skills.
-   - **Global skills (optional)**: pass `--global-skills` instead of `<ABS_PROJECT>` if the user wants all 7 Kvasir skills enabled globally inside `~/.gemini/config/plugins/kvasir-agent/`.
+   - **Global skills (optional)**: pass `--global-skills` instead of `<ABS_PROJECT>` if the user wants all 8 Kvasir skills enabled globally inside `~/.gemini/config/plugins/kvasir-agent/`.
    - **Plugin-only update (optional)**: pass `--plugin-only` to refresh only the MCP plugin bundle.
    - **Optional auth tokens**: if the user provides `ALPHAXIV_API_KEY` or `HF_TOKEN` in the environment, `install_agy.sh` writes `Authorization: Bearer ...` into `mcp_config.json` (mode `0600`). Re-running the installer automatically preserves existing `headers` in `mcp_config.json`. Never invent, log, or commit tokens.
    - **Offline / minimal MCP (optional)**: pass `--skip-alphaxiv` or `--no-remote-mcp` if requested.
@@ -134,7 +135,7 @@ git pull
 bash scripts/install_agy.sh /absolute/existing/research-project
 ```
 
-Re-running updates `plugin.json`, `bin/{kvasir_mcp.py,cycle_store.py}`, and the 7 Kvasir skills + `AGY_HOSTS.md` while preserving existing `headers` in `mcp_config.json`, unrelated `.agents/skills/*`, and existing `<project>/Kvasir-agent/` or `<project>/.kvasir/` data.
+Re-running updates `plugin.json`, `bin/{kvasir_mcp.py,cycle_store.py}`, and the 8 Kvasir skills + `AGY_HOSTS.md` while preserving existing `headers` in `mcp_config.json`, unrelated `.agents/skills/*`, local `paper-draw/.venv` & custom pool PNGs, and existing `<project>/Kvasir-agent/` or `<project>/.kvasir/` data.
 
 ## Explicit Project Initialization
 
@@ -149,5 +150,5 @@ Delphi workflows (`ka_delphi`) can open their own separate ledger under `<projec
 ## Uninstalling
 
 1. Remove or disable the plugin in Antigravity Customizations (`customization://kvasir-agent`), or remove `~/.gemini/config/plugins/kvasir-agent`.
-2. If you used project-local skills, remove `<project>/.agents/references/AGY_HOSTS.md` and the 7 Kvasir skill folders under `<project>/.agents/skills/` (`kvasir-agent`, `research-cycle`, `research-search`, `docling`, `delphi-idea-spark`, `delphi-ponder-forge`, `delphi-gestalt-work`).
+2. If you used project-local skills, remove `<project>/.agents/references/AGY_HOSTS.md` and the 8 Kvasir skill folders under `<project>/.agents/skills/` (`kvasir-agent`, `research-cycle`, `research-search`, `docling`, `paper-draw`, `delphi-idea-spark`, `delphi-ponder-forge`, `delphi-gestalt-work`).
 3. Existing `<project>/Kvasir-agent/` and `<project>/.kvasir/` research data are left intact.

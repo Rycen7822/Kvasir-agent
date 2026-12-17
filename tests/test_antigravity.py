@@ -18,6 +18,7 @@ EXPECTED_AGY_SKILLS = {
     "research-cycle",
     "research-search",
     "docling",
+    "paper-draw",
     "delphi-idea-spark",
     "delphi-ponder-forge",
     "delphi-gestalt-work",
@@ -44,11 +45,11 @@ ALLOWED_PLUGIN_KEYS = {
 
 
 def test_antigravity_templates_have_no_personal_paths_or_secrets():
-    files = list(AGY_ROOT.rglob("*")) + list((ROOT / "skills" / "docling").rglob("*")) + [
+    files = list(AGY_ROOT.rglob("*")) + list((ROOT / "skills" / "docling").rglob("*")) + list((ROOT / "skills" / "paper-draw").rglob("*")) + [
         ROOT / "scripts" / "install_agy.py", INSTALL_SH, ROOT / "docs" / "INSTALL_AGY.md",
     ]
     for path in files:
-        if not path.is_file() or "__pycache__" in path.parts:
+        if not path.is_file() or "__pycache__" in path.parts or ".venv" in path.parts or path.suffix.lower() in {".ttf", ".otf", ".png"}:
             continue
         text = path.read_text(encoding="utf-8")
         assert "/home/" not in text, f"Hardcoded /home/ path in {path}"
@@ -133,6 +134,17 @@ def test_install_agy_project_scope_preserves_headers_and_unrelated_skills(tmp_pa
             assert "Antigravity (AGY) Host Binding" in body
             assert "<SKILL_DIR>" not in body
             assert str(ROOT / "skills" / "docling" / "scripts" / "read_paper.py") in body
+        elif md_path.parent.name == "paper-draw":
+            assert "Antigravity (AGY) Host Binding" in body
+            assert "disable-model-invocation: true" in body
+            assert "<SKILL_DIR>" not in body
+            local_skill_dir = agents_root / "skills" / "paper-draw"
+            assert str(local_skill_dir / "scripts" / "setup_env.sh") in body
+            assert str(ROOT / "skills" / "paper-draw") not in body
+            for rel in ("scripts/setup_env.sh", "scripts/studio.py", "scripts/printpage.py", "scripts/figcheck.py", "scripts/onpage.py", "scripts/sheet.py", "scripts/figkit.py", "references/organizer.md", "assets/pool/trustgen-f1.png", "env_template/requirements.txt", "NOTICE"):
+                assert (local_skill_dir / rel).is_file(), f"Missing self-contained paper-draw file: {rel}"
+            assert not (plugin_dir / "bin" / "printpage.py").exists()
+            assert not (plugin_dir / "bin" / "studio.py").exists()
         for target in re.findall(r"\]\(([^)]+)\)", body):
             if target.startswith("file://"):
                 assert Path(target.removeprefix("file://")).is_file(), f"Broken file:// link {target} in {md_path}"
@@ -151,9 +163,12 @@ def test_install_agy_project_scope_preserves_headers_and_unrelated_skills(tmp_pa
     assert direct.returncode == 0, direct.stdout + direct.stderr
     assert {t["name"] for t in json.loads(direct.stdout)["tools"]} == EXPECTED_TOOLS
 
-    # 2. Upgrade WITHOUT env tokens preserves existing headers.
+    # 2. Upgrade WITHOUT env tokens preserves existing headers and user-added paper-draw pool assets.
+    custom_ref = agents_root / "skills" / "paper-draw" / "assets" / "pool" / "custom-ref.png"
+    custom_ref.write_bytes(b"PNG-placeholder")
     upgrade = run_install("--plugin-dir", str(plugin_dir), "--json", str(project))
     assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+    assert custom_ref.read_bytes() == b"PNG-placeholder"
     upgraded_cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
     assert upgraded_cfg["mcpServers"]["alphaxiv"]["headers"] == {"Authorization": "Bearer test-alpha-token"}
     assert upgraded_cfg["mcpServers"]["huggingface"]["headers"] == {"Authorization": "Bearer test-hf-token"}

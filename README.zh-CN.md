@@ -41,7 +41,7 @@
 ```mermaid
 flowchart LR
   Host["宿主运行时<br/>Pi (原生 TS 扩展) · Antigravity (stdio MCP)"]
-  Skills["声明式 Skills (7 个)<br/>research-cycle · kvasir-agent · research-search<br/>docling · delphi-{idea-spark,ponder-forge,gestalt-work}"]
+  Skills["声明式 Skills (8 个)<br/>research-cycle · kvasir-agent · research-search · docling<br/>paper-draw (手动触发) · delphi-{idea-spark,ponder-forge,gestalt-work}"]
   MCPs["只读文献检索 MCP<br/>Hugging Face · Papers with Code · alphaXiv"]
   Engine["共享 Python 引擎<br/>有界研究循环 · 实验与证据账本 · Delphi 工作流"]
   Docling["可选独立 uv 环境<br/>Docling 论文 PDF / 公式 / 图表解析"]
@@ -110,7 +110,7 @@ python3 -m pip install -e .
 bash scripts/install_agy.sh /absolute/existing/research-project
 ```
 
-默认情况下，`install_agy.sh` 会将 MCP 插件包安装到 `~/.gemini/config/plugins/kvasir-agent/`（`mcp_config.json` 权限为 `0600`，重复更新时自动保留已配置的鉴权 `headers`），并直接从根 `skills/`（单一事实源）打包适配 6 个共享技能，连同 AGY 专属 `research-cycle` 与 `AGY_HOSTS.md` 一并安装到 `<project>/.agents/`（不影响项目内其他无关技能）。若希望技能随插件全局生效，可将项目路径替换为 `--global-skills`；若同时需要配置 Docling 独立 `uv` 环境，可附加 `--setup-docling`。
+默认情况下，`install_agy.sh` 会将 MCP 插件包安装到 `~/.gemini/config/plugins/kvasir-agent/`（`mcp_config.json` 权限为 `0600`，重复更新时自动保留已配置的鉴权 `headers`），并直接从根 `skills/`（单一事实源）打包适配 7 个共享技能（其中 `paper-draw` 为仅手动触发的自包含技能，脚本与资产仅安装到 `.agents/skills/paper-draw/` 子目录下，不安装到全局），连同 AGY 专属 `research-cycle` 与 `AGY_HOSTS.md` 一并安装到 `<project>/.agents/`（不影响项目内其他无关技能）。若希望技能随插件全局生效，可将项目路径替换为 `--global-skills`；若同时需要配置 Docling 独立 `uv` 环境，可附加 `--setup-docling`。
 
 ### 可选：配置 Docling 本地 PDF 解析环境（Pi 与 AGY 通用）
 
@@ -137,6 +137,7 @@ bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
 | **可并行拆分的复现/研发构建**，需要多 worker 动态认领任务并共享早期阶段快照 | `delphi-gestalt-work` | `worker_count=2` *(默认)* 或 `4` *(可干净拆成 4+ 低耦合模块时)* | 父节点整合后的最终交付物 + 不可变发布快照 |
 | **文献 / 基准 / 模型调研**（先做 2×2 正交调研再去读 baseline 代码） | `research-search` | 只读 `alphaxiv`、`paperswithcode`、`huggingface` MCP | 带溯源的论文、代码、榜单与去风险分析 |
 | **本地 PDF / 扫描论文 / 公式 / 图表解析** | `docling` | 独立 `uv` 环境（`read_paper.py` 快速略读或深度解析） | `paper.md`、`tables/*.csv`、`figures/*.png`、`metadata.json` |
+| **LaTeX 论文图表绘制与安装**（Figure 1、正文实验图、表格、附录） | `paper-draw` *(仅手动触发)* | 显式调用 `/paper-draw`（AGY）或 `/skill:paper-draw`（Pi）；技能内独立 `.venv` + Chrome + `tectonic`/`latexmk` | 矢量 PDF、LaTeX 表格、`display-plan.md`、已安装浮动体与 `layout.png` |
 
 *(Idea-Spark 的 `mode` 按房间锁定；从广度过渡到深度时显式开新房间串联：`breadth_exploration` → 选 1 张 Tier-1 `IdeaCard` → 新建 `deep_exploration` 或 `open_discussion` 房间。详见 [delphi/README.md](delphi/README.md) 与 [delphi/idea-spark/README.md](delphi/idea-spark/README.md)。)*
 
@@ -183,4 +184,4 @@ Kvasir-agent/
 
 - **有界研究循环与防坍塌机制**：[MIRA](https://arxiv.org/abs/2610.02525)、[Auto-claude-code-research-in-sleep (ARIS)](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep)、[Agent4Sci](https://arxiv.org/abs/2610.28763)、[AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3)
 - **想法管理、研究品味、反膨胀与单边验证**：[OSVerify](https://arxiv.org/abs/2610.18089)、[AIM](https://arxiv.org/abs/2609.38445)、[ResearchStudio-Idea](https://github.com/microsoft/ResearchStudio)、[IdeaScientist](https://github.com/jiarui-liu/IdeaScientist)、[InsightPro](https://github.com/Einsia/InsightPro)、[BVSR](https://github.com/zou-group/BVSR)、[TasteGap](https://github.com/ziyuuc/TasteGap)、[Old Ideas, Novel Problems](https://github.com/allenai/novelty-eval)、[Second Opinions or Echoes](https://github.com/yuxiangwei0808/llm-review-panels)
-- **自主研究生态参考**：[autoresearch](https://github.com/karpathy/autoresearch)、[EvoScientist](https://github.com/EvoScientist/EvoScientist)、[ai-researcher](https://github.com/hkuds/ai-researcher)、[AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2)、[AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory)、[ml-intern](https://github.com/huggingface/ml-intern)
+- **自主研究生态参考**：[autoresearch](https://github.com/karpathy/autoresearch)、[EvoScientist](https://github.com/EvoScientist/EvoScientist)、[ai-researcher](https://github.com/hkuds/ai-researcher)、[AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2)、[AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory)、[ml-intern](https://github.com/huggingface/ml-intern)、[PaperDraw](https://github.com/xzx34/PaperDraw)

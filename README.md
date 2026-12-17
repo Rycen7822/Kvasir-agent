@@ -41,7 +41,7 @@ Most autonomous research frameworks force a heavy custom agent loop, opaque stat
 ```mermaid
 flowchart LR
   Host["Host Runtime<br/>Pi (TS Extensions) · Antigravity (stdio MCP)"]
-  Skills["Declarative Skills (7)<br/>research-cycle · kvasir-agent · research-search<br/>docling · delphi-{idea-spark,ponder-forge,gestalt-work}"]
+  Skills["Declarative Skills (8)<br/>research-cycle · kvasir-agent · research-search · docling<br/>paper-draw (manual) · delphi-{idea-spark,ponder-forge,gestalt-work}"]
   MCPs["Read-Only Literature MCPs<br/>Hugging Face · Papers with Code · alphaXiv"]
   Engine["Shared Python Engine<br/>Research Cycle · Experiment &amp; Evidence Store · Delphi"]
   Docling["Optional Isolated uv Env<br/>Docling PDF / Formula / Figure Parser"]
@@ -110,7 +110,7 @@ python3 -m pip install -e .
 bash scripts/install_agy.sh /absolute/existing/research-project
 ```
 
-By default, `install_agy.sh` installs the MCP plugin bundle into `~/.gemini/config/plugins/kvasir-agent/` (mode `0600` on `mcp_config.json`, preserving existing auth headers on updates) and renders the 7 AGY skills plus `AGY_HOSTS.md` into `<project>/.agents/` directly from the single-source root `skills/`. Pass `--global-skills` instead of a project path to bundle skills inside the global plugin directory, and `--setup-docling` if you also want to bootstrap Docling's isolated `uv` environment.
+By default, `install_agy.sh` installs the MCP plugin bundle into `~/.gemini/config/plugins/kvasir-agent/` (mode `0600` on `mcp_config.json`, preserving existing auth headers on updates) and renders the 8 AGY skills (including self-contained manual-only `paper-draw` with its scripts strictly under `.agents/skills/paper-draw/scripts/`) plus `AGY_HOSTS.md` into `<project>/.agents/` directly from the single-source root `skills/`. Pass `--global-skills` instead of a project path to bundle skills inside the global plugin directory, and `--setup-docling` if you also want to bootstrap Docling's isolated `uv` environment.
 
 ### Optional: Docling Local PDF Reader Environment (Pi & AGY)
 
@@ -137,6 +137,7 @@ Defaults to `~/.cache/kvasir-agent/docling-env` (or pass `/absolute/project/.age
 | **Parallelizable reproduction / build** where peers dynamically claim tasks & share early snapshots | `delphi-gestalt-work` | `worker_count=2` *(default)* or `4` *(4+ loosely coupled tracks)* | One parent-integrated deliverable + publication snapshots |
 | **Literature / benchmark / model discovery** (2×2 orthogonal survey before reading baseline code) | `research-search` | Read-only `alphaxiv`, `paperswithcode`, `huggingface` MCPs | Cited papers, repos, benchmarks, and de-risking notes |
 | **Local PDF / scanned paper / formula / figure parsing** | `docling` | Isolated `uv` env (`read_paper.py` fast skim or deep read) | `paper.md`, `tables/*.csv`, `figures/*.png`, `metadata.json` |
+| **LaTeX paper figures & tables** (Figure 1, experiment plots, tables, appendix) | `paper-draw` *(manual-only)* | Explicit `/paper-draw` (AGY) or `/skill:paper-draw` (Pi); skill-local `.venv` + Chrome + `tectonic`/`latexmk` | Vector PDFs, LaTeX tables, `display-plan.md`, installed floats & `layout.png` |
 
 *(Idea-Spark modes are fixed per room — chain across rooms when moving from breadth to depth: `breadth_exploration` → pick 1 Tier-1 `IdeaCard` → open a new `deep_exploration` or `open_discussion` room. See [delphi/README.md](delphi/README.md) and [delphi/idea-spark/README.md](delphi/idea-spark/README.md).)*
 
@@ -183,6 +184,6 @@ The research loop, guardrails, and Delphi workflows also draw inspiration from:
 
 - **Bounded Research Loop & Anti-Collapse Discipline**: [MIRA](https://arxiv.org/abs/2610.02525), [Auto-claude-code-research-in-sleep (ARIS)](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep), [Agent4Sci](https://arxiv.org/abs/2610.28763), [The Agentic Scientist / AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3)
 - **Ideation, Research Taste, Anti-Bloat & One-Sided Verification**: [OSVerify](https://arxiv.org/abs/2610.18089), [AIM](https://arxiv.org/abs/2609.38445), [ResearchStudio-Idea](https://github.com/microsoft/ResearchStudio), [IdeaScientist](https://github.com/jiarui-liu/IdeaScientist), [InsightPro](https://github.com/Einsia/InsightPro), [BVSR](https://github.com/zou-group/BVSR), [TasteGap](https://github.com/ziyuuc/TasteGap), [Old Ideas, Novel Problems](https://github.com/allenai/novelty-eval), [Second Opinions or Echoes](https://github.com/yuxiangwei0808/llm-review-panels)
-- **Autonomous Research Ecosystem**: [autoresearch](https://github.com/karpathy/autoresearch), [EvoScientist](https://github.com/EvoScientist/EvoScientist), [ai-researcher](https://github.com/hkuds/ai-researcher), [AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2), [AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory), [ml-intern](https://github.com/huggingface/ml-intern)
+- **Autonomous Research Ecosystem**: [autoresearch](https://github.com/karpathy/autoresearch), [EvoScientist](https://github.com/EvoScientist/EvoScientist), [ai-researcher](https://github.com/hkuds/ai-researcher), [AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2), [AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory), [ml-intern](https://github.com/huggingface/ml-intern), [PaperDraw](https://github.com/xzx34/PaperDraw)
 
 *(Model-training pipelines and standalone orchestration harnesses from upstream papers are intentionally excluded.)*

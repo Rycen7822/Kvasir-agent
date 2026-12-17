@@ -1,0 +1,8 @@
+# Attribution & License Notice
+
+This skill (`paper-draw`) is adapted from [PaperDraw](https://github.com/xzx34/PaperDraw) (Apache License 2.0) into a manual-only, self-contained Agent Skill with local deterministic scripts and host-native subagent orchestration.
+
+- **Workflow, guides, and scripts**: Adapted from `xzx34/PaperDraw`, Apache License 2.0.
+- **Bundled fonts (`assets/fonts/`)**: Lexend and Roboto Serif static instances from Google Fonts, licensed under the SIL Open Font License 1.1 (`Lexend-OFL.txt`, `RobotoSerif-OFL.txt`).
+- **Default Figure 1 reference (`assets/pool/trustgen-f1.png`)**: System overview (Figure 5 of *On the Trustworthiness of Generative Foundation Models: Guideline, Assessment, and Perspective*, Y. Huang et al., arXiv:2502.14296, 2026 / Figure 1 of TrustGen, ICLR 2026), licensed under CC BY 4.0.
+- **Local Python runtime dependencies (`env_template/pyproject.toml`)**: Installed only on demand into this skill's local `.venv` via `scripts/setup_env.sh` and never vendored into the repository. Note that `PyMuPDF` is licensed under AGPL-3.0.
