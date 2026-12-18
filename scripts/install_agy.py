@@ -174,8 +174,11 @@ def _agy_binding_block(skill_name: str, source_root: Path, target_skill_dir: Pat
             f"state, run `bash {source_root}/scripts/init_project.sh /absolute/project/path`."
         )
     extra = (
-        ' Launch Gestalt workers via `TypeName="self"` or `define_subagent` with '
-        "`EnableWriteTools=true` and `EnableMCPTools=true`, passing the supplied `cli_command`."
+        ' Launch `async_collaboration` workers via `TypeName="self"` or `define_subagent` with '
+        "`EnableWriteTools=true` and `EnableMCPTools=true`, passing the supplied `cli_command`. "
+        'For `mode="hard"`, launch `run_workflow(ScriptPath=opened["workflow_script_path"], '
+        'Args=opened["workflow_args"], WaitMsBeforeAsync=0)` from the top-level conversation so the '
+        "main chat stays free for `status`/`git-status` checks, `directive`, and `set_phase`."
         if skill_name == "delphi-gestalt-work"
         else ""
     )

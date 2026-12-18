@@ -9,9 +9,10 @@ Delphi supplies discussion/research state, policies, templates, and durable file
 | Call Delphi ledger (`[DELPHI]`) | `call_mcp_tool(ServerName="kvasir-agent_core", ToolName="ka_delphi", Arguments=...)` |
 | Define custom worker role (optional) | `define_subagent(Name=..., Description=..., SystemPrompt=..., EnableWriteTools=..., EnableMCPTools=...)` |
 | Launch a worker (`[AGY]`) | `invoke_subagent(TypeName="self" \| "research" \| <custom>, Role=..., Prompt=..., Model="inherit")` |
-| Bind `host_agent_id` | Store the `conversationId` returned by `invoke_subagent` |
+| Launch Gestalt-Work `mode="hard"` fleet | `run_workflow(ScriptPath=opened["workflow_script_path"], Args=opened["workflow_args"], WaitMsBeforeAsync=0)` *(top-level conversation only)* |
+| Bind `host_agent_id` | Store the `conversationId` returned by `invoke_subagent` (or deterministic `wf:...` handles inside `hard` workflows) |
 | Serial follow-up or targeted message | `send_message(Recipient=<conversationId>, Message=...)` |
-| Wait for workers | Stop calling tools and let Antigravity reactive wakeup deliver subagent replies (**never poll in a loop**) |
+| Wait for workers | Stop calling tools and let Antigravity reactive wakeup deliver subagent or workflow completions (**never poll in a loop**) |
 | List or cancel workers | `manage_subagents(Action="list" \| "kill", ConversationIds=[...])` |
 
 ## 2. Universal Hard Rules
@@ -29,22 +30,40 @@ Delphi supplies discussion/research state, policies, templates, and durable file
 ## 3. Complete-File Worker Protocol (AGY)
 
 1. `[DELPHI]` Prepare assignment(s) (`open` → read `instruction_path` once via `read_file` → edit `input_templates` → `prepare`/`verify`).
-2. `[AGY]` Launch worker(s) with `invoke_subagent` (passing complete `instructions`, `input_paths`, `file_path`, `scratch_path`; for Gestalt-Work use `TypeName="self"` or a custom subagent with `EnableWriteTools=true`, `EnableMCPTools=true`, plus the supplied `cli_command`).
+2. `[AGY]` Launch worker(s) with `invoke_subagent` (passing complete `instructions`, `input_paths`, `file_path`, `scratch_path`; for Gestalt-Work `async_collaboration` use `TypeName="self"` or a custom subagent with `EnableWriteTools=true`, `EnableMCPTools=true`, plus the supplied `cli_command`).
    - `idea_spark` and `ponder_forge` workers need **no** Delphi ledger tool.
 3. `[DELPHI]` Immediately record confirmed launch with `host_agent_id=<conversationId>` (`action="record"` or `op="record_delivery"`).
 4. `[AGY]` End your turn (stop calling tools) to wait via Antigravity reactive wakeup; never poll in a loop.
 5. `[FILE]` On write failure, save the worker's full reply to `file_path` via `write_file`.
 6. `[DELPHI]` Collect `receipt_paths` after observed completion.
 
-## 4. CLI Fallback and Maintenance
+## 4. Gestalt-Work `mode="hard"` Hands-Off Fleet Protocol (AGY)
 
-When `ka_delphi` is unavailable (for example, inside a worker running shell commands directly), use the upstream Kvasir CLI with the explicit project state directory:
+Use `mode="hard"` (`2..8` slots, default `4`, zero LLM parent) for larger verifiable coding, reproduction, or engineering builds instead of parent-integrated `async_collaboration` (`2` or `4` workers). For weak-verification or subjective open tasks, enable `"reviewer_on_landing": true` or use `ponder_forge`.
+
+1. **Open**: Call `ka_delphi(project=..., workflow="gestalt_work", action="open", mode="hard", goal=..., request_id=..., input_path=...)` (optional config: `worker_count`, `max_total_workers`, `stagger_seconds`, `quick_retire_seconds`, `workspace_mode`, `verify_cmd`, `reviewer_on_landing`).
+2. **Top-level launch requirement**: Call `run_workflow(ScriptPath=opened["workflow_script_path"], Args=opened["workflow_args"], WaitMsBeforeAsync=0)` **strictly from the top-level host conversation** — Antigravity rejects `agent(type_name="self")` when `run_workflow` is invoked from inside a swarm worker. Immediately end your turn so the main chat stays free.
+3. **Live main-session controls while the fleet runs**:
+   - **Check progress**: `ka_delphi(action="status", run_id=...)` (returns `phase`, `generation_stats`, `open_suggestions`, `stale_claims`, `git_progress`) + `delphi/cli.py ... gestalt-work git-status`
+   - **Steer / inject directive**: `ka_delphi(action="update", ...)` with `op="directive"` (`priority`: `normal` | `urgent`; surfaced automatically in every worker's piggyback `alerts`)
+   - **Trigger graceful landing**: `ka_delphi(action="update", ...)` with `op="set_phase"`, `phase="landing"` (stops spawning new generations so in-flight slices finish and merge)
+   - **Emergency stop**: `ka_delphi(action="update", ...)` with `op="set_phase"`, `phase="stopping"`
+4. **Isolation, evidence & convergence**: The background deterministic workflow (`hard_workflow.wf` / `hard_workflow.py`) spawns each generation with `workspace="inherit"` inside its own isolated clone (`.work/gestalt-work/<run_id>/worktrees/<agent_id>`) created via `gestalt-work worktree create` and cleaned up on exit (archiving uncommitted diffs to `archives/<agent_id>.patch`). Workers obey `hard-policy.md`, deterministic placeholder-evidence gating (`SUGGESTION`, `done`, `BLOCKED` vs `FAIL`), locked fast-forward `gestalt-work merge`, and clean `retire` before slot refill (with quick-retire auto-shrinking and `release_abandoned` orphan recovery). When all slots finish, the workflow writes `hard_final.md` and wakes the main conversation.
+5. **Pi parity**: Pi runs the exact same SQLite ledger, deterministic verifier, `git_integration.py`, `cli.py`, and `hard-policy.md`, substituting `subagent-pi` (`pi_spawn_agent` + `pi_wait_agent_background`) for AGY's `run_workflow`.
+
+## 5. CLI Fallback and Maintenance
+
+When `ka_delphi` is unavailable (for example, inside a worker running shell commands directly) or when running Gestalt-Work local Git operations, use the upstream Kvasir CLI with the explicit project state directory:
 
 ```bash
 python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark call OPERATION --json-file payload.json
 python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi ponder-forge start --goal "..."
 python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work call --json-file call.json
+python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work merge --project /absolute/project --run-id RUN_ID --agent-id s1-g1 --repo-dir /absolute/project/.work/gestalt-work/RUN_ID/worktrees/s1-g1
+python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work git-status --project /absolute/project --run-id RUN_ID
+python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work worktree create --project /absolute/project --run-id RUN_ID --agent-id s1-g1
+python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work worktree cleanup --project /absolute/project --run-id RUN_ID --agent-id s1-g1
 python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi call --json-file full-tool-arguments.json
 ```
 
-See upstream [HOSTS.md](file://{{KVASIR_SOURCE_ROOT}}/delphi/HOSTS.md) and [COORDINATION.md](file://{{KVASIR_SOURCE_ROOT}}/delphi/COORDINATION.md) for complete schemas.
+See upstream [HOSTS.md](file://{{KVASIR_SOURCE_ROOT}}/delphi/HOSTS.md), [COORDINATION.md](file://{{KVASIR_SOURCE_ROOT}}/delphi/COORDINATION.md), and [gestalt-work/README.md](file://{{KVASIR_SOURCE_ROOT}}/delphi/gestalt-work/README.md) for complete schemas.
