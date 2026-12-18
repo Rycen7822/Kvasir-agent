@@ -1,6 +1,7 @@
 """Small, explicit contracts for DeLM-style cooperation on ka_delphi."""
 from __future__ import annotations
 
+import importlib
 import json
 from pathlib import Path
 import re
@@ -12,17 +13,64 @@ from .store import GestaltStore
 
 
 POLICY = Path(__file__).with_name("policy.md")
+HARD_POLICY = Path(__file__).with_name("hard-policy.md")
+HARD_WORKFLOW = Path(__file__).with_name("hard_workflow.py")
+
+_HARD_POLICY_FALLBACK = (
+    "# Gestalt-Work Hard Mode Policy\n\n"
+    "Autonomous short-lived peer workers coordinate through the shared SQLite board and local integration repo.\n"
+    "- Sync `status` (with `agent_id`) and honor all pinned active directives and the current run phase.\n"
+    "- Hold AT MOST ONE claimed task at a time; prefer small, verifiable slices.\n"
+    "- NEVER modify the shared project workspace directly; edit only inside your isolated worktree or private workspace.\n"
+    "- Use `FACT` for verified observations, `FAIL` for genuinely contradicted approaches (never for missing dependencies), "
+    "`BLOCKED` for dependency/environment blockers, and `SUGGESTION` (with concrete observed evidence) for peer-owned areas.\n"
+    "- Before `done`, verify your changes and merge into the integration branch via `gestalt-work merge` (when git-enabled); "
+    "`done` rejects placeholder evidence (`tbd`, `pending`, `unverified`, `should work`, `looks right`, `n/a`, etc.).\n"
+    "- Close (`done`) or release (`release`) every claimed task before calling `retire`. Never spawn sub-agents.\n"
+)
+
 _OPERATIONS = {
     "create": ({"op", "title"}, {"agent_id", "description", "output_scope", "depends_on"}),
     "reserve": ({"op", "agent_id", "title"}, {"description", "output_scope", "depends_on"}),
     "batch": ({"op", "items"}, {"agent_id"}),
     "dependencies": ({"op", "task_id", "depends_on"}, {"agent_id"}),
     "claim": ({"op", "agent_id", "task_id"}, set()),
-    "release": ({"op", "agent_id", "task_id", "claim_version"}, set()),
-    "note": ({"op", "agent_id", "kind", "summary"}, {"task_id", "details", "paths", "limitations"}),
-    "done": ({"op", "agent_id", "task_id", "claim_version", "summary"}, {"details", "paths", "limitations"}),
+    "release": ({"op", "agent_id"}, {"task_id", "claim_version", "owner_agent_id"}),
+    "release_abandoned": ({"op"}, {"agent_id", "owner_agent_id", "task_id"}),
+    "note": (
+        {"op", "agent_id", "kind", "summary"},
+        {"task_id", "details", "paths", "limitations", "target_task_id", "target_agent_id", "evidence"},
+    ),
+    "done": (
+        {"op", "agent_id", "task_id", "claim_version", "summary"},
+        {"details", "paths", "limitations", "merge_commit"},
+    ),
     "apply": ({"op", "agent_id", "publication_id"}, {"paths"}),
+    "resolve_suggestion": ({"op", "agent_id", "publication_id", "resolution", "note"}, set()),
+    "retire": ({"op", "agent_id", "outcome", "summary"}, set()),
+    "directive": ({"op"}, {"agent_id", "body", "priority", "directive_id", "status"}),
+    "set_phase": ({"op", "phase"}, {"agent_id", "reason"}),
 }
+
+_VALID_KINDS = {"FACT", "FAIL", "BLOCKED", "SUGGESTION", "DONE"}
+_VALID_PHASES = {"exploring", "landing", "paused", "stopping"}
+_VALID_RETIRE_OUTCOMES = {"completed_slice", "no_work", "blocked", "handoff"}
+
+
+def _load_git_integration():
+    target = f"{__package__}.git_integration" if __package__ else "git_integration"
+    try:
+        return importlib.import_module(".git_integration", __package__)
+    except ModuleNotFoundError as exc:
+        if exc.name == target:
+            return None
+        raise
+
+
+def _hard_policy_text() -> str:
+    if HARD_POLICY.is_file():
+        return HARD_POLICY.read_text(encoding="utf-8")
+    return _HARD_POLICY_FALLBACK
 
 
 def _identifier(value, label: str) -> None:
@@ -36,22 +84,91 @@ def _integer(value, label: str, low: int, high: int) -> None:
 
 
 def _strings(value, label: str, count: int = 20, size: int = 1024) -> None:
-    if (not isinstance(value, list) or len(value) > count or
-            any(not isinstance(item, str) or not item.strip() or len(item) > size for item in value) or
-            len(value) != len(set(value))):
+    if (
+        not isinstance(value, list)
+        or len(value) > count
+        or any(not isinstance(item, str) or not item.strip() or len(item) > size for item in value)
+        or len(value) != len(set(value))
+    ):
         raise ValueError(f"{label} must contain at most {count} distinct nonempty strings")
+
+
+def _resolve_hard_config(project: str, payload: dict) -> dict:
+    worker_count = payload.get("worker_count", 4)
+    ws_mode = payload.get("workspace_mode")
+    git_mod = _load_git_integration()
+    if ws_mode is None:
+        ws_mode = "git" if (git_mod is not None and git_mod.is_git_repo(project)) else "files"
+    elif ws_mode == "git":
+        if git_mod is None:
+            raise ValueError("workspace_mode='git' requires delphi/gestalt-work/git_integration.py")
+        if not git_mod.is_git_repo(project):
+            raise ValueError("workspace_mode='git' requires a git repository with a valid HEAD commit")
+    verify_cmd = payload.get("verify_cmd")
+    if isinstance(verify_cmd, str):
+        verify_cmd = verify_cmd.strip() or None
+    return {
+        "worker_count": worker_count,
+        "max_total_workers": payload.get("max_total_workers", min(32, worker_count * 4)),
+        "stagger_seconds": payload.get("stagger_seconds", 20),
+        "quick_retire_seconds": payload.get("quick_retire_seconds", 300),
+        "workspace_mode": ws_mode,
+        "verify_cmd": verify_cmd,
+        "reviewer_on_landing": payload.get("reviewer_on_landing", False),
+    }
 
 
 def validate(args: dict, payload: dict) -> None:
     action = args["action"]
     if action == "open":
         text(args["goal"], "goal")
-        if args.get("mode", "async_collaboration") != "async_collaboration":
-            raise ValueError("Gestalt-Work supports mode=async_collaboration")
-        check_fields(payload, {"worker_count"})
-        if type(payload.get("worker_count", 2)) is not int or payload.get("worker_count", 2) not in {2, 4}:
-            raise ValueError("worker_count must be 2 or 4")
-        return
+        mode = args.get("mode", "async_collaboration")
+        if mode == "async_collaboration":
+            check_fields(payload, {"worker_count"})
+            if type(payload.get("worker_count", 2)) is not int or payload.get("worker_count", 2) not in {2, 4}:
+                raise ValueError("worker_count must be 2 or 4")
+            return
+        if mode == "hard":
+            check_fields(
+                payload,
+                {
+                    "worker_count",
+                    "max_total_workers",
+                    "stagger_seconds",
+                    "quick_retire_seconds",
+                    "workspace_mode",
+                    "verify_cmd",
+                    "reviewer_on_landing",
+                },
+            )
+            worker_count = payload.get("worker_count", 4)
+            _integer(worker_count, "worker_count", 2, 8)
+            _integer(
+                payload.get("max_total_workers", min(32, worker_count * 4)),
+                "max_total_workers",
+                worker_count,
+                32,
+            )
+            _integer(payload.get("stagger_seconds", 20), "stagger_seconds", 0, 120)
+            _integer(payload.get("quick_retire_seconds", 300), "quick_retire_seconds", 0, 1800)
+            if "workspace_mode" in payload:
+                ws_mode = payload["workspace_mode"]
+                if ws_mode not in {"git", "files"}:
+                    raise ValueError("workspace_mode must be git or files")
+                if ws_mode == "git":
+                    git_mod = _load_git_integration()
+                    if git_mod is None:
+                        raise ValueError("workspace_mode='git' requires delphi/gestalt-work/git_integration.py")
+                    if not git_mod.is_git_repo(args["project"]):
+                        raise ValueError("workspace_mode='git' requires a git repository with a valid HEAD commit")
+            if "verify_cmd" in payload and payload["verify_cmd"] is not None:
+                if not isinstance(payload["verify_cmd"], str) or len(payload["verify_cmd"]) > 500:
+                    raise ValueError("verify_cmd must be text of at most 500 characters")
+            if "reviewer_on_landing" in payload and type(payload["reviewer_on_landing"]) is not bool:
+                raise ValueError("reviewer_on_landing must be a boolean")
+            return
+        raise ValueError("Gestalt-Work supports mode=async_collaboration or mode=hard")
+
     store = GestaltStore(args["project"])
     store.run(args["run_id"])
     if "agent_id" in args:
@@ -82,9 +199,14 @@ def validate(args: dict, payload: dict) -> None:
             _integer(payload.get("offset", 0), "offset", 0, 2**63 - 1)
             _integer(payload.get("max_bytes", 8192), "max_bytes", 1, 32768)
         else:
-            check_fields(payload, {"after_seq", "task_offset"})
-            for key in payload:
-                _integer(payload[key], key, 0, 2**63 - 1)
+            check_fields(payload, {"after_seq", "task_offset", "agent_id"})
+            for key in ("after_seq", "task_offset"):
+                if key in payload:
+                    _integer(payload[key], key, 0, 2**63 - 1)
+            if "agent_id" in payload:
+                _identifier(payload["agent_id"], "agent_id")
+                if payload["agent_id"] == "parent":
+                    raise ValueError("parent is reserved; omit agent_id for parent status")
     elif action == "update":
         operation = payload.get("op")
         if operation not in _OPERATIONS:
@@ -105,25 +227,83 @@ def validate(args: dict, payload: dict) -> None:
                     raise ValueError("Batch item ids must be distinct")
                 names.add(item["id"])
                 validate(args, {"op": "create", **{key: value for key, value in item.items() if key != "id"}})
-        for key in ("agent_id", "task_id", "publication_id"):
+        for key in (
+            "agent_id",
+            "task_id",
+            "publication_id",
+            "target_task_id",
+            "target_agent_id",
+            "owner_agent_id",
+            "directive_id",
+            "merge_commit",
+        ):
             if key in payload:
                 _identifier(payload[key], key)
         if "claim_version" in payload:
             _integer(payload["claim_version"], "claim_version", 1, 2**63 - 1)
-        for key, bound in (("title", 200), ("description", 8000), ("summary", 1600),
-                           ("details", 100000), ("limitations", 2000)):
+        for key, bound in (
+            ("title", 200),
+            ("description", 8000),
+            ("summary", 1600),
+            ("details", 100000),
+            ("limitations", 2000),
+            ("evidence", 2000),
+            ("note", 1600),
+            ("body", 2000),
+            ("reason", 1600),
+        ):
             if key in payload and (not isinstance(payload[key], str) or len(payload[key]) > bound):
                 raise ValueError(f"{key} must be text of at most {bound} characters")
-        for key in ("title", "summary"):
+        for key in ("title", "summary", "note", "body"):
             if key in payload:
                 text(payload[key], key)
-        if "kind" in payload and payload["kind"] not in {"FACT", "FAIL", "DONE"}:
-            raise ValueError("Publication kind is FACT, FAIL or DONE")
+        if "kind" in payload and payload["kind"] not in _VALID_KINDS:
+            raise ValueError("Publication kind is FACT, FAIL, BLOCKED, SUGGESTION or DONE")
         for key in ("paths", "output_scope", "depends_on"):
             if key in payload:
                 _strings(payload[key], key)
-        if operation == "done":
-            payload["kind"] = "DONE"
+        if operation == "release":
+            is_parent_owner_release = (
+                payload["agent_id"] == "parent"
+                and "owner_agent_id" in payload
+                and "task_id" not in payload
+                and "claim_version" not in payload
+            )
+            if not is_parent_owner_release:
+                if "owner_agent_id" in payload or "task_id" not in payload or "claim_version" not in payload:
+                    raise ValueError(
+                        "release requires task_id and claim_version (or agent_id='parent' with owner_agent_id)"
+                    )
+        elif operation == "release_abandoned":
+            if payload.get("agent_id", "parent") != "parent":
+                raise ValueError("release_abandoned is restricted to parent")
+        elif operation in {"note", "done", "resolve_suggestion", "retire"}:
+            if payload["agent_id"] == "parent":
+                raise ValueError("parent is reserved; use an execution worker identity")
+            if operation == "done":
+                payload["kind"] = "DONE"
+            elif operation == "resolve_suggestion":
+                if payload["resolution"] not in {"adopted", "declined"}:
+                    raise ValueError("resolution must be adopted or declined")
+            elif operation == "retire":
+                if payload["outcome"] not in _VALID_RETIRE_OUTCOMES:
+                    raise ValueError("retire outcome must be completed_slice, no_work, blocked or handoff")
+        elif operation == "directive":
+            if payload.get("agent_id", "parent") != "parent":
+                raise ValueError("directive is restricted to parent")
+            if "priority" in payload and payload["priority"] not in {"normal", "urgent"}:
+                raise ValueError("directive priority must be normal or urgent")
+            if "status" in payload and payload["status"] not in {"active", "resolved"}:
+                raise ValueError("directive status must be active or resolved")
+            if "directive_id" not in payload:
+                text(payload.get("body"), "body")
+            elif not ({"status", "body", "priority"} & payload.keys()):
+                raise ValueError("Updating a directive requires status (active|resolved), body, or priority")
+        elif operation == "set_phase":
+            if payload.get("agent_id", "parent") != "parent":
+                raise ValueError("set_phase is restricted to parent")
+            if payload["phase"] not in _VALID_PHASES:
+                raise ValueError("phase must be exploring, landing, paused or stopping")
     elif action == "collect":
         check_fields(payload, set())
     elif action == "finish":
@@ -134,50 +314,178 @@ def validate(args: dict, payload: dict) -> None:
             text(payload.get("reason"), "reason")
 
 
-def _contracts(store: GestaltStore, run_id: str, agent_id: str) -> dict:
+def _contracts(store: GestaltStore, run_id: str, agent_id: str, mode: str = "async_collaboration") -> dict:
     base = {"agent_id": agent_id}
-    return templates(store.directory(run_id) / "workers" / agent_id, {
+    examples = {
         "create": {"op": "create", **base, "title": "Required work", "description": "Scope and deliverable", "output_scope": []},
         "reserve": {"op": "reserve", **base, "title": "Required work", "description": "Scope and deliverable", "output_scope": []},
         "claim": {"op": "claim", **base, "task_id": "TASK_ID"},
-        "batch": {"op": "batch", "items": [{"id": "source", "title": "Prepare inputs"},
-                  {"id": "analysis", "title": "Analyze inputs", "depends_on": ["source"]}]},
+        "batch": {
+            "op": "batch",
+            "items": [
+                {"id": "source", "title": "Prepare inputs"},
+                {"id": "analysis", "title": "Analyze inputs", "depends_on": ["source"]},
+            ],
+        },
         "dependencies": {"op": "dependencies", "task_id": "TASK_ID", "depends_on": []},
         "release": {"op": "release", **base, "task_id": "TASK_ID", "claim_version": 1},
         "note": {"op": "note", **base, "kind": "FACT", "summary": "Useful finding, basis and applicability", "limitations": "", "paths": []},
         "done": {"op": "done", **base, "task_id": "TASK_ID", "claim_version": 1, "summary": "Reusable completed contribution", "paths": []},
         "apply": {"op": "apply", **base, "publication_id": "PUBLICATION_ID"},
-        "read": {"after_seq": 0, "task_offset": 0},
+        "read": {"after_seq": 0, "task_offset": 0, **({"agent_id": agent_id} if mode == "hard" else {})},
         "expand": {"publication_id": "PUBLICATION_ID", "paths": [], "offset": 0, "max_bytes": 8192},
-    })
+    }
+    if mode == "hard":
+        examples["suggestion"] = {
+            "op": "note",
+            **base,
+            "kind": "SUGGESTION",
+            "target_task_id": "TASK_ID",
+            "summary": "Concrete improvement for a peer-owned area",
+            "evidence": "Observed command and output proving the issue",
+        }
+        examples["resolve_suggestion"] = {
+            "op": "resolve_suggestion",
+            **base,
+            "publication_id": "PUBLICATION_ID",
+            "resolution": "adopted",
+            "note": "Summary of what changed or why declined",
+        }
+        examples["retire"] = {
+            "op": "retire",
+            **base,
+            "outcome": "completed_slice",
+            "summary": "Completed verified slice and released all claims",
+        }
+    return templates(store.directory(run_id) / "workers" / agent_id, examples)
+
+
+def _hard_instructions(store: GestaltStore, args: dict, run: dict, worker: dict, inputs: dict) -> str:
+    status_view = store.status(args["run_id"])
+    phase = status_view.get("phase", "exploring")
+    directives = status_view.get("active_directives", [])
+    config = status_view.get("config", {})
+    generation = worker.get("generation", 1)
+    if generation == 1:
+        gen_guidance = (
+            "Generation 1 guidance: inspect the board first; if no task DAG exists yet, create an initial "
+            "actionable task split (op='batch'), then claim one focused, verifiable slice and merge working progress early."
+        )
+    else:
+        gen_guidance = (
+            f"Generation {generation} guidance (fresh context): inspect the current board, open SUGGESTION items, "
+            "remaining ready tasks, and recent peer FAIL/BLOCKED notes; tackle the highest-leverage unfinished gap "
+            "or resolve suggestions rather than repeating completed work."
+        )
+    if directives:
+        directive_lines = "\n".join(
+            f"- [{item['priority'].upper()}] ({item['directive_id']}) {item['body']}"
+            for item in directives
+        )
+    else:
+        directive_lines = "- (none)"
+    phase_hints = {
+        "exploring": "Normal exploration and building; keep task slices compact and verified.",
+        "landing": "LANDING phase: stop opening speculative work; finish/merge in-flight changes and resolve open suggestions.",
+        "paused": "PAUSED phase: finish or release your current claim cleanly and retire.",
+        "stopping": "STOPPING phase: do not claim new tasks; release any unfinished claim immediately and retire.",
+    }
+    cli_path = Path(__file__).resolve().parents[1] / "cli.py"
+    state_dir = store.root.parent
+    ws_mode = config.get("workspace_mode", "files")
+    if ws_mode == "git":
+        worktree_dir = store.project / ".work/gestalt-work" / args["run_id"] / "worktrees" / worker["agent_id"]
+        merge_cmd = (
+            f"{sys.executable} {cli_path} --state-dir {state_dir} gestalt-work merge "
+            f"--project {store.project} --run-id {args['run_id']} --agent-id {worker['agent_id']} "
+            f"--repo-dir {worktree_dir} --task-id TASK_ID"
+        )
+        if config.get("verify_cmd"):
+            merge_cmd += f" --verify-cmd {json.dumps(config['verify_cmd'])}"
+        workspace_section = (
+            f"Workspace mode: git (integration branch: {config.get('integration_branch', 'gestalt/' + args['run_id'])})\n"
+            f"Isolated worktree dir: {worktree_dir}\n"
+            f"Merge CLI command (after committing inside your worktree): {merge_cmd}\n"
+            "If merge returns needs_rebase=true, fetch & rebase onto origin/gestalt/<run_id>, re-verify, and re-run merge.\n"
+            "Pass the resulting commit SHA as merge_commit in op='done'. NEVER edit the shared project workspace directly.\n"
+        )
+    else:
+        workspace_section = (
+            f"Workspace mode: files\nPrivate workspace: {worker['workspace']}\n"
+            "NEVER overwrite shared project source directly; write deliverables in your private workspace and publish snapshots.\n"
+        )
+    call = {
+        "project": args["project"],
+        "workflow": "gestalt_work",
+        "run_id": args["run_id"],
+        "action": "update",
+        "request_id": "NEW_REQUEST_ID",
+        "input_path": inputs["note"],
+    }
+    return (
+        f"# Gestalt-Work (hard): {worker['agent_id']} (slot {worker['ordinal']}, generation {generation})\n\n"
+        f"Original task:\n{run['goal']}\n\n"
+        + _hard_policy_text()
+        + f"\n{gen_guidance}\n"
+        + f"\nRun phase: {phase} — {phase_hints.get(phase, '')}\n"
+        + f"Pinned active directives:\n{directive_lines}\n"
+        + f"\nShared source project (READ-ONLY): {args['project']}\n"
+        + workspace_section
+        + f"Scratch notes: {worker['scratch']}\nComplete contribution: {worker['file_path']}\n"
+        + "\nRetire protocol: before exiting, close (op='done' with concrete observed evidence) or release (op='release') "
+        "EVERY claimed task, then call op='retire' with outcome in {completed_slice, no_work, blocked, handoff} "
+        "and a concise summary. Do not launch sub-agents.\n"
+        + f"\nNative tool mutation example: {json.dumps(call, ensure_ascii=False)}\n"
+        + f"Input templates directory: {Path(inputs['note']).parent}\n"
+        + f"Template files: {', '.join(Path(path).name for path in inputs.values())}\n"
+        + "Use status with {\"agent_id\": \"" + worker["agent_id"] + "\"} to receive compact alerts and advance your cursor. "
+        "Give every new mutation a fresh request_id; reuse it only for an uncertain retry of that exact input.\n"
+    )
 
 
 def _instructions(args: dict, worker: dict, inputs: dict) -> str:
-    run = GestaltStore(args["project"]).run(args["run_id"])
-    directions = (["Split the original task into actionable work; create tasks, then claim one.",
-                   "Investigate environment/input assumptions while the initial split appears; then claim required work."]
-                  if run["worker_count"] == 2 else [
-                      "Make the initial actionable task split, then claim one task.",
-                      "Investigate environment, inputs and reproducibility assumptions.",
-                      "Identify reusable components and interfaces; publish useful contracts early.",
-                      "Investigate a concrete design uncertainty that can unlock implementation."])
-    call = {"project": args["project"], "workflow": "gestalt_work", "run_id": args["run_id"],
-            "action": "update", "request_id": "NEW_REQUEST_ID", "input_path": inputs["note"]}
-    return (f"# Gestalt-Work: {worker['agent_id']}\n\nOriginal task:\n{run['goal']}\n\n"
-            + POLICY.read_text(encoding="utf-8")
-            + f"\nInitial direction: {directions[worker['ordinal'] - 1]} This is a starting direction, not a permanent role.\n"
-            + f"\nShared source project: {args['project']}\nPrivate workspace: {worker['workspace']}\n"
-            + f"Scratch notes: {worker['scratch']}\nComplete contribution: {worker['file_path']}\n"
-            + f"\nNative tool mutation example: {json.dumps(call, ensure_ascii=False)}\n"
-            + f"Input templates directory: {Path(inputs['note']).parent}\n"
-            + f"Template files: {', '.join(Path(path).name for path in inputs.values())}\n"
-            + "Use status on the same project/workflow/run. For incremental reads or expansion, use the read/expand template as input_path. "
-            "For update choose and edit the matching template. Give every new mutation a fresh request_id; reuse it only for an uncertain retry of that exact input. "
-            "Fallback call JSON and exact CLI command are supplied separately. Do not launch more agents. "
-            f"For heavy multi-file reads, log working notes to {Path(worker['scratch']) / 'notes.md'} and write "
-            "deliverables in segmented edits; NEVER read raw .pdf binaries directly with file-reading tools "
-            "(use Docling-parsed Markdown instead). "
-            "Return the absolute complete-contribution path and a brief summary. If writing fails, return the complete body for parent collection.\n")
+    store = GestaltStore(args["project"])
+    run = store.run(args["run_id"])
+    if run.get("mode", "async_collaboration") == "hard":
+        return _hard_instructions(store, args, run, worker, inputs)
+    directions = (
+        [
+            "Split the original task into actionable work; create tasks, then claim one.",
+            "Investigate environment/input assumptions while the initial split appears; then claim required work.",
+        ]
+        if run["worker_count"] == 2
+        else [
+            "Make the initial actionable task split, then claim one task.",
+            "Investigate environment, inputs and reproducibility assumptions.",
+            "Identify reusable components and interfaces; publish useful contracts early.",
+            "Investigate a concrete design uncertainty that can unlock implementation.",
+        ]
+    )
+    call = {
+        "project": args["project"],
+        "workflow": "gestalt_work",
+        "run_id": args["run_id"],
+        "action": "update",
+        "request_id": "NEW_REQUEST_ID",
+        "input_path": inputs["note"],
+    }
+    return (
+        f"# Gestalt-Work: {worker['agent_id']}\n\nOriginal task:\n{run['goal']}\n\n"
+        + POLICY.read_text(encoding="utf-8")
+        + f"\nInitial direction: {directions[worker['ordinal'] - 1]} This is a starting direction, not a permanent role.\n"
+        + f"\nShared source project: {args['project']}\nPrivate workspace: {worker['workspace']}\n"
+        + f"Scratch notes: {worker['scratch']}\nComplete contribution: {worker['file_path']}\n"
+        + f"\nNative tool mutation example: {json.dumps(call, ensure_ascii=False)}\n"
+        + f"Input templates directory: {Path(inputs['note']).parent}\n"
+        + f"Template files: {', '.join(Path(path).name for path in inputs.values())}\n"
+        + "Use status on the same project/workflow/run. For incremental reads or expansion, use the read/expand template as input_path. "
+        "For update choose and edit the matching template. Give every new mutation a fresh request_id; reuse it only for an uncertain retry of that exact input. "
+        "Fallback call JSON and exact CLI command are supplied separately. Do not launch more agents. "
+        f"For heavy multi-file reads, log working notes to {Path(worker['scratch']) / 'notes.md'} and write "
+        "deliverables in segmented edits; NEVER read raw .pdf binaries directly with file-reading tools "
+        "(use Docling-parsed Markdown instead). "
+        "Return the absolute complete-contribution path and a brief summary. If writing fails, return the complete body for parent collection.\n"
+    )
 
 
 def _collect(store: GestaltStore, args: dict) -> dict:
@@ -186,9 +494,13 @@ def _collect(store: GestaltStore, args: dict) -> dict:
     for name in args["receipt_paths"]:
         try:
             receipt = json.loads(Path(name).read_text(encoding="utf-8"))
-            if (not isinstance(receipt, dict) or receipt.get("version") != 1 or
-                    receipt.get("workflow") != "gestalt_work" or receipt.get("project") != str(store.project) or
-                    receipt.get("run_id") != args["run_id"]):
+            if (
+                not isinstance(receipt, dict)
+                or receipt.get("version") != 1
+                or receipt.get("workflow") != "gestalt_work"
+                or receipt.get("project") != str(store.project)
+                or receipt.get("run_id") != args["run_id"]
+            ):
                 raise ValueError("Receipt belongs to another project or run")
             worker = store.worker(args["run_id"], receipt["agent_id"])
             if Path(name).resolve() != Path(worker["receipt_path"]) or receipt.get("file_path") != worker["file_path"]:
@@ -203,54 +515,162 @@ def _collect(store: GestaltStore, args: dict) -> dict:
 def dispatch(args: dict, payload: dict, identities: dict) -> dict:
     store, action = GestaltStore(args["project"]), args["action"]
     if action == "open":
+        mode = args.get("mode", "async_collaboration")
+        if mode == "hard":
+            config = _resolve_hard_config(args["project"], payload)
+            git_mod = _load_git_integration() if config["workspace_mode"] == "git" else None
+            on_create = (
+                (lambda rid: git_mod.init_integration_repo(store.project, rid))
+                if git_mod is not None
+                else None
+            )
+            opened = store.open(
+                args["request_id"],
+                args["goal"],
+                config["worker_count"],
+                mode="hard",
+                config=config,
+                on_create=on_create,
+            )
+            kvasir_root = str(Path(__file__).resolve().parents[2])
+            return {
+                **opened,
+                "mode": "hard",
+                "phase": opened.get("phase", "exploring"),
+                "instruction_path": str(HARD_POLICY),
+                "workflow_script_path": str(HARD_WORKFLOW),
+                "workflow_args": {
+                    "kvasir_root": kvasir_root,
+                    "project": str(store.project),
+                    "run_id": opened["run_id"],
+                },
+            }
         opened = store.open(args["request_id"], args["goal"], payload.get("worker_count", 2))
         call_args = {**args, "run_id": opened["run_id"]}
-        return {**opened, "mode": "async_collaboration", "instruction_path": str(POLICY),
-                "next_call": next_call(call_args, "prepare", agent_id="worker-1", request_id="prepare_worker_1")}
+        return {
+            **opened,
+            "mode": "async_collaboration",
+            "instruction_path": str(POLICY),
+            "next_call": next_call(call_args, "prepare", agent_id="worker-1", request_id="prepare_worker_1"),
+        }
     run_id = args["run_id"]
     if action == "prepare":
-        worker = store.prepare(run_id, args["request_id"], args["agent_id"], payload.get("followup_of"),
-                               definition=payload)
-        inputs = _contracts(store, run_id, args["agent_id"])
+        run = store.run(run_id)
+        mode = run.get("mode", "async_collaboration")
+        worker = store.prepare(
+            run_id,
+            args["request_id"],
+            args["agent_id"],
+            payload.get("followup_of"),
+            definition=payload,
+        )
+        inputs = _contracts(store, run_id, args["agent_id"], mode=mode)
         cli_input = Path(worker["receipt_path"]).with_name("call.json")
         if not cli_input.exists():
             from delphi.api import write_json
-            write_json(cli_input, {"project": args["project"], "workflow": "gestalt_work", "run_id": run_id,
-                                  "action": "update", "request_id": uuid.uuid4().hex, "input_path": inputs["note"]})
+
+            write_json(
+                cli_input,
+                {
+                    "project": args["project"],
+                    "workflow": "gestalt_work",
+                    "run_id": run_id,
+                    "action": "update",
+                    "request_id": uuid.uuid4().hex,
+                    "input_path": inputs["note"],
+                },
+            )
         root = Path(__file__).resolve().parents[1]
-        command = [sys.executable, str(root / "cli.py"), "--state-dir", str(store.root.parent),
-                   "gestalt-work", "call", "--json-file", str(cli_input)]
-        instructions = (_instructions(args, worker, inputs)
-                        + f"\nCLI fallback argv: {json.dumps(command)}. Edit {cli_input} with the same tool arguments, including a fresh request_id for new changes.\n")
+        command = [
+            sys.executable,
+            str(root / "cli.py"),
+            "--state-dir",
+            str(store.root.parent),
+            "gestalt-work",
+            "call",
+            "--json-file",
+            str(cli_input),
+        ]
+        instructions = (
+            _instructions(args, worker, inputs)
+            + f"\nCLI fallback argv: {json.dumps(command)}. Edit {cli_input} with the same tool arguments, including a fresh request_id for new changes.\n"
+        )
         if payload.get("task"):
             instructions += "\nCurrent focused contribution: " + payload["task"] + "\n"
-        role_template = payload.get("role_text", POLICY.read_text(encoding="utf-8"))
+        default_role = _hard_policy_text() if mode == "hard" else POLICY.read_text(encoding="utf-8")
+        role_template = payload.get("role_text", default_role)
         if payload.get("role_text"):
             instructions = role_template + "\n\n" + instructions
-        return {**worker, "input_templates": inputs, "instructions": instructions,
-                "role_template": role_template,
-                "cli_call_path": str(cli_input), "cli_command": command,
-                "view": store.status(run_id),
-                "retry_note": "Same prepared worker on retries; confirm native state before dispatching again.",
-                "next_call": next_call(args, "record", agent_id=args["agent_id"], status="started",
-                                       host_agent_id="ACTUAL_NATIVE_AGENT_ID", request_id=uuid.uuid4().hex)}
+        return {
+            **worker,
+            "input_templates": inputs,
+            "instructions": instructions,
+            "role_template": role_template,
+            "cli_call_path": str(cli_input),
+            "cli_command": command,
+            "view": store.status(run_id),
+            "retry_note": "Same prepared worker on retries; confirm native state before dispatching again.",
+            "next_call": next_call(
+                args,
+                "record",
+                agent_id=args["agent_id"],
+                status="started",
+                host_agent_id="ACTUAL_NATIVE_AGENT_ID",
+                request_id=uuid.uuid4().hex,
+            ),
+        }
     if action == "status":
         if "publication_id" in payload:
             return store.expand(run_id, **payload)
-        return store.status(run_id, limit=args.get("limit", 20), **payload)
+        view = store.status(run_id, limit=args.get("limit", 20), **payload)
+        if view.get("mode") == "hard" and view.get("config", {}).get("workspace_mode") == "git":
+            git_mod = _load_git_integration()
+            if git_mod is not None:
+                try:
+                    summary = git_mod.git_progress_summary(store.project, run_id)
+                except (OSError, ValueError, RuntimeError):
+                    summary = None
+                if isinstance(summary, dict):
+                    view["git_progress"] = summary
+                    commit_count = summary.get("commit_count")
+                    if isinstance(commit_count, int):
+                        view["generation_stats"]["merged_commits"] = max(
+                            view["generation_stats"]["merged_commits"],
+                            commit_count,
+                        )
+        return view
     if action == "record":
         result = store.record(run_id, args["request_id"], args["agent_id"], args["status"], args.get("host_agent_id"))
     elif action == "update":
-        if payload["op"] in {"note", "done"}:
+        op = payload["op"]
+        if op in {"note", "done"}:
             result = store.publish(run_id, args["request_id"], payload)
-        elif payload["op"] == "apply":
+        elif op == "apply":
             result = store.apply(run_id, args["request_id"], payload)
+        elif op == "resolve_suggestion":
+            result = store.resolve_suggestion(run_id, args["request_id"], payload)
+        elif op == "retire":
+            result = store.retire(run_id, args["request_id"], payload)
+        elif op == "directive":
+            result = store.directive(run_id, args["request_id"], payload)
+        elif op == "set_phase":
+            result = store.set_phase(run_id, args["request_id"], payload)
         else:
             result = store.task_action(run_id, args["request_id"], payload)
+        worker_agent = payload.get("agent_id")
+        if worker_agent and worker_agent != "parent":
+            worker_alerts = store.alerts(run_id, worker_agent)
+            return {**result, "alerts": worker_alerts, "view": store.status(run_id, limit=args.get("limit", 20))}
     elif action == "collect":
         result = _collect(store, args)
     elif action == "finish":
-        result = store.finish(run_id, args["request_id"], args["file_path"], args.get("status", "completed"), payload.get("reason", ""))
+        result = store.finish(
+            run_id,
+            args["request_id"],
+            args["file_path"],
+            args.get("status", "completed"),
+            payload.get("reason", ""),
+        )
     else:
         raise ValueError("Unsupported Gestalt-Work action")
     return {**result, "view": store.status(run_id, limit=args.get("limit", 20))}
