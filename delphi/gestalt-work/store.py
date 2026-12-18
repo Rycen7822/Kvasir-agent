@@ -49,6 +49,32 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
 }
 
 
+_ROW_DEFAULTS: dict[str, dict] = {
+    "runs": {"mode": "async_collaboration", "phase": "exploring", "config_json": "{}"},
+    "workers": {
+        "generation": 1,
+        "retired_reason": None,
+        "started_ns": None,
+        "ended_ns": None,
+        "last_seen_seq": 0,
+        "tasks_completed": 0,
+    },
+    "tasks": {"claimed_at_ns": None, "merge_commit": None},
+    "publications": {
+        "target_task_id": None,
+        "target_agent_id": None,
+        "resolved_by": None,
+        "resolution_note": None,
+        "resolution": None,
+        "evidence": None,
+    },
+}
+
+
+def _normalize(row, table: str) -> dict:
+    return {**_ROW_DEFAULTS[table], **dict(row)}
+
+
 def identity(prefix: str) -> str:
     return prefix + "_" + uuid.uuid4().hex
 
@@ -195,44 +221,11 @@ class GestaltStore:
     def directory(self, run_id: str) -> Path:
         return self.root / "runs" / run_id
 
-    def _normalize_run(self, row) -> dict:
-        result = dict(row)
-        result.setdefault("mode", "async_collaboration")
-        result.setdefault("phase", "exploring")
-        result.setdefault("config_json", "{}")
-        return result
-
-    def _normalize_worker(self, row) -> dict:
-        result = dict(row)
-        result.setdefault("generation", 1)
-        result.setdefault("retired_reason", None)
-        result.setdefault("started_ns", None)
-        result.setdefault("ended_ns", None)
-        result.setdefault("last_seen_seq", 0)
-        result.setdefault("tasks_completed", 0)
-        return result
-
-    def _normalize_task_row(self, row) -> dict:
-        result = dict(row)
-        result.setdefault("claimed_at_ns", None)
-        result.setdefault("merge_commit", None)
-        return result
-
-    def _normalize_publication(self, row) -> dict:
-        result = dict(row)
-        result.setdefault("target_task_id", None)
-        result.setdefault("target_agent_id", None)
-        result.setdefault("resolved_by", None)
-        result.setdefault("resolution_note", None)
-        result.setdefault("resolution", None)
-        result.setdefault("evidence", None)
-        return result
-
     def _run(self, conn, run_id: str) -> dict:
         row = conn.execute("select * from runs where run_id=?", (run_id,)).fetchone()
         if not row or row["project"] != str(self.project):
             raise ValueError("Unknown run_id in this project")
-        return self._normalize_run(row)
+        return _normalize(row, "runs")
 
     def run(self, run_id: str) -> dict:
         with self.connect() as conn:
@@ -245,7 +238,7 @@ class GestaltStore:
         ).fetchone()
         if not row:
             raise ValueError("Unknown agent_id; prepare the worker first")
-        return self._normalize_worker(row)
+        return _normalize(row, "workers")
 
     def worker(self, run_id: str, agent_id: str) -> dict:
         with self.connect() as conn:
@@ -259,7 +252,7 @@ class GestaltStore:
         ).fetchone()
         if not row:
             raise ValueError("Unknown task_id in this run")
-        result = self._normalize_task_row(row)
+        result = _normalize(row, "tasks")
         result["output_scope"] = json.loads(result["output_scope"])
         result.update(self._readiness(conn, task_id))
         return result
@@ -344,27 +337,25 @@ class GestaltStore:
         return result
 
     def _normalize_hard_config(self, worker_count: int, config: dict | None) -> dict:
-        if type(worker_count) is not int or not 2 <= worker_count <= 8:
-            raise ValueError("worker_count must be an integer from 2 to 8")
+        def _int_in(val, label: str, low: int, high: int) -> int:
+            if type(val) is not int or not low <= val <= high:
+                raise ValueError(f"{label} must be an integer from {low} to {high}")
+            return val
+
+        worker_count = _int_in(worker_count, "worker_count", 2, 8)
         raw = dict(config or {})
-        max_total = raw.get("max_total_workers", min(32, worker_count * 4))
-        stagger = raw.get("stagger_seconds", 20)
-        quick_retire = raw.get("quick_retire_seconds", 300)
+        max_total = _int_in(raw.get("max_total_workers", min(32, worker_count * 4)), "max_total_workers", worker_count, 32)
+        stagger = _int_in(raw.get("stagger_seconds", 20), "stagger_seconds", 0, 120)
+        quick_retire = _int_in(raw.get("quick_retire_seconds", 300), "quick_retire_seconds", 0, 1800)
         ws_mode = raw.get("workspace_mode", "files")
-        verify_cmd = raw.get("verify_cmd")
-        reviewer = raw.get("reviewer_on_landing", False)
-        if type(max_total) is not int or not worker_count <= max_total <= 32:
-            raise ValueError(f"max_total_workers must be an integer from {worker_count} to 32")
-        if type(stagger) is not int or not 0 <= stagger <= 120:
-            raise ValueError("stagger_seconds must be an integer from 0 to 120")
-        if type(quick_retire) is not int or not 0 <= quick_retire <= 1800:
-            raise ValueError("quick_retire_seconds must be an integer from 0 to 1800")
         if ws_mode not in {"git", "files"}:
             raise ValueError("workspace_mode must be git or files")
+        verify_cmd = raw.get("verify_cmd")
         if verify_cmd is not None:
             if not isinstance(verify_cmd, str) or len(verify_cmd) > 500:
                 raise ValueError("verify_cmd must be text of at most 500 characters")
             verify_cmd = verify_cmd.strip() or None
+        reviewer = raw.get("reviewer_on_landing", False)
         if type(reviewer) is not bool:
             raise ValueError("reviewer_on_landing must be a boolean")
         return {
@@ -456,7 +447,7 @@ class GestaltStore:
             ).fetchone()
             if existing:
                 raise ValueError("agent_id is already prepared; retry its original request_id")
-            workers = [self._normalize_worker(row) for row in conn.execute(
+            workers = [_normalize(row, "workers") for row in conn.execute(
                 "select * from workers where run_id=?", (run_id,)
             ).fetchall()]
             mode = run.get("mode", "async_collaboration")
@@ -519,25 +510,10 @@ class GestaltStore:
                 "insert into workers(run_id,agent_id,ordinal,status,host_agent_id,file_path,"
                 "receipt_path,workspace,scratch,collected_publication,generation,retired_reason,"
                 "started_ns,ended_ns,last_seen_seq,tasks_completed) "
-                "values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    worker["run_id"],
-                    worker["agent_id"],
-                    worker["ordinal"],
-                    worker["status"],
-                    worker["host_agent_id"],
-                    worker["file_path"],
-                    worker["receipt_path"],
-                    worker["workspace"],
-                    worker["scratch"],
-                    worker["collected_publication"],
-                    worker["generation"],
-                    worker["retired_reason"],
-                    worker["started_ns"],
-                    worker["ended_ns"],
-                    worker["last_seen_seq"],
-                    worker["tasks_completed"],
-                ),
+                "values(:run_id,:agent_id,:ordinal,:status,:host_agent_id,:file_path,"
+                ":receipt_path,:workspace,:scratch,:collected_publication,:generation,:retired_reason,"
+                ":started_ns,:ended_ns,:last_seen_seq,:tasks_completed)",
+                worker,
             )
             ev = {"agent_id": agent_id, "ordinal": ordinal, "generation": generation}
             if followup_of:
@@ -845,7 +821,7 @@ class GestaltStore:
             ).fetchone()
             if not row:
                 raise ValueError("Unknown publication_id in this run")
-            result = self._normalize_publication(row)
+            result = _normalize(row, "publications")
             result["files"] = json.loads(result.pop("files_json"))
             return result
 
@@ -937,18 +913,9 @@ class GestaltStore:
                 if payload.get("target_agent_id"):
                     self._worker(conn, run_id, payload["target_agent_id"])
                 if kind == "SUGGESTION":
-                    if (
-                        target_task is not None
-                        and target_task["state"] == "claimed"
-                        and target_task["owner"] == payload["agent_id"]
-                    ):
-                        raise ValueError("Cannot post a SUGGESTION targeting your own currently claimed task")
-                    if (
-                        task is not None
-                        and task["state"] == "claimed"
-                        and task["owner"] == payload["agent_id"]
-                    ):
-                        raise ValueError("Cannot post a SUGGESTION targeting your own currently claimed task")
+                    for candidate in (target_task, task):
+                        if candidate is not None and candidate["state"] == "claimed" and candidate["owner"] == payload["agent_id"]:
+                            raise ValueError("Cannot post a SUGGESTION targeting your own currently claimed task")
                     if payload.get("target_agent_id") == payload["agent_id"]:
                         raise ValueError("Cannot post a SUGGESTION targeting yourself")
                 if payload["op"] == "done":
@@ -989,7 +956,7 @@ class GestaltStore:
             ).fetchone()
             if not row:
                 raise ValueError("Unknown publication_id in this run")
-            pub = self._normalize_publication(row)
+            pub = _normalize(row, "publications")
             if pub["kind"] != "SUGGESTION":
                 raise ValueError("Target publication is not a SUGGESTION")
             if pub["resolved_by"] is not None:
@@ -1302,15 +1269,7 @@ class GestaltStore:
             "order by case when priority='urgent' then 0 else 1 end, sequence asc",
             (run_id,),
         ).fetchall()
-        return [
-            {
-                "directive_id": row["directive_id"],
-                "priority": row["priority"],
-                "body": row["body"],
-                "sequence": row["sequence"],
-            }
-            for row in rows
-        ]
+        return [dict(row) for row in rows]
 
     def _open_suggestions(self, conn, run_id: str) -> list[dict]:
         pub_cols = self._table_columns(conn, "publications")
@@ -1322,7 +1281,7 @@ class GestaltStore:
         ).fetchall()
         items = []
         for row in rows:
-            pub = self._normalize_publication(row)
+            pub = _normalize(row, "publications")
             items.append({
                 "publication_id": pub["publication_id"],
                 "agent_id": pub["agent_id"],
@@ -1361,15 +1320,7 @@ class GestaltStore:
             "order by sequence asc limit 20",
             (run_id, agent_id, prev_seq),
         ).fetchall()
-        new_peer_failures = [
-            {
-                "publication_id": row["publication_id"],
-                "agent_id": row["agent_id"],
-                "task_id": row["task_id"],
-                "summary": row["summary"][:300],
-            }
-            for row in fail_rows
-        ]
+        new_peer_failures = [dict(row, summary=row["summary"][:300]) for row in fail_rows]
         open_suggestions = self._open_suggestions(conn, run_id)
         owned_task_ids = {
             row[0]
@@ -1419,7 +1370,7 @@ class GestaltStore:
         ).fetchall()
         stale = []
         for row in claimed_rows:
-            task = self._normalize_task_row(row)
+            task = _normalize(row, "tasks")
             base_ns = task["claimed_at_ns"] or task["created_ns"]
             owner = task["owner"]
             last_activity_ns = base_ns
@@ -1455,7 +1406,7 @@ class GestaltStore:
             worker_alerts = self._build_alerts(conn, run_id, agent_id) if agent_id is not None else None
             worker_total = conn.execute("select count(*) from workers where run_id=?", (run_id,)).fetchone()[0]
             workers = [
-                self._normalize_worker(row)
+                _normalize(row, "workers")
                 for row in conn.execute(
                     "select * from workers where run_id=? order by "
                     "case when status in ('prepared','running') then 0 else 1 end, rowid desc limit ?",
@@ -1489,7 +1440,7 @@ class GestaltStore:
             ]
             cursor = rows[-1]["sequence"] if rows else (after_seq if after_seq is not None else last_seq)
             tasks = [
-                self._normalize_task_row(row)
+                _normalize(row, "tasks")
                 for row in conn.execute(
                     "select * from tasks where run_id=? and state!='done' order by created_ns limit ? offset ?",
                     (run_id, limit, task_offset),
@@ -1502,10 +1453,11 @@ class GestaltStore:
                 task["output_scope_preview"] = [item[:128] for item in scope[:4]]
                 task["output_scope_count"] = len(scope)
             config = json.loads(run.get("config_json") or "{}")
+            placeholders = ",".join("?" for _ in TERMINAL_WORKERS)
             active_slots = conn.execute(
-                "select count(distinct ordinal) from workers where run_id=? "
-                "and status not in ('ended','failed','cancelled','not_started')",
-                (run_id,),
+                f"select count(distinct ordinal) from workers where run_id=? "
+                f"and status not in ({placeholders})",
+                (run_id, *sorted(TERMINAL_WORKERS)),
             ).fetchone()[0]
             task_cols = self._table_columns(conn, "tasks")
             merged_from_tasks = (
@@ -1608,11 +1560,11 @@ class GestaltStore:
                     for row in conn.execute("select task_id from tasks where run_id=? order by created_ns", (run_id,))
                 ]
                 workers = [
-                    self._normalize_worker(row)
+                    _normalize(row, "workers")
                     for row in conn.execute("select * from workers where run_id=? order by rowid", (run_id,))
                 ]
                 publications = [
-                    self._normalize_publication(row)
+                    _normalize(row, "publications")
                     for row in conn.execute("select * from publications where run_id=? order by sequence", (run_id,))
                 ]
                 directives = (

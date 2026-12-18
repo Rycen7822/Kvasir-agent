@@ -10,26 +10,13 @@ import subprocess
 import sys
 import uuid
 
-from delphi.api import check_fields, next_call, templates, text
+from delphi.api import check_fields, next_call, templates, text, write_json
 from .store import GestaltStore
 
 
 POLICY = Path(__file__).with_name("policy.md")
 HARD_POLICY = Path(__file__).with_name("hard-policy.md")
 HARD_WORKFLOW = Path(__file__).with_name("hard_workflow.wf")
-
-_HARD_POLICY_FALLBACK = (
-    "# Gestalt-Work Hard Mode Policy\n\n"
-    "Autonomous short-lived peer workers coordinate through the shared SQLite board and local integration repo.\n"
-    "- Sync `status` (with `agent_id`) and honor all pinned active directives and the current run phase.\n"
-    "- Hold AT MOST ONE claimed task at a time; prefer small, verifiable slices.\n"
-    "- NEVER modify the shared project workspace directly; edit only inside your isolated worktree or private workspace.\n"
-    "- Use `FACT` for verified observations, `FAIL` for genuinely contradicted approaches (never for missing dependencies), "
-    "`BLOCKED` for dependency/environment blockers, and `SUGGESTION` (with concrete observed evidence) for peer-owned areas.\n"
-    "- Before `done`, verify your changes and merge into the integration branch via `gestalt-work merge` (when git-enabled); "
-    "`done` rejects placeholder evidence (`tbd`, `pending`, `unverified`, `should work`, `looks right`, `n/a`, etc.).\n"
-    "- Close (`done`) or release (`release`) every claimed task before calling `retire`. Never spawn sub-agents.\n"
-)
 
 _OPERATIONS = {
     "create": ({"op", "title"}, {"agent_id", "description", "output_scope", "depends_on"}),
@@ -69,10 +56,12 @@ def _load_git_integration():
         raise
 
 
-def _hard_policy_text() -> str:
-    if HARD_POLICY.is_file():
-        return HARD_POLICY.read_text(encoding="utf-8")
-    return _HARD_POLICY_FALLBACK
+def _require_git_workspace(project: str) -> None:
+    git_mod = _load_git_integration()
+    if git_mod is None:
+        raise ValueError("workspace_mode='git' requires delphi/gestalt-work/git_integration.py")
+    if not git_mod.is_git_repo(project):
+        raise ValueError("workspace_mode='git' requires a git repository with a valid HEAD commit")
 
 
 def _identifier(value, label: str) -> None:
@@ -98,14 +87,11 @@ def _strings(value, label: str, count: int = 20, size: int = 1024) -> None:
 def _resolve_hard_config(project: str, payload: dict) -> dict:
     worker_count = payload.get("worker_count", 4)
     ws_mode = payload.get("workspace_mode")
-    git_mod = _load_git_integration()
     if ws_mode is None:
+        git_mod = _load_git_integration()
         ws_mode = "git" if (git_mod is not None and git_mod.is_git_repo(project)) else "files"
     elif ws_mode == "git":
-        if git_mod is None:
-            raise ValueError("workspace_mode='git' requires delphi/gestalt-work/git_integration.py")
-        if not git_mod.is_git_repo(project):
-            raise ValueError("workspace_mode='git' requires a git repository with a valid HEAD commit")
+        _require_git_workspace(project)
     verify_cmd = payload.get("verify_cmd")
     if isinstance(verify_cmd, str):
         verify_cmd = verify_cmd.strip() or None
@@ -158,11 +144,7 @@ def validate(args: dict, payload: dict) -> None:
                 if ws_mode not in {"git", "files"}:
                     raise ValueError("workspace_mode must be git or files")
                 if ws_mode == "git":
-                    git_mod = _load_git_integration()
-                    if git_mod is None:
-                        raise ValueError("workspace_mode='git' requires delphi/gestalt-work/git_integration.py")
-                    if not git_mod.is_git_repo(args["project"]):
-                        raise ValueError("workspace_mode='git' requires a git repository with a valid HEAD commit")
+                    _require_git_workspace(args["project"])
             if "verify_cmd" in payload and payload["verify_cmd"] is not None:
                 if not isinstance(payload["verify_cmd"], str) or len(payload["verify_cmd"]) > 500:
                     raise ValueError("verify_cmd must be text of at most 500 characters")
@@ -441,7 +423,7 @@ def _hard_instructions(store: GestaltStore, args: dict, run: dict, worker: dict,
     return (
         f"# Gestalt-Work (hard): {worker['agent_id']} (slot {worker['ordinal']}, generation {generation})\n\n"
         f"Original task:\n{run['goal']}\n\n"
-        + _hard_policy_text()
+        + HARD_POLICY.read_text(encoding="utf-8")
         + f"\n{gen_guidance}\n"
         + f"\nRun phase: {phase} — {phase_hints.get(phase, '')}\n"
         + f"Pinned active directives:\n{directive_lines}\n"
@@ -583,8 +565,6 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         inputs = _contracts(store, run_id, args["agent_id"], mode=mode)
         cli_input = Path(worker["receipt_path"]).with_name("call.json")
         if not cli_input.exists():
-            from delphi.api import write_json
-
             write_json(
                 cli_input,
                 {
@@ -613,7 +593,7 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         )
         if payload.get("task"):
             instructions += "\nCurrent focused contribution: " + payload["task"] + "\n"
-        default_role = _hard_policy_text() if mode == "hard" else POLICY.read_text(encoding="utf-8")
+        default_role = (HARD_POLICY if mode == "hard" else POLICY).read_text(encoding="utf-8")
         role_template = payload.get("role_text", default_role)
         if payload.get("role_text"):
             instructions = role_template + "\n\n" + instructions

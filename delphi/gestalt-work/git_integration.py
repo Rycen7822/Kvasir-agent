@@ -138,6 +138,27 @@ def _is_initialized_integration_repo(integration_repo: Path, branch: str) -> boo
     return _resolve_ref_commit(integration_repo, f"refs/heads/{branch}") is not None
 
 
+def _state_db_path(project_path: Path) -> Path:
+    delphi_home = Path(os.environ.get("DELPHI_HOME", project_path / ".kvasir" / "delphi")).resolve()
+    return delphi_home / "gestalt-work" / "state.sqlite3"
+
+
+def _origin_url(repo_path: Path) -> str | None:
+    proc = _git(["remote", "get-url", "origin"], cwd=repo_path, check=False)
+    url = proc.stdout.strip() if proc.returncode == 0 else ""
+    return url or None
+
+
+def _origin_matches(repo_path: Path, integration_repo: Path) -> bool:
+    url = _origin_url(repo_path)
+    if not url:
+        return False
+    try:
+        return Path(url).expanduser().resolve() == integration_repo.resolve()
+    except OSError:
+        return False
+
+
 def _configure_worktree_identity(repo_dir: Path, agent_id: str) -> None:
     _git(["config", "--local", "user.name", agent_id], cwd=repo_dir)
     _git(["config", "--local", "user.email", f"{agent_id}@gestalt.local"], cwd=repo_dir)
@@ -228,16 +249,9 @@ def create_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
 
     if worktree_dir.exists():
         # Allow idempotent reuse only if it is already a valid clone of this integration repo on the right branch.
-        origin_proc = _git(["remote", "get-url", "origin"], cwd=worktree_dir, check=False)
         branch_proc = _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=worktree_dir, check=False)
         head = _resolve_head_commit(worktree_dir)
-        origin_matches = False
-        if origin_proc.returncode == 0 and origin_proc.stdout.strip():
-            try:
-                origin_matches = Path(origin_proc.stdout.strip()).resolve() == integration_repo.resolve()
-            except OSError:
-                origin_matches = False
-        if origin_matches and branch_proc.returncode == 0 and branch_proc.stdout.strip() == branch and head:
+        if _origin_matches(worktree_dir, integration_repo) and branch_proc.returncode == 0 and branch_proc.stdout.strip() == branch and head:
             _configure_worktree_identity(worktree_dir, agent_id)
             return {"repo_dir": str(worktree_dir), "branch": branch, "head": head}
         raise ValueError(f"Worktree directory already exists: {worktree_dir}")
@@ -391,8 +405,7 @@ def _log_merge_event(
     branch: str,
     task_id: str | None,
 ) -> None:
-    delphi_home = Path(os.environ.get("DELPHI_HOME", project_path / ".kvasir" / "delphi")).resolve()
-    db_path = delphi_home / "gestalt-work" / "state.sqlite3"
+    db_path = _state_db_path(project_path)
     if not db_path.is_file():
         return
     payload = json.dumps(
@@ -435,8 +448,7 @@ def read_run_verify_cmd(project: str | Path, run_id: str) -> str | None:
         project_path = _resolve_project(project)
     except ValueError:
         return None
-    delphi_home = Path(os.environ.get("DELPHI_HOME", project_path / ".kvasir" / "delphi")).resolve()
-    db_path = delphi_home / "gestalt-work" / "state.sqlite3"
+    db_path = _state_db_path(project_path)
     if not db_path.is_file():
         return None
     conn = None
@@ -496,17 +508,13 @@ def locked_merge(
         return {"ok": False, "error": f"Repository directory is not a valid git checkout with HEAD: {repo_path}"}
 
     # Verify origin matches this run's local integration.git so locked_merge can never push elsewhere.
-    origin_proc = _git(["remote", "get-url", "origin"], cwd=repo_path, check=False)
-    if origin_proc.returncode != 0 or not origin_proc.stdout.strip():
+    origin_url = _origin_url(repo_path)
+    if not origin_url:
         return {"ok": False, "error": "Worker repository has no origin remote configured"}
-    try:
-        origin_path = Path(origin_proc.stdout.strip()).expanduser().resolve()
-    except OSError:
-        return {"ok": False, "error": "Worker repository origin does not point to integration.git"}
-    if origin_path != integration_repo.resolve():
+    if not _origin_matches(repo_path, integration_repo):
         return {
             "ok": False,
-            "error": f"Worker repository origin ({origin_proc.stdout.strip()}) does not match {integration_repo}",
+            "error": f"Worker repository origin ({origin_url}) does not match {integration_repo}",
         }
 
     in_progress = _in_progress_git_operation(repo_path)
@@ -530,13 +538,15 @@ def locked_merge(
             "dirty_files": dirty_lines[:20],
         }
 
+    fetch_args = ["fetch", "--no-tags", "origin", f"+{branch_ref}:{remote_ref}"]
+    rebase_hint = (
+        f"Run: git fetch origin && git rebase origin/{branch}, "
+        "resolve conflicts, re-run tests, then call merge again."
+    )
+
     pre_lock_remote_head = _resolve_ref_commit(repo_path, remote_ref)
     if pre_lock_remote_head is None:
-        fetch_init = _git(
-            ["fetch", "--no-tags", "origin", f"+{branch_ref}:{remote_ref}"],
-            cwd=repo_path,
-            check=False,
-        )
+        fetch_init = _git(fetch_args, cwd=repo_path, check=False)
         if fetch_init.returncode != 0:
             return {"ok": False, "error": f"Failed to fetch integration branch: {fetch_init.stderr.strip()[:300]}"}
         pre_lock_remote_head = _resolve_ref_commit(repo_path, remote_ref)
@@ -564,11 +574,7 @@ def locked_merge(
     with lock_path.open("a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            fetch_proc = _git(
-                ["fetch", "--no-tags", "origin", f"+{branch_ref}:{remote_ref}"],
-                cwd=repo_path,
-                check=False,
-            )
+            fetch_proc = _git(fetch_args, cwd=repo_path, check=False)
             if fetch_proc.returncode != 0:
                 return {"ok": False, "error": f"Failed to fetch latest {branch}: {fetch_proc.stderr.strip()[:300]}"}
 
@@ -582,10 +588,7 @@ def locked_merge(
                     "ok": False,
                     "needs_rebase": True,
                     "remote_head": remote_head,
-                    "hint": (
-                        f"Run: git fetch origin && git rebase origin/{branch}, "
-                        "resolve conflicts, re-run tests, then call merge again."
-                    ),
+                    "hint": rebase_hint,
                 }
 
             if local_head == remote_head:
@@ -606,10 +609,7 @@ def locked_merge(
                 return {
                     "ok": False,
                     "error": f"Fast-forward push to {branch} failed: {push_proc.stderr.strip()[:300]}",
-                    "hint": (
-                        f"Run: git fetch origin && git rebase origin/{branch}, "
-                        "resolve conflicts, re-run tests, then call merge again."
-                    ),
+                    "hint": rebase_hint,
                 }
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)

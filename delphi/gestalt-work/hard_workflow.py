@@ -254,35 +254,17 @@ class CliBridge:
         payload = {"reason": reason} if status != "completed" else None
         return await self.call("finish", file_path=str(file_path), status=status, payload=payload)
 
-    async def worktree_create(self, agent_id: str) -> dict[str, Any]:
+    async def _worktree(self, action: str, agent_id: str) -> dict[str, Any]:
         return await self._exec(
-            [
-                "worktree",
-                "create",
-                "--project",
-                str(self.project),
-                "--run-id",
-                self.run_id,
-                "--agent-id",
-                agent_id,
-            ],
+            ["worktree", action, "--project", str(self.project), "--run-id", self.run_id, "--agent-id", agent_id],
             timeout=180.0,
         )
 
+    async def worktree_create(self, agent_id: str) -> dict[str, Any]:
+        return await self._worktree("create", agent_id)
+
     async def worktree_cleanup(self, agent_id: str) -> dict[str, Any]:
-        return await self._exec(
-            [
-                "worktree",
-                "cleanup",
-                "--project",
-                str(self.project),
-                "--run-id",
-                self.run_id,
-                "--agent-id",
-                agent_id,
-            ],
-            timeout=180.0,
-        )
+        return await self._worktree("cleanup", agent_id)
 
     async def git_status(self) -> dict[str, Any]:
         return await self._exec(
@@ -318,6 +300,29 @@ class CliBridge:
         if verify_cmd:
             parts.extend(["--verify-cmd", verify_cmd])
         return " ".join(shlex.quote(p) for p in parts)
+
+
+def _manual_fetch_cmd(repo: str, branch: str) -> str:
+    return f"git fetch {shlex.quote(repo)} {shlex.quote(f'refs/heads/{branch}:refs/heads/{branch}')}"
+
+
+def _slot_result(
+    slot: int,
+    *,
+    generations: int = 0,
+    failed_generations: int = 0,
+    stop_reason: str = "completed",
+    error: str | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "slot": slot,
+        "generations": generations,
+        "failed_generations": failed_generations,
+        "stop_reason": stop_reason,
+    }
+    if error is not None:
+        out["error"] = error
+    return out
 
 
 def _format_directives(directives: list[dict[str, Any]]) -> str:
@@ -623,7 +628,7 @@ def render_hard_final_md(
                     "",
                     "### Manual Integration Commands (Run in Project Workspace After Review)",
                     "```bash",
-                    f"git fetch {shlex.quote(repo)} {shlex.quote(f'refs/heads/{branch}:refs/heads/{branch}')}",
+                    _manual_fetch_cmd(repo, branch),
                     f"git diff HEAD..{shlex.quote(branch)}",
                     f"git merge {shlex.quote(branch)}",
                     "```",
@@ -785,27 +790,10 @@ async def run_hard_workflow(
                     st_wait = await bridge.status()
                     if st_wait.get("ok"):
                         if st_wait.get("status") != "active":
-                            return {
-                                "slot": slot_idx,
-                                "generations": 0,
-                                "failed_generations": 0,
-                                "stop_reason": "run_not_active",
-                            }
+                            return _slot_result(slot_idx, stop_reason="run_not_active")
                         wait_phase = st_wait.get("phase", "exploring")
-                        if wait_phase == "stopping":
-                            return {
-                                "slot": slot_idx,
-                                "generations": 0,
-                                "failed_generations": 0,
-                                "stop_reason": "stopping",
-                            }
-                        if wait_phase == "landing":
-                            return {
-                                "slot": slot_idx,
-                                "generations": 0,
-                                "failed_generations": 0,
-                                "stop_reason": "landing",
-                            }
+                        if wait_phase in {"stopping", "landing"}:
+                            return _slot_result(slot_idx, stop_reason=wait_phase)
                     await asyncio.sleep(stagger_slice_seconds)
 
             prev_agent_id: str | None = None
@@ -855,7 +843,7 @@ async def run_hard_workflow(
                     break
 
                 started = False
-                recorded_terminal = False
+                terminal_status: str | None = None
                 worktree_created = False
                 had_exception = False
                 outcome = "failed"
@@ -905,8 +893,7 @@ async def run_hard_workflow(
                     else:
                         outcome, done_ids, commits = "completed_slice", [], []
 
-                    await bridge.record(agent_id, "ended")
-                    recorded_terminal = True
+                    terminal_status = "ended"
                     log(
                         f"[{agent_id}] ended outcome={outcome} tasks={len(done_ids)} "
                         f"commits={len(commits)} conv={worker_conv_id or '-'}"
@@ -914,21 +901,15 @@ async def run_hard_workflow(
                 except asyncio.CancelledError:
                     had_exception = True
                     failed_generations += 1
-                    if not recorded_terminal:
-                        await bridge.record(agent_id, "cancelled" if started else "not_started")
-                        recorded_terminal = True
+                    terminal_status = "cancelled" if started else "not_started"
                     raise
                 except Exception as exc:
                     had_exception = True
                     failed_generations += 1
+                    terminal_status = "failed" if started else "not_started"
                     log(f"[{agent_id}] generation failed (isolated): {str(exc)[:300]}")
-                    if not recorded_terminal:
-                        await bridge.record(agent_id, "failed" if started else "not_started")
-                        recorded_terminal = True
                 finally:
-                    if not recorded_terminal:
-                        await bridge.record(agent_id, "failed" if started else "not_started")
-                        recorded_terminal = True
+                    await bridge.record(agent_id, terminal_status or ("failed" if started else "not_started"))
                     if started:
                         rel = await bridge.release_abandoned(agent_id)
                         if rel.get("ok") and rel.get("released_task_ids"):
@@ -977,12 +958,12 @@ async def run_hard_workflow(
                         stop_reason = "quick_retire"
                         break
 
-            return {
-                "slot": slot_idx,
-                "generations": generations_run,
-                "failed_generations": failed_generations,
-                "stop_reason": stop_reason,
-            }
+            return _slot_result(
+                slot_idx,
+                generations=generations_run,
+                failed_generations=failed_generations,
+                stop_reason=stop_reason,
+            )
 
         phase("Autonomous Fleet")
         log(
@@ -999,13 +980,7 @@ async def run_hard_workflow(
             if isinstance(item, BaseException):
                 log(f"[slot {idx}] slot exited with isolated exception: {str(item)[:300]}")
                 slot_results.append(
-                    {
-                        "slot": idx,
-                        "generations": 0,
-                        "failed_generations": 1,
-                        "stop_reason": "slot_exception",
-                        "error": str(item)[:300],
-                    }
+                    _slot_result(idx, failed_generations=1, stop_reason="slot_exception", error=str(item)[:300])
                 )
             else:
                 slot_results.append(item)
@@ -1162,10 +1137,7 @@ async def run_hard_workflow(
                 "base_commit": git_info.get("base_commit"),
                 "head_commit": git_info.get("head_commit"),
                 "commit_count": git_info.get("commit_count", 0),
-                "manual_merge_cmd": (
-                    f"git fetch {shlex.quote(repo)} {shlex.quote(f'refs/heads/{branch}:refs/heads/{branch}')} "
-                    f"&& git merge {shlex.quote(branch)}"
-                ),
+                "manual_merge_cmd": f"{_manual_fetch_cmd(repo, branch)} && git merge {shlex.quote(branch)}",
             }
         if reviewer_on_landing:
             summary["reviewer_ran"] = final_phase != "stopping"

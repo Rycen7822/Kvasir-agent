@@ -93,27 +93,19 @@ def check_publication(
     summary_text = summary if isinstance(summary, str) else ""
 
     if norm_kind == "SUGGESTION":
-        if evidence is not None:
-            bad = find_placeholder_evidence(evidence)
-            if bad:
-                return (
-                    False,
-                    f"SUGGESTION evidence rejected ({bad}); provide concrete observed evidence",
-                )
-        else:
-            embedded = extract_evidence_field(summary_text)
-            if embedded is None:
-                return (
-                    False,
-                    "SUGGESTION requires concrete evidence (pass non-empty 'evidence' "
-                    "or include 'evidence=' / 'evidence:' in summary)",
-                )
-            bad = find_placeholder_evidence(embedded)
-            if bad:
-                return (
-                    False,
-                    f"SUGGESTION evidence rejected ({bad}); provide concrete observed evidence",
-                )
+        candidate = evidence if evidence is not None else extract_evidence_field(summary_text)
+        if candidate is None:
+            return (
+                False,
+                "SUGGESTION requires concrete evidence (pass non-empty 'evidence' "
+                "or include 'evidence=' / 'evidence:' in summary)",
+            )
+        bad = find_placeholder_evidence(candidate)
+        if bad:
+            return (
+                False,
+                f"SUGGESTION evidence rejected ({bad}); provide concrete observed evidence",
+            )
         bad_summary = find_placeholder_evidence(summary_text)
         if bad_summary:
             return (
@@ -129,21 +121,14 @@ def check_publication(
                 False,
                 f"DONE summary rejected ({bad_summary}); include concrete observed verification evidence",
             )
-        embedded = extract_evidence_field(summary_text)
-        if embedded is not None:
-            bad_embedded = find_placeholder_evidence(embedded)
-            if bad_embedded:
-                return (
-                    False,
-                    f"DONE evidence rejected ({bad_embedded}); include concrete observed verification evidence",
-                )
-        if evidence is not None:
-            bad_evidence = find_placeholder_evidence(evidence)
-            if bad_evidence:
-                return (
-                    False,
-                    f"DONE evidence rejected ({bad_evidence}); include concrete observed verification evidence",
-                )
+        for candidate in (extract_evidence_field(summary_text), evidence):
+            if candidate is not None:
+                bad = find_placeholder_evidence(candidate)
+                if bad:
+                    return (
+                        False,
+                        f"DONE evidence rejected ({bad}); include concrete observed verification evidence",
+                    )
         return True, "ok"
 
     return True, "ok"
