@@ -5,6 +5,7 @@ import importlib
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import uuid
@@ -396,13 +397,27 @@ def _hard_instructions(store: GestaltStore, args: dict, run: dict, worker: dict,
     ws_mode = config.get("workspace_mode", "files")
     if ws_mode == "git":
         worktree_dir = store.project / ".work/gestalt-work" / args["run_id"] / "worktrees" / worker["agent_id"]
-        merge_cmd = (
-            f"{sys.executable} {cli_path} --state-dir {state_dir} gestalt-work merge "
-            f"--project {store.project} --run-id {args['run_id']} --agent-id {worker['agent_id']} "
-            f"--repo-dir {worktree_dir} --task-id TASK_ID"
-        )
+        merge_parts = [
+            sys.executable,
+            str(cli_path),
+            "--state-dir",
+            str(state_dir),
+            "gestalt-work",
+            "merge",
+            "--project",
+            str(store.project),
+            "--run-id",
+            args["run_id"],
+            "--agent-id",
+            worker["agent_id"],
+            "--repo-dir",
+            str(worktree_dir),
+            "--task-id",
+            "TASK_ID",
+        ]
         if config.get("verify_cmd"):
-            merge_cmd += f" --verify-cmd {json.dumps(config['verify_cmd'])}"
+            merge_parts.extend(["--verify-cmd", config["verify_cmd"]])
+        merge_cmd = " ".join(shlex.quote(part) for part in merge_parts)
         workspace_section = (
             f"Workspace mode: git (integration branch: {config.get('integration_branch', 'gestalt/' + args['run_id'])})\n"
             f"Isolated worktree dir: {worktree_dir}\n"

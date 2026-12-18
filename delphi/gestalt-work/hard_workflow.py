@@ -41,7 +41,6 @@ WORKER_RETIRE_SCHEMA: dict[str, Any] = {
     "required": ["outcome", "completed_task_ids", "merged_commits", "summary"],
 }
 
-TERMINAL_WORKER_STATES = frozenset({"ended", "failed", "cancelled", "not_started"})
 MAX_CONSECUTIVE_FAILURES = 2
 DEFAULT_STAGGER_SLICE_SECONDS = 1.0
 DEFAULT_PAUSE_POLL_SECONDS = 5.0
@@ -114,16 +113,14 @@ async def _resolve_python_bin(args: dict[str, Any]) -> str:
     for item in raw_candidates:
         if not isinstance(item, str) or not item.strip():
             continue
-        resolved = shutil.which(item.strip()) if os.sep not in item.strip() else item.strip()
+        stripped = item.strip()
+        resolved = shutil.which(stripped) if os.sep not in stripped and not stripped.startswith("~") else stripped
         if not resolved:
             continue
-        try:
-            key = str(Path(resolved).expanduser().resolve())
-        except OSError:
-            key = resolved
-        if key not in seen and Path(resolved).is_file():
-            seen.add(key)
-            candidates.append(resolved)
+        candidate_path = os.path.abspath(os.path.expanduser(resolved))
+        if candidate_path not in seen and Path(candidate_path).is_file():
+            seen.add(candidate_path)
+            candidates.append(candidate_path)
 
     for cand in candidates:
         try:
