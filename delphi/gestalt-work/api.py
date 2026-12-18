@@ -5,6 +5,7 @@ import importlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import uuid
 
@@ -14,7 +15,7 @@ from .store import GestaltStore
 
 POLICY = Path(__file__).with_name("policy.md")
 HARD_POLICY = Path(__file__).with_name("hard-policy.md")
-HARD_WORKFLOW = Path(__file__).with_name("hard_workflow.py")
+HARD_WORKFLOW = Path(__file__).with_name("hard_workflow.wf")
 
 _HARD_POLICY_FALLBACK = (
     "# Gestalt-Work Hard Mode Policy\n\n"
@@ -628,7 +629,7 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
             if git_mod is not None:
                 try:
                     summary = git_mod.git_progress_summary(store.project, run_id)
-                except (OSError, ValueError, RuntimeError):
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     summary = None
                 if isinstance(summary, dict):
                     view["git_progress"] = summary

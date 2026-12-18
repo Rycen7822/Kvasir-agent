@@ -62,13 +62,6 @@ def find_placeholder_evidence(text: str | None) -> str | None:
     norm = " ".join(text.strip().lower().split())
     if norm in _NONE_TOKENS:
         return "empty"
-    for phrase in INVALID_EVIDENCE_PHRASES:
-        if norm == phrase:
-            return phrase
-        if norm.startswith(phrase):
-            tail = norm[len(phrase):]
-            if not tail or not tail[0].isalpha():
-                return phrase
     for phrase, pattern in _PHRASE_PATTERNS:
         if pattern.search(norm):
             return phrase
