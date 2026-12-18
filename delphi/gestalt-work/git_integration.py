@@ -1,0 +1,700 @@
+"""Local locked Git rolling integration engine for Gestalt-Work hard mode."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
+_SAFE_GIT_FLAGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+_STRIPPED_GIT_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_SUPER_PREFIX",
+)
+_BASE_REF = "refs/gestalt/base"
+_VERIFY_OUTPUT_TAIL_CHARS = 4000
+_RECENT_COMMIT_LIMIT = 20
+
+
+def _validate_identifier(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _IDENTIFIER_RE.fullmatch(value):
+        raise ValueError(f"{label} must match [A-Za-z0-9_][A-Za-z0-9_-]{{0,63}}")
+    return value
+
+
+def _resolve_project(project: str | Path) -> Path:
+    path = Path(project).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"Project directory does not exist: {project}")
+    return path
+
+
+def _clean_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in _STRIPPED_GIT_ENV}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _git(
+    args: list[str] | tuple[str, ...],
+    *,
+    cwd: Path | None = None,
+    check: bool = True,
+    timeout: int = 120,
+    binary: bool = False,
+) -> subprocess.CompletedProcess:
+    cmd = ["git", *_SAFE_GIT_FLAGS]
+    if cwd is not None:
+        cmd.extend(["-c", f"safe.directory={cwd}", "-C", str(cwd)])
+    cmd.extend(args)
+    return subprocess.run(
+        cmd,
+        check=check,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=not binary,
+        errors=None if binary else "replace",
+        timeout=timeout,
+        env=_clean_env(),
+    )
+
+
+def _branch_name(run_id: str) -> str:
+    return f"gestalt/{run_id}"
+
+
+def _work_root(project_path: Path) -> Path:
+    return project_path / ".work" / "gestalt-work"
+
+
+def _run_dir(project_path: Path, run_id: str) -> Path:
+    _validate_identifier(run_id, "run_id")
+    work_root = _work_root(project_path)
+    candidate = work_root / run_id
+    if not candidate.resolve().is_relative_to(work_root.resolve()):
+        raise ValueError("Invalid run_id path")
+    return candidate
+
+
+def _integration_repo_path(project_path: Path, run_id: str) -> Path:
+    return _run_dir(project_path, run_id) / "integration.git"
+
+
+def _worktree_path(project_path: Path, run_id: str, agent_id: str) -> Path:
+    _validate_identifier(agent_id, "agent_id")
+    worktrees_root = _run_dir(project_path, run_id) / "worktrees"
+    candidate = worktrees_root / agent_id
+    if not candidate.resolve().is_relative_to(worktrees_root.resolve()):
+        raise ValueError("Invalid agent_id path")
+    return candidate
+
+
+def _resolve_head_commit(repo_path: Path) -> str | None:
+    try:
+        inside = _git(["rev-parse", "--is-inside-work-tree"], cwd=repo_path, check=False)
+        if inside.returncode != 0 or inside.stdout.strip() != "true":
+            return None
+        head = _git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], cwd=repo_path, check=False)
+        if head.returncode != 0:
+            return None
+        sha = head.stdout.strip()
+        return sha or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _resolve_ref_commit(repo_path: Path, ref: str) -> str | None:
+    try:
+        proc = _git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=repo_path, check=False)
+        if proc.returncode != 0:
+            return None
+        sha = proc.stdout.strip()
+        return sha or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _is_initialized_integration_repo(integration_repo: Path, branch: str) -> bool:
+    if not integration_repo.is_dir() or integration_repo.is_symlink():
+        return False
+    bare = _git(["rev-parse", "--is-bare-repository"], cwd=integration_repo, check=False)
+    if bare.returncode != 0 or bare.stdout.strip() != "true":
+        return False
+    return _resolve_ref_commit(integration_repo, f"refs/heads/{branch}") is not None
+
+
+def _configure_worktree_identity(repo_dir: Path, agent_id: str) -> None:
+    _git(["config", "--local", "user.name", agent_id], cwd=repo_dir)
+    _git(["config", "--local", "user.email", f"{agent_id}@gestalt.local"], cwd=repo_dir)
+    _git(["config", "--local", "commit.gpgsign", "false"], cwd=repo_dir)
+
+
+def _format_git_error(exc: subprocess.CalledProcessError) -> str:
+    detail = (exc.stderr or exc.stdout or "").strip()
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", errors="replace").strip()
+    return detail[-400:] if detail else f"git exited with code {exc.returncode}"
+
+
+def is_git_repo(project: str | Path) -> bool:
+    """Return True iff project is inside a valid git work tree with a resolvable HEAD commit."""
+    try:
+        project_path = Path(project).expanduser().resolve()
+    except OSError:
+        return False
+    if not project_path.is_dir():
+        return False
+    return _resolve_head_commit(project_path) is not None
+
+
+def init_integration_repo(project: str | Path, run_id: str) -> dict:
+    """Create or reuse <project>/.work/gestalt-work/<run_id>/integration.git seeded from HEAD."""
+    _validate_identifier(run_id, "run_id")
+    project_path = _resolve_project(project)
+    head_commit = _resolve_head_commit(project_path)
+    if not head_commit:
+        raise ValueError(f"Project is not a valid git repository with a resolvable HEAD commit: {project_path}")
+
+    branch = _branch_name(run_id)
+    branch_ref = f"refs/heads/{branch}"
+    integration_repo = _integration_repo_path(project_path, run_id)
+
+    if _is_initialized_integration_repo(integration_repo, branch):
+        base_commit = _resolve_ref_commit(integration_repo, _BASE_REF) or _resolve_ref_commit(integration_repo, branch_ref)
+        return {
+            "integration_repo": str(integration_repo),
+            "integration_branch": branch,
+            "base_commit": base_commit,
+        }
+
+    if integration_repo.exists() or integration_repo.is_symlink():
+        raise ValueError(f"Integration repository path exists in an invalid state: {integration_repo}")
+
+    integration_repo.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _git(["init", "--bare", "--", str(integration_repo)])
+        _git(["config", "receive.denyNonFastForwards", "true"], cwd=integration_repo)
+        _git(["config", "receive.denyDeletes", "true"], cwd=integration_repo)
+        # Push by raw path and commit SHA so project's working tree, index, branches and remotes stay untouched.
+        _git(
+            ["push", "--no-verify", "--", str(integration_repo), f"{head_commit}:{branch_ref}"],
+            cwd=project_path,
+        )
+        _git(["symbolic-ref", "HEAD", branch_ref], cwd=integration_repo)
+        _git(["update-ref", _BASE_REF, head_commit], cwd=integration_repo)
+    except subprocess.CalledProcessError as exc:
+        shutil.rmtree(integration_repo, ignore_errors=True)
+        raise RuntimeError(f"Failed to initialize integration repository: {_format_git_error(exc)}") from exc
+    except BaseException:
+        shutil.rmtree(integration_repo, ignore_errors=True)
+        raise
+
+    return {
+        "integration_repo": str(integration_repo),
+        "integration_branch": branch,
+        "base_commit": head_commit,
+    }
+
+
+def create_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
+    """Clone an isolated worker repo from integration.git on branch gestalt/<run_id>."""
+    _validate_identifier(run_id, "run_id")
+    _validate_identifier(agent_id, "agent_id")
+    project_path = _resolve_project(project)
+    branch = _branch_name(run_id)
+    integration_repo = _integration_repo_path(project_path, run_id)
+
+    if not _is_initialized_integration_repo(integration_repo, branch):
+        raise ValueError(f"Integration repository is not initialized for run {run_id}")
+
+    worktree_dir = _worktree_path(project_path, run_id, agent_id)
+    if worktree_dir.is_symlink():
+        raise ValueError(f"Worktree path must not be a symlink: {worktree_dir}")
+
+    if worktree_dir.exists():
+        # Allow idempotent reuse only if it is already a valid clone of this integration repo on the right branch.
+        origin_proc = _git(["remote", "get-url", "origin"], cwd=worktree_dir, check=False)
+        branch_proc = _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=worktree_dir, check=False)
+        head = _resolve_head_commit(worktree_dir)
+        origin_matches = False
+        if origin_proc.returncode == 0 and origin_proc.stdout.strip():
+            try:
+                origin_matches = Path(origin_proc.stdout.strip()).resolve() == integration_repo.resolve()
+            except OSError:
+                origin_matches = False
+        if origin_matches and branch_proc.returncode == 0 and branch_proc.stdout.strip() == branch and head:
+            _configure_worktree_identity(worktree_dir, agent_id)
+            return {"repo_dir": str(worktree_dir), "branch": branch, "head": head}
+        raise ValueError(f"Worktree directory already exists: {worktree_dir}")
+
+    worktree_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _git(["clone", "--branch", branch, "--", str(integration_repo), str(worktree_dir)])
+        _configure_worktree_identity(worktree_dir, agent_id)
+        head = _resolve_head_commit(worktree_dir)
+        if not head:
+            raise RuntimeError("Cloned worktree has no resolvable HEAD commit")
+    except subprocess.CalledProcessError as exc:
+        shutil.rmtree(worktree_dir, ignore_errors=True)
+        raise RuntimeError(f"Failed to create worktree: {_format_git_error(exc)}") from exc
+    except BaseException:
+        shutil.rmtree(worktree_dir, ignore_errors=True)
+        raise
+
+    return {"repo_dir": str(worktree_dir), "branch": branch, "head": head}
+
+
+def _rmtree(path: Path) -> None:
+    def _make_writable(func, target, _exc) -> None:
+        os.chmod(os.path.dirname(target), stat.S_IRWXU)
+        os.chmod(target, stat.S_IRWXU)
+        func(target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_make_writable)
+    else:
+        shutil.rmtree(path, onerror=_make_writable)
+
+
+def cleanup_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
+    """Archive any uncommitted tracked/staged diff and remove the worker's isolated clone."""
+    _validate_identifier(run_id, "run_id")
+    _validate_identifier(agent_id, "agent_id")
+    project_path = _resolve_project(project)
+    worktrees_root = _run_dir(project_path, run_id) / "worktrees"
+    worktree_dir = worktrees_root / agent_id
+
+    if worktree_dir.is_symlink():
+        worktree_dir.unlink()
+        return {"archived_patch": None, "removed": True}
+
+    resolved_worktree = worktree_dir.resolve()
+    if resolved_worktree == project_path or not resolved_worktree.is_relative_to(worktrees_root.resolve()):
+        raise ValueError(f"Refusing to clean path outside worktrees directory: {worktree_dir}")
+
+    if not worktree_dir.exists():
+        return {"archived_patch": None, "removed": False}
+
+    archived_patch: str | None = None
+    try:
+        head = _resolve_head_commit(worktree_dir)
+        if head:
+            diff_proc = _git(["diff", "--binary", "HEAD"], cwd=worktree_dir, check=False, binary=True)
+            patch = diff_proc.stdout if diff_proc.returncode == 0 else b""
+        else:
+            staged = _git(["diff", "--binary", "--cached"], cwd=worktree_dir, check=False, binary=True)
+            unstaged = _git(["diff", "--binary"], cwd=worktree_dir, check=False, binary=True)
+            patch = (staged.stdout if staged.returncode == 0 else b"") + (
+                unstaged.stdout if unstaged.returncode == 0 else b""
+            )
+    except (OSError, subprocess.SubprocessError):
+        patch = b""
+
+    if patch and patch.strip():
+        archive_path = _run_dir(project_path, run_id) / "archives" / f"{agent_id}.patch"
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = archive_path.with_name(f"{archive_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            temp_path.write_bytes(patch)
+            temp_path.replace(archive_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+        archived_patch = str(archive_path)
+
+    _rmtree(worktree_dir)
+    return {"archived_patch": archived_patch, "removed": True}
+
+
+def _run_verify_cmd(repo_path: Path, verify_cmd: str, timeout: int) -> dict | None:
+    try:
+        proc = subprocess.run(
+            ["bash", "-lc", verify_cmd],
+            cwd=str(repo_path),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            env=_clean_env(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raw = exc.output if exc.output is not None else exc.stdout
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        tail = (raw or "")[-_VERIFY_OUTPUT_TAIL_CHARS:].strip()
+        return {
+            "ok": False,
+            "verify_failed": True,
+            "returncode": 124,
+            "timed_out": True,
+            "output": tail,
+            "error": f"Verification command timed out after {timeout}s",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "verify_failed": True,
+            "returncode": 127,
+            "output": str(exc),
+            "error": f"Failed to execute verification command: {exc}",
+        }
+
+    if proc.returncode != 0:
+        tail = (proc.stdout or "")[-_VERIFY_OUTPUT_TAIL_CHARS:].strip()
+        return {
+            "ok": False,
+            "verify_failed": True,
+            "returncode": proc.returncode,
+            "output": tail,
+            "error": f"Verification command failed with exit code {proc.returncode}",
+        }
+    return None
+
+
+def _in_progress_git_operation(repo_path: Path) -> str | None:
+    git_dir_proc = _git(["rev-parse", "--absolute-git-dir"], cwd=repo_path, check=False)
+    if git_dir_proc.returncode != 0:
+        return None
+    git_dir = Path(git_dir_proc.stdout.strip())
+    for marker, label in (
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ):
+        if (git_dir / marker).exists():
+            return label
+    return None
+
+
+def _log_merge_event(
+    project_path: Path,
+    run_id: str,
+    agent_id: str,
+    commit: str,
+    branch: str,
+    task_id: str | None,
+) -> None:
+    delphi_home = Path(os.environ.get("DELPHI_HOME", project_path / ".kvasir" / "delphi")).resolve()
+    db_path = delphi_home / "gestalt-work" / "state.sqlite3"
+    if not db_path.is_file():
+        return
+    payload = json.dumps(
+        {"agent_id": agent_id, "branch": branch, "commit": commit, "task_id": task_id},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True, timeout=10)
+        conn.execute("begin immediate")
+        row = conn.execute(
+            "select 1 from runs where run_id=? and project=?",
+            (run_id, str(project_path)),
+        ).fetchone()
+        if row is not None:
+            conn.execute(
+                "insert into events(run_id,actor,kind,payload_json,created_ns) values(?,?,?,?,?)",
+                (run_id, agent_id, "code_merged", payload, time.time_ns()),
+            )
+            conn.commit()
+        else:
+            conn.rollback()
+    except (sqlite3.Error, OSError):
+        if conn is not None:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def read_run_verify_cmd(project: str | Path, run_id: str) -> str | None:
+    """Best-effort lookup of config.verify_cmd from SQLite when the run exists."""
+    try:
+        _validate_identifier(run_id, "run_id")
+        project_path = _resolve_project(project)
+    except ValueError:
+        return None
+    delphi_home = Path(os.environ.get("DELPHI_HOME", project_path / ".kvasir" / "delphi")).resolve()
+    db_path = delphi_home / "gestalt-work" / "state.sqlite3"
+    if not db_path.is_file():
+        return None
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5)
+        row = conn.execute(
+            "select config_json from runs where run_id=? and project=?",
+            (run_id, str(project_path)),
+        ).fetchone()
+        if not row or not row[0]:
+            return None
+        config = json.loads(row[0])
+        if isinstance(config, dict):
+            cmd = config.get("verify_cmd")
+            if isinstance(cmd, str) and cmd.strip():
+                return cmd.strip()
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+    return None
+
+
+def locked_merge(
+    project: str | Path,
+    run_id: str,
+    agent_id: str,
+    repo_dir: str | Path,
+    *,
+    task_id: str | None = None,
+    verify_cmd: str | None = None,
+    verify_timeout: int = 300,
+) -> dict:
+    """Verify, lock, fast-forward check, and push worker commits to integration.git."""
+    _validate_identifier(run_id, "run_id")
+    _validate_identifier(agent_id, "agent_id")
+    if not isinstance(verify_timeout, int) or isinstance(verify_timeout, bool) or verify_timeout <= 0:
+        raise ValueError("verify_timeout must be a positive integer")
+    project_path = _resolve_project(project)
+    branch = _branch_name(run_id)
+    branch_ref = f"refs/heads/{branch}"
+    remote_ref = f"refs/remotes/origin/{branch}"
+    integration_repo = _integration_repo_path(project_path, run_id)
+
+    if not _is_initialized_integration_repo(integration_repo, branch):
+        raise ValueError(f"Integration repository is not initialized for run {run_id}")
+
+    repo_path = Path(repo_dir).expanduser().resolve()
+    if not repo_path.is_dir():
+        return {"ok": False, "error": f"Repository directory does not exist: {repo_dir}"}
+    if repo_path == project_path:
+        return {"ok": False, "error": "Refusing to merge directly from the project main workspace"}
+
+    local_head = _resolve_head_commit(repo_path)
+    if not local_head:
+        return {"ok": False, "error": f"Repository directory is not a valid git checkout with HEAD: {repo_path}"}
+
+    # Verify origin matches this run's local integration.git so locked_merge can never push elsewhere.
+    origin_proc = _git(["remote", "get-url", "origin"], cwd=repo_path, check=False)
+    if origin_proc.returncode != 0 or not origin_proc.stdout.strip():
+        return {"ok": False, "error": "Worker repository has no origin remote configured"}
+    try:
+        origin_path = Path(origin_proc.stdout.strip()).expanduser().resolve()
+    except OSError:
+        return {"ok": False, "error": "Worker repository origin does not point to integration.git"}
+    if origin_path != integration_repo.resolve():
+        return {
+            "ok": False,
+            "error": f"Worker repository origin ({origin_proc.stdout.strip()}) does not match {integration_repo}",
+        }
+
+    in_progress = _in_progress_git_operation(repo_path)
+    if in_progress:
+        return {
+            "ok": False,
+            "needs_commit": True,
+            "error": f"Unfinished git {in_progress} in progress; resolve or abort it before merging.",
+        }
+
+    status_proc = _git(["status", "--porcelain"], cwd=repo_path, check=False)
+    if status_proc.returncode != 0:
+        return {"ok": False, "error": f"Failed to inspect working tree status: {status_proc.stderr.strip()[:300]}"}
+    if status_proc.stdout.strip():
+        dirty_lines = [line.rstrip() for line in status_proc.stdout.splitlines() if line.strip()]
+        return {
+            "ok": False,
+            "needs_commit": True,
+            "error": "Working tree has uncommitted changes; commit or clean them before merging.",
+            "hint": "Run: git status, then `git add ... && git commit -m '...'`, then call merge again.",
+            "dirty_files": dirty_lines[:20],
+        }
+
+    pre_lock_remote_head = _resolve_ref_commit(repo_path, remote_ref)
+    if pre_lock_remote_head is None:
+        fetch_init = _git(
+            ["fetch", "--no-tags", "origin", f"+{branch_ref}:{remote_ref}"],
+            cwd=repo_path,
+            check=False,
+        )
+        if fetch_init.returncode != 0:
+            return {"ok": False, "error": f"Failed to fetch integration branch: {fetch_init.stderr.strip()[:300]}"}
+        pre_lock_remote_head = _resolve_ref_commit(repo_path, remote_ref)
+        if pre_lock_remote_head is None:
+            return {"ok": False, "error": f"Remote tracking ref {remote_ref} could not be resolved"}
+
+    ahead_proc = _git(["rev-list", "--count", f"{remote_ref}..HEAD"], cwd=repo_path, check=False)
+    if ahead_proc.returncode != 0:
+        return {"ok": False, "error": f"Failed to count commits ahead: {ahead_proc.stderr.strip()[:300]}"}
+    if int(ahead_proc.stdout.strip() or "0") == 0:
+        return {
+            "ok": False,
+            "nothing_to_merge": True,
+            "error": f"No commits ahead of origin/{branch}.",
+        }
+
+    effective_verify = verify_cmd.strip() if isinstance(verify_cmd, str) and verify_cmd.strip() else None
+    if effective_verify is not None:
+        failed = _run_verify_cmd(repo_path, effective_verify, verify_timeout)
+        if failed is not None:
+            return failed
+
+    # Keep merge.lock intact across lock/unlock cycles so concurrent callers share one inode.
+    lock_path = integration_repo / "merge.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            fetch_proc = _git(
+                ["fetch", "--no-tags", "origin", f"+{branch_ref}:{remote_ref}"],
+                cwd=repo_path,
+                check=False,
+            )
+            if fetch_proc.returncode != 0:
+                return {"ok": False, "error": f"Failed to fetch latest {branch}: {fetch_proc.stderr.strip()[:300]}"}
+
+            remote_head = _resolve_ref_commit(repo_path, remote_ref)
+            if not remote_head:
+                return {"ok": False, "error": f"Failed to resolve latest {remote_ref}"}
+
+            ancestor_proc = _git(["merge-base", "--is-ancestor", remote_ref, "HEAD"], cwd=repo_path, check=False)
+            if ancestor_proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "needs_rebase": True,
+                    "remote_head": remote_head,
+                    "hint": (
+                        f"Run: git fetch origin && git rebase origin/{branch}, "
+                        "resolve conflicts, re-run tests, then call merge again."
+                    ),
+                }
+
+            if local_head == remote_head:
+                return {
+                    "ok": False,
+                    "nothing_to_merge": True,
+                    "error": f"No commits ahead of origin/{branch}.",
+                }
+
+            if effective_verify is not None and remote_head != pre_lock_remote_head:
+                failed = _run_verify_cmd(repo_path, effective_verify, verify_timeout)
+                if failed is not None:
+                    return failed
+
+            # Strictly fast-forward push; never pass --force.
+            push_proc = _git(["push", "--no-verify", "origin", f"HEAD:{branch_ref}"], cwd=repo_path, check=False)
+            if push_proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "error": f"Fast-forward push to {branch} failed: {push_proc.stderr.strip()[:300]}",
+                    "hint": (
+                        f"Run: git fetch origin && git rebase origin/{branch}, "
+                        "resolve conflicts, re-run tests, then call merge again."
+                    ),
+                }
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    _log_merge_event(project_path, run_id, agent_id, local_head, branch, task_id)
+    return {
+        "ok": True,
+        "commit": local_head,
+        "branch": branch,
+        "agent_id": agent_id,
+        "task_id": task_id,
+    }
+
+
+def git_progress_summary(project: str | Path, run_id: str) -> dict:
+    """Return read-only progress metrics for <project>/.work/gestalt-work/<run_id>/integration.git."""
+    _validate_identifier(run_id, "run_id")
+    project_path = _resolve_project(project)
+    branch = _branch_name(run_id)
+    branch_ref = f"refs/heads/{branch}"
+    integration_repo = _integration_repo_path(project_path, run_id)
+
+    if not _is_initialized_integration_repo(integration_repo, branch):
+        raise ValueError(f"Integration repository is not initialized for run {run_id}")
+
+    head_commit = _resolve_ref_commit(integration_repo, branch_ref)
+    if not head_commit:
+        raise ValueError(f"Integration branch {branch} has no resolvable commit")
+
+    base_commit = _resolve_ref_commit(integration_repo, _BASE_REF)
+    if not base_commit:
+        project_head = _resolve_head_commit(project_path)
+        if project_head:
+            anc = _git(["merge-base", "--is-ancestor", project_head, head_commit], cwd=integration_repo, check=False)
+            if anc.returncode == 0:
+                base_commit = project_head
+    if not base_commit:
+        roots = _git(["rev-list", "--max-parents=0", head_commit], cwd=integration_repo, check=False)
+        root_lines = [line.strip() for line in roots.stdout.splitlines() if line.strip()] if roots.returncode == 0 else []
+        base_commit = root_lines[0] if root_lines else head_commit
+
+    if base_commit == head_commit:
+        commit_count = 0
+        recent_commits: list[dict] = []
+        diff_stat = ""
+    else:
+        rev_range = f"{base_commit}..{head_commit}"
+        count_proc = _git(["rev-list", "--count", rev_range], cwd=integration_repo)
+        commit_count = int(count_proc.stdout.strip() or "0")
+
+        log_proc = _git(
+            [
+                "log",
+                f"-n{_RECENT_COMMIT_LIMIT}",
+                "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1e",
+                rev_range,
+            ],
+            cwd=integration_repo,
+        )
+        recent_commits = []
+        for record in log_proc.stdout.split("\x1e"):
+            record = record.strip()
+            if not record:
+                continue
+            parts = record.split("\x1f")
+            if len(parts) == 5:
+                recent_commits.append(
+                    {
+                        "commit": parts[0],
+                        "short": parts[1],
+                        "author": parts[2],
+                        "timestamp": parts[3],
+                        "subject": parts[4],
+                    }
+                )
+
+        diff_proc = _git(["diff", "--stat", rev_range], cwd=integration_repo)
+        diff_stat = diff_proc.stdout.strip()
+
+    return {
+        "base_commit": base_commit,
+        "head_commit": head_commit,
+        "commit_count": commit_count,
+        "recent_commits": recent_commits,
+        "diff_stat": diff_stat,
+        "integration_branch": branch,
+        "integration_repo": str(integration_repo),
+    }
