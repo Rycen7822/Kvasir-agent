@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kvasir-agent"
-version = "0.3.0"
+version = "0.4.0"
 description = "Shared Python research, experiment, and Delphi engine for Kvasir-agent (Pi & Antigravity)."
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"

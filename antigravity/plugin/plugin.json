@@ -1,7 +1,7 @@
 {
   "name": "kvasir-agent",
   "displayName": "Kvasir Agent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "MCP server bundle for Kvasir-agent (core experiment/evidence/Delphi/cycle tools plus Hugging Face, Papers with Code, and read-only alphaXiv discovery). Pair with project-local skills in .agents/skills/ or pass --global-skills.",
   "repository": "https://github.com/Rycen7822/Kvasir-agent",
   "suggestedPrompts": [

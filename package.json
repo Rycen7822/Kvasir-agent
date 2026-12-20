@@ -1,6 +1,6 @@
 {
   "name": "@rycen7822/kvasir-agent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Research plugin for Pi & Antigravity (AGY): bounded experiment loops, Delphi multi-agent workflows, literature MCPs, and local PDF parsing.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",

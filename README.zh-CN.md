@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v0.3.0-blue" alt="Release v0.3.0" />
+  <img src="https://img.shields.io/badge/release-v0.4.0-blue" alt="Release v0.4.0" />
   <img src="https://img.shields.io/badge/hosts-Pi%20%7C%20Antigravity%20(AGY)-6f42c1" alt="宿主：Pi 与 Antigravity (AGY)" />
   <img src="https://img.shields.io/badge/python-%E2%89%A53.10-3776ab" alt="Python >=3.10" />
   <img src="https://img.shields.io/badge/node-%E2%89%A522.19%20(Pi)-339933" alt="Node.js >=22.19 (Pi)" />

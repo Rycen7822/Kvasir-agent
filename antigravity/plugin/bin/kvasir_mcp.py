@@ -50,7 +50,7 @@ from kvasir_agent.services.redaction import redact_text  # noqa: E402
 
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "kvasir-agent"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 SERVER_INSTRUCTIONS = (
     "Kvasir-agent research tools for Antigravity. Always pass `project` as the absolute research project "
     "directory (never a plugin directory). Core tools: ka_research_status (read-only), ka_experiment "
