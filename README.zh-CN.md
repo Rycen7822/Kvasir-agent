@@ -11,6 +11,7 @@
   <img src="https://img.shields.io/badge/python-%E2%89%A53.10-3776ab" alt="Python >=3.10" />
   <img src="https://img.shields.io/badge/node-%E2%89%A522.19%20(Pi)-339933" alt="Node.js >=22.19 (Pi)" />
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-informational" alt="平台：Linux | WSL2" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a>
 </p>
 
 <p align="center">
@@ -187,3 +188,9 @@ Kvasir-agent/
 - **有界研究循环与防坍塌机制**：[MIRA](https://arxiv.org/abs/2610.02525)、[Auto-claude-code-research-in-sleep (ARIS)](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep)、[Agent4Sci](https://arxiv.org/abs/2610.28763)、[AI-Scientist-v3](https://github.com/SakanaAI/AI-Scientist-v3)
 - **想法管理、研究品味、反膨胀与单边验证**：[OSVerify](https://arxiv.org/abs/2610.18089)、[AIM](https://arxiv.org/abs/2609.38445)、[ResearchStudio-Idea](https://github.com/microsoft/ResearchStudio)、[IdeaScientist](https://github.com/jiarui-liu/IdeaScientist)、[InsightPro](https://github.com/Einsia/InsightPro)、[BVSR](https://github.com/zou-group/BVSR)、[TasteGap](https://github.com/ziyuuc/TasteGap)、[Old Ideas, Novel Problems](https://github.com/allenai/novelty-eval)、[Second Opinions or Echoes](https://github.com/yuxiangwei0808/llm-review-panels)
 - **自主研究生态参考**：[autoresearch](https://github.com/karpathy/autoresearch)、[EvoScientist](https://github.com/EvoScientist/EvoScientist)、[ai-researcher](https://github.com/hkuds/ai-researcher)、[AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2)、[AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory)、[ml-intern](https://github.com/huggingface/ml-intern)、[PaperDraw](https://github.com/xzx34/PaperDraw)
+
+---
+
+## 许可证
+
+本仓库采用 **MIT + NO CLAUDE License（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）** 许可协议，全文见 [LICENSE](LICENSE)。仓库内引入或适配的第三方组件保留其各自的上游许可证与声明（见 [skills/paper-draw/NOTICE](skills/paper-draw/NOTICE)、[skills/docling/SKILL.md](skills/docling/SKILL.md) 及 [delphi/ponder-forge/licenses/](delphi/ponder-forge/licenses/)）。

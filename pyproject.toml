@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.21"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,6 +7,8 @@ name = "kvasir-agent"
 version = "0.3.0"
 description = "Shared Python research, experiment, and Delphi engine for Kvasir-agent (Pi & Antigravity)."
 readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Kvasir-agent Hermes adaptation" }]
 dependencies = [

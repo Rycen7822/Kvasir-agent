@@ -11,6 +11,7 @@
   <img src="https://img.shields.io/badge/python-%E2%89%A53.10-3776ab" alt="Python >=3.10" />
   <img src="https://img.shields.io/badge/node-%E2%89%A522.19%20(Pi)-339933" alt="Node.js >=22.19 (Pi)" />
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-informational" alt="Platform: Linux | WSL2" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a>
 </p>
 
 <p align="center">
@@ -189,3 +190,9 @@ The research loop, guardrails, and Delphi workflows also draw inspiration from:
 - **Autonomous Research Ecosystem**: [autoresearch](https://github.com/karpathy/autoresearch), [EvoScientist](https://github.com/EvoScientist/EvoScientist), [ai-researcher](https://github.com/hkuds/ai-researcher), [AI-Scientist-v2](https://github.com/SakanaAI/AI-Scientist-v2), [AgentLaboratory](https://github.com/SamuelSchmidgall/AgentLaboratory), [ml-intern](https://github.com/huggingface/ml-intern), [PaperDraw](https://github.com/xzx34/PaperDraw)
 
 *(Model-training pipelines and standalone orchestration harnesses from upstream papers are intentionally excluded.)*
+
+---
+
+## License
+
+This repository is licensed under the **MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)** — see [LICENSE](LICENSE). Bundled or adapted third-party components retain their respective upstream licenses and attribution notices (see [skills/paper-draw/NOTICE](skills/paper-draw/NOTICE), [skills/docling/SKILL.md](skills/docling/SKILL.md), and [delphi/ponder-forge/licenses/](delphi/ponder-forge/licenses/)).
