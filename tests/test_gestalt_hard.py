@@ -1150,6 +1150,10 @@ def test_hard_workflow_referee_watchdog_resets_stuck_generation_and_rotates(tmp_
     logs: list[str] = []
 
     def mock_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert isinstance(schema, dict)
+        assert workspace == "inherit"
+        assert isinstance(model, str) and model
+
         async def _run():
             if type_name == "research":
                 observed["referee_calls"].append((role, prompt))

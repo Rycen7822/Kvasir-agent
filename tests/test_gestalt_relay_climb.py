@@ -514,6 +514,11 @@ def test_relay_workflow_e2e_diversity_tapering_referee_reset_and_full_wipe(tmp_p
         return json.loads(proc.stdout)
 
     def mock_agent(*, prompt: str, schema: dict, role: str, type_name: str, workspace: str, model: str):
+        assert isinstance(schema, dict)
+        assert type_name in {"self", "research"}
+        assert workspace == "inherit"
+        assert isinstance(model, str) and model
+
         async def _run():
             nonlocal wave1_completed_count
             if role.startswith("Relay Hint "):
