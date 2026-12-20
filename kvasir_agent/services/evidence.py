@@ -1,6 +1,7 @@
 """Five research operations over explicit project state and immutable requests."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -329,10 +330,110 @@ class EvidenceService:
         except (EvidenceError, KeyError, TypeError, AttributeError, ValueError):
             return ["corrupt_import"]
 
+    def _verify_run_receipt(self, record):
+        issues = list(self.run_issues(record))
+        run_dir = self.state.path(f"runs/{record['run_id']}")
+        receipt = record.get("execution_receipt")
+        if not isinstance(receipt, dict) or receipt.get("exit_code") != 0 or receipt.get("timed_out"):
+            issues.append("missing_or_invalid_execution_receipt")
+        else:
+            for log_name, key in (("stdout.log", "stdout_sha256"), ("stderr.log", "stderr_sha256")):
+                expected = receipt.get(key)
+                log_path = run_dir / log_name
+                if expected is None or not log_path.is_file():
+                    issues.append("receipt_log_missing:" + log_name)
+                elif hashlib.sha256(log_path.read_bytes()).hexdigest() != expected:
+                    issues.append("receipt_log_hash_mismatch:" + log_name)
+        for artifact in record.get("artifacts", []):
+            expected = artifact.get("sha256")
+            if not isinstance(expected, str) or len(expected) != 64:
+                issues.append("artifact_missing_sha256:" + str(artifact.get("path", "")))
+                continue
+            try:
+                p = within(run_dir, artifact["path"], exists=True)
+                if hashlib.sha256(p.read_bytes()).hexdigest() != expected:
+                    issues.append("artifact_hash_mismatch:" + artifact["path"])
+            except (EvidenceError, OSError):
+                issues.append("artifact_unavailable")
+        return sorted(set(issues))
+
+    def _check_claim_map(self, claim_map_path):
+        from .research_records import ResearchRecords
+        issues, evidence = [], []
+        try:
+            doc = read_json(within(self.state.project, claim_map_path, exists=True))
+        except EvidenceError as exc:
+            return [exc.kind], []
+        if not isinstance(doc, dict) or not isinstance(doc.get("claims"), list) or not doc["claims"]:
+            return ["invalid_claim_map"], []
+        for path_key, sha_key in (("deliverable_path", "deliverable_sha256"), ("report_path", "report_sha256")):
+            if path_key in doc or sha_key in doc:
+                rel, expected = doc.get(path_key), doc.get(sha_key)
+                if not isinstance(rel, str) or not isinstance(expected, str) or len(expected) != 64:
+                    issues.append("deliverable_receipt_invalid")
+                else:
+                    try:
+                        target = within(self.state.project, rel, exists=True)
+                        if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                            issues.append("deliverable_hash_mismatch")
+                    except (EvidenceError, OSError):
+                        issues.append("deliverable_missing")
+        records_svc = ResearchRecords(str(self.state.project))
+        run_cache: dict[str, list[str]] = {}
+
+        def check_run(rid: str) -> list[str]:
+            if rid not in run_cache:
+                try:
+                    run_cache[rid] = self._verify_run_receipt(self.state.read_run(rid))
+                except EvidenceError as exc:
+                    run_cache[rid] = [exc.kind]
+            return run_cache[rid]
+
+        for index, claim in enumerate(doc["claims"]):
+            if not isinstance(claim, dict):
+                issues.append(f"claim[{index}]:invalid_entry")
+                continue
+            cid = str(claim.get("claim_id") or f"claim_{index}")
+            trust = claim.get("current_trust")
+            if trust in {"revoked", "suspended", "stale_dependency"}:
+                issues.append(f"{cid}:untrusted_claim:{trust}")
+            run_ids = [r for r in (claim.get("run_ids") or []) if isinstance(r, str) and r.strip()]
+            record_ids = [r for r in (claim.get("record_ids") or []) if isinstance(r, str) and r.strip()]
+            verdict_id = claim.get("verdict_id") if isinstance(claim.get("verdict_id"), str) and claim.get("verdict_id").strip() else None
+            if not (run_ids or record_ids or verdict_id):
+                issues.append(f"{cid}:bare_passed_label_without_evidence")
+                evidence.append({"claim_id": cid, "issues": ["bare_passed_label_without_evidence"]})
+                continue
+            claim_issues = [f"run:{rid}:{x}" for rid in run_ids for x in check_run(rid)]
+            if record_ids:
+                rec_issues, _ = records_svc.inspect(record_ids)
+                claim_issues.extend(f"record:{x}" for x in rec_issues)
+            issues.extend(f"{cid}:{x}" for x in claim_issues)
+            evidence.append({"claim_id": cid, "run_ids": run_ids, "record_ids": record_ids,
+                             "verdict_id": verdict_id, "issues": claim_issues})
+        for key in ("embedded_receipts", "embedded_run_receipts"):
+            raw_receipts = doc.get(key)
+            if raw_receipts is None:
+                continue
+            if not isinstance(raw_receipts, list):
+                issues.append(f"{key}:must_be_list")
+                continue
+            for idx, item in enumerate(raw_receipts):
+                if not isinstance(item, dict):
+                    issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
+                    continue
+                rid = item.get("run_id")
+                if isinstance(rid, str) and rid.strip():
+                    issues.extend(f"{key}[{idx}]:{rid}:{x}" for x in check_run(rid))
+                elif not item.get("verdict_id") and not item.get("sha256"):
+                    issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
+        return sorted(set(issues)), evidence
+
     def check(self, spec_path):
         self.ready()
         spec = self.document(spec_path, "check")
         issues, evidence = [], []
+        integrity_check = "not_performed"
         assessment = {"execution": "not_assessed", "integrity": "not_assessed",
                       "comparability": "not_assessed", "statistical_support": "not_assessed", "review": "not_assessed"}
         if spec["target"] == "environment":
@@ -352,6 +453,11 @@ class EvidenceService:
             issues, evidence = ResearchRecords(str(self.state.project)).inspect(spec["record_ids"])
             if any(row.get("kind") == "review" for row in evidence):
                 assessment["review"] = "saved_bindings_checked" if not issues else "stale_or_invalid"
+        elif spec["target"] == "claim_map":
+            issues, evidence = self._check_claim_map(spec["claim_map_path"])
+            integrity_check = "embedded_receipts"
+            assessment["integrity"] = "embedded_receipts_verified" if not issues else "failed"
+            assessment["execution"] = "verified_receipts" if not issues else "incomplete"
         elif spec["target"] == "import":
             import_id = spec["import_id"]
             try:
@@ -390,7 +496,7 @@ class EvidenceService:
         report_id = "c_" + uuid4().hex
         report = {"schema_version": 1, "report_id": report_id, "created_at": now(), "spec": spec,
                   "status": "passed" if not issues else "failed", "issues": issues, "evidence": evidence,
-                  "assessment": assessment, "integrity_check": "not_performed", "scientific_validity": "not_assessed"}
+                  "assessment": assessment, "integrity_check": integrity_check, "scientific_validity": "not_assessed"}
         with self.state.locked():
             self.ready()
             path = self.state.write(f"artifacts/checks/{report_id}.json", report)

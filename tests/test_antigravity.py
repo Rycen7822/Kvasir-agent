@@ -708,3 +708,50 @@ def test_agy_cycle_clean_reset_stages_stripped_workspace_and_brief(tmp_path):
     )
     assert bad_ref["isError"] is True and bad_ref["structuredContent"]["error_type"] == "invalid_git_ref"
     assert call_cycle({"project": str(project), "action": "status", "cycle_id": cid})["structuredContent"]["round"] == 2
+
+
+def test_agy_challenge_probe_inconclusive_and_finish_claim_map(tmp_path):
+    import hashlib
+
+    project, raw_call = _init_agy_cycle_caller(tmp_path)
+    call_cycle = lambda args: raw_call(args)["structuredContent"]
+
+    cid = call_cycle({
+        "project": str(project), "action": "start", "goal": "Stress-test incumbent",
+        "rounds": 6, "minutes": 60, "launches": 8,
+    })["cycle_id"]
+
+    # Round 1 sets incumbent; rounds 2-3 skip challenge_probe -> co-evolution notice triggers.
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    call_cycle({
+        "project": str(project), "action": "record_round", "cycle_id": cid,
+        "summary": "Incumbent M1", "direction": "m1", "intent": "explore_new",
+        "outcome": "established", "incumbent": {"summary": "M1 v1", "metric": "0.80"},
+    })
+    for r in (2, 3):
+        call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+        rec = call_cycle({
+            "project": str(project), "action": "record_round", "cycle_id": cid,
+            "summary": f"Round {r}", "direction": f"m{r}", "intent": "discriminate", "outcome": "inconclusive",
+        })
+    assert rec["meta_review_notice"] and "challenge_probe" in rec["meta_review_notice"]
+
+    # Round 4 runs challenge_probe with inconclusive outcome.
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    probe = call_cycle({
+        "project": str(project), "action": "record_round", "cycle_id": cid,
+        "summary": "Adversarial hard-case exposes boundary sensitivity",
+        "direction": "m1", "intent": "challenge_probe", "outcome": "inconclusive",
+    })
+    assert probe["ok"] is True
+    assert "unchallenged" not in (probe["meta_review_notice"] or "")
+
+    fin = call_cycle({
+        "project": str(project), "action": "finish", "cycle_id": cid,
+        "summary": "Honest inconclusive final report.",
+    })
+    assert fin["ok"] is True and fin["claim_map_path"]
+    claim_map = json.loads(Path(fin["claim_map_path"]).read_text(encoding="utf-8"))
+    report_bytes = Path(fin["report_path"]).read_bytes()
+    assert claim_map["report_sha256"] == hashlib.sha256(report_bytes).hexdigest()
+    assert any(c["intent"] == "challenge_probe" and c["outcome"] == "inconclusive" for c in claim_map["claims"])

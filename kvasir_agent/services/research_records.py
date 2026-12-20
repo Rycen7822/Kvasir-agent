@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import re
 import shutil
 
@@ -26,9 +27,10 @@ class ResearchRecords:
     def read_document(self, path):
         return validate_document(read_json(within(self.state.project, path, exists=True)), "research")
 
-    def material_issues(self, document, materials=None):
+    def material_issues(self, document, materials=None, material_hashes=None):
         issues, limitations = [], []
         materials = materials or {}
+        material_hashes = material_hashes or {}
 
         def material_path(item):
             if item["path"] in materials:
@@ -43,8 +45,14 @@ class ResearchRecords:
             files += [metadata["target"]]
             if metadata["outcome"] == "approved" and metadata["unresolved"]:
                 issues.append("approved_review_has_unresolved_issues")
+            if metadata["outcome"] == "approved" and metadata.get("repair_kind") in {"presentation", "research"}:
+                issues.append("approved_review_requires_repair_kind_none")
+            if metadata["outcome"] == "approved" and metadata.get("evidence_outcome") == "inconclusive":
+                limitations.append("reliable_inconclusive_finding")
             limitations.append("reviewer_and_outcome_are_declared")
         if document["kind"] == "claim":
+            if metadata["status"] == "inconclusive":
+                limitations.append("claim_inconclusive")
             if metadata.get("scope_relation") in {"narrowed_requires_independent_test", "diagnostic_pivot"}:
                 indep = metadata.get("independent_validation_run_ids") or []
                 prior_failed = set(metadata.get("prior_failed_run_ids") or [])
@@ -58,6 +66,17 @@ class ResearchRecords:
                     issues.append("content_missing:" + item["path"])
             except (EvidenceError, OSError):
                 issues.append("content_missing:" + item["path"])
+        for orig_path, expected_sha in material_hashes.items():
+            if orig_path not in materials:
+                continue
+            try:
+                path = self.state.path(materials[orig_path])
+                if not path.is_file():
+                    issues.append("content_missing:" + orig_path)
+                elif hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha:
+                    issues.append("material_snapshot_modified:" + orig_path)
+            except (EvidenceError, OSError):
+                issues.append("content_missing:" + orig_path)
         if document["kind"] == "source":
             coverage = metadata["coverage"]
             if coverage["mode"] != "fulltext":
@@ -155,7 +174,7 @@ class ResearchRecords:
                 items += document["metadata"]["locators"]
             if document["kind"] == "review":
                 items += [document["metadata"]["target"]]
-            materials = {}
+            materials, material_hashes = {}, {}
             try:
                 for item in items:
                     if item["path"] in materials:
@@ -166,8 +185,10 @@ class ResearchRecords:
                     copy = snapshot / f"material-{len(materials)}{source.suffix[:16]}"
                     shutil.copyfile(source, copy)
                     materials[item["path"]] = str(copy.relative_to(self.state.root))
+                    material_hashes[item["path"]] = hashlib.sha256(copy.read_bytes()).hexdigest()
                 self.state.write(relative, {"schema_version": 1, "revision": revision,
-                                           "registered_at": now(), "document": document, "materials": materials})
+                                           "registered_at": now(), "document": document,
+                                           "materials": materials, "material_hashes": material_hashes})
             except Exception:
                 # write() can fail during directory fsync after publishing JSON.
                 # A published record must retain its material copies.
@@ -241,7 +262,9 @@ class ResearchRecords:
                 if key in memo:
                     return memo[key]
                 document = saved["document"]
-                failures, limitations = self.material_issues(document, saved.get("materials"))
+                failures, limitations = self.material_issues(
+                    document, saved.get("materials"), saved.get("material_hashes")
+                )
                 if "materials" not in saved:
                     limitations.append("legacy_materials_not_snapshotted")
                 for reference in self.references(document):

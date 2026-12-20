@@ -21,14 +21,14 @@ description: Run research experiments and inspect project-local evidence with Kv
 |`ka_research_status`|—|`project`|Opt:`run_id`|Read saved project/run state without filesystem changes.|
 |`ka_experiment`|`run`|`project`,`action`,`spec_path`,`idempotency_key`|**Forbids** `run_id`|Validate `RunSpec` and start managed run (same key reuses saved run).|
 |`ka_experiment`|`stop`|`project`,`action`,`run_id`|**Forbids** `spec_path`,`idempotency_key`|Stop recorded run and preserve terminal facts.|
-|`ka_evidence`|`check`|`project`,`action`,`spec_path`|—|Inspect evidence via `CheckSpec` and save report (returns even if insufficient; claim checks resolve saved metrics & seeds).|
+|`ka_evidence`|`check`|`project`,`action`,`spec_path`|—|Inspect evidence via `CheckSpec` (`environment|run|claim|import|comparison|research|claim_map`); `claim_map` verifies embedded SHA-256 execution receipts & rejects bare `"passed"` labels.|
 |`ka_evidence`|`import`|`project`,`action`,`spec_path`|—|Preserve external results marked `external_unverified`.|
 
 ## 4. Execution & Evidence Flow (`[FILE]`=native edit, `[TOOL]`=Kvasir tool, `[DECIDE]`=interpretation)
 1. **Prepare Spec (`[FILE]`)**: Read [file contracts](../../docs/EVIDENCE_SPECS.md) and load ONLY the matching example/schema. Write JSON specs via native tools. Environment declares evaluator/dataset paths & metric; experiments reference a completed baseline with available metrics & matching settings; no hashes needed.
 2. **Launch & Runtime (`[TOOL]`)**: Call `ka_experiment(action="run", spec_path, idempotency_key)`. Subprocess receives `KVASIR_RUN_DIR`, `KVASIR_RUN_ID`, `KVASIR_SEED` — store outputs under `KVASIR_RUN_DIR`. Wrapper logs, parses metric, and records completion after the Pi turn ends (no repeated hashing).
    - **Clean-overlay (RunSpec v2, opt)**: Set `clean_overlay: {enabled, keep_files, base_ref?}` to run & verify in a throwaway clean tree + `TMPDIR` (surfaces `clean_overlay_verified` in detailed receipt; catches hidden untracked workspace dependencies before incumbent promotion).
-3. **Observe & Check (`[TOOL]`→`[DECIDE]`)**: Poll `ka_research_status` (or `ka_experiment(action="stop")`); run `ka_evidence(action="check"|"import")` as needed. Keep labels separate:
+3. **Observe & Check (`[TOOL]`→`[DECIDE]`)**: Poll `ka_research_status` (or `ka_experiment(action="stop")`); run `ka_evidence(action="check"|"import")` as needed. Comparisons surface `censoring`, `validation_reuse_warning`, and `cost_separation`; `claim_map` checks verify `execution_receipt` + artifact/log SHA-256 hashes. Keep labels separate:
    - `completed`: process exit 0 (NOT byte integrity or scientific validity; metric issues don't rewrite exit).
    - `evidence_status=recorded`: metric & outputs saved (not scientific certification).
    - `derivation_status=partial`: downstream derivation incomplete.

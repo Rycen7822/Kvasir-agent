@@ -30,7 +30,8 @@ export function registerKvasir(pi: ExtensionAPI) {
       direction: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
       intent: Type.Optional(Type.Union([
         Type.Literal("explore_new"), Type.Literal("refine_incumbent"), Type.Literal("discriminate"),
-        Type.Literal("verify_robustness"), Type.Literal("surgical_repair"), Type.Literal("explain_fixed"),
+        Type.Literal("verify_robustness"), Type.Literal("challenge_probe"),
+        Type.Literal("surgical_repair"), Type.Literal("explain_fixed"),
       ])),
       decision: Type.Optional(Type.Union([
         Type.Literal("continue"), Type.Literal("supplement"), Type.Literal("pivot"),
@@ -41,7 +42,8 @@ export function registerKvasir(pi: ExtensionAPI) {
       ])),
       prev_outcome: Type.Optional(Type.Union([
         Type.Literal("completed"), Type.Literal("established"), Type.Literal("exploratory"),
-        Type.Literal("refuted"), Type.Literal("stalled"), Type.Literal("failed"), Type.Literal("partial"),
+        Type.Literal("inconclusive"), Type.Literal("refuted"), Type.Literal("stalled"),
+        Type.Literal("failed"), Type.Literal("partial"),
       ])),
       incumbent: Type.Optional(Type.Object(recordFields, { additionalProperties: false })),
       diagnostic_lead: Type.Optional(Type.Object({

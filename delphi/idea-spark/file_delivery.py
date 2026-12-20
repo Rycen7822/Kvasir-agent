@@ -57,25 +57,34 @@ def prepare_file(args, *, artifact_id: str | None = None) -> dict:
 _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _DISPLAY_MATH_RE = re.compile(r"\$\$.+?\$\$|\\\[.+?\\\]", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"(?<!\$)\$(?!\$|\s)[^$\n]+?(?<!\s)\$(?!\$)|\\\(.+?\\\)")
+_HARD_CASE_SIGNAL_RE = re.compile(
+    r"\b(?:hard[\s-]?case|failure[\s-]?case|failure\s+mode|counterexample|adversarial|stress[\s-]?test|diagnostic\s+challenge|breaks?\s+(?:the\s+)?baseline|fails?\s+when)\b"
+    r"|反例|困难样本|边界失效|失败情形|对抗",
+    re.IGNORECASE,
+)
 
 
 def _ideacard_bloat_metrics(text: str) -> dict:
-    """Advisory Stage-1 IdeaCard size/equation telemetry (never rejects receipts)."""
+    """Advisory Stage-1 IdeaCard size/equation/hard-case telemetry (never rejects receipts)."""
     stripped = _FENCED_CODE_RE.sub("", text)
     display_eqs = len(_DISPLAY_MATH_RE.findall(stripped))
     no_display = _DISPLAY_MATH_RE.sub("", stripped)
     inline_math = len(_INLINE_MATH_RE.findall(no_display))
     words = len(re.findall(r"\S+", text))
+    has_hard_case = bool(_HARD_CASE_SIGNAL_RE.search(text))
     warnings = []
     if display_eqs > 0:
         warnings.append("stage1_display_equations_detected")
     if words > 750:
         warnings.append("stage1_ideacard_word_count_high")
+    diagnostic_notes = [] if has_hard_case else ["stage1_missing_hard_case_challenge"]
     return {
         "word_count": words,
         "char_count": len(text),
         "display_equation_count": display_eqs,
         "inline_math_count": inline_math,
+        "has_hard_case_signal": has_hard_case,
+        "diagnostic_notes": diagnostic_notes,
         "warnings": warnings,
     }
 

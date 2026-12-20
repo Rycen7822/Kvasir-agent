@@ -473,3 +473,38 @@ test('clean_reset stages stripped incumbent workspace, isolates executor context
   });
   assert.ok(meta.includes('clean_reset: true') && meta.includes('stretch_target'));
 });
+
+test('challenge_probe co-evolution notice, inconclusive outcome, and finish claim-map.json with report_sha256',async t=>{
+  const {cycle,ctx}=await setup(t,async role=>reply(role==='critic'?'Advisory critique.':'Completed probe.'));
+  await cycle.start(ctx,'Co-evolve capability and challenge',{rounds:6,minutes:60,launches:8});
+
+  // Round 1 establishes incumbent; rounds 2-3 do not challenge it -> metaReviewNotice suggests challenge_probe.
+  await cycle.decision('execute','Baseline probe',ctx,undefined,{direction:'m1',intent:'explore_new'});
+  await cycle.boundary(boundary(),ctx);
+  await cycle.decision('execute','Second round',ctx,undefined,{
+    direction:'m1',intent:'discriminate',incumbent:{summary:'M1 v1',metric:'0.80'},prevOutcome:'established',
+  });
+  await cycle.boundary(boundary(),ctx);
+  await cycle.decision('execute','Third round without challenge',ctx,undefined,{direction:'m2',intent:'explore_new'});
+  await cycle.boundary(boundary(),ctx);
+  const noticeBefore=(cycle.status() as any).meta_review_notice as string|undefined;
+  assert.ok(noticeBefore && noticeBefore.includes('challenge_probe'));
+
+  // Running a challenge_probe round with inconclusive outcome clears the unchallenged-incumbent reason.
+  await cycle.decision('execute','Construct adversarial hard-case for M1 v1',ctx,undefined,{
+    direction:'m1',intent:'challenge_probe',prevOutcome:'inconclusive',
+  });
+  await cycle.boundary(boundary(),ctx);
+  const ledgerText=await readFile(join(cycle.store!.directory,'ledger.md'),'utf8');
+  assert.ok(ledgerText.includes('challenge_probe'));
+  assert.ok(ledgerText.includes('inconclusive'));
+
+  const fin=await cycle.decision('finish','Honest inconclusive summary after hard-case probe.',ctx);
+  assert.equal(fin.status,'completed');
+  assert.ok(fin.claim_map_path);
+  const claimMap=JSON.parse(await readFile(fin.claim_map_path!,'utf8'));
+  const reportText=await readFile(fin.report_path!,'utf8');
+  const {createHash}=await import('node:crypto');
+  assert.equal(claimMap.report_sha256,createHash('sha256').update(reportText,'utf8').digest('hex'));
+  assert.ok(claimMap.claims.some((c:any)=>c.claim_id==='FINAL'));
+});

@@ -137,9 +137,39 @@ def compare(service, protocol):
                   origin_unknown=sum(r["result_origin"]["kind"] == "unknown" for r in attempts))
     walls = [row["cost"].get("managed_wall_seconds") for row in attempts]
     known_walls = [value for value in walls if value is not None]
+    scope_counts = Counter()
+    for row in attempts:
+        for entry in row["cost"].get("entries", []):
+            scope = entry.get("scope")
+            if scope in {"run", "search", "selected_candidate"}:
+                scope_counts[scope] += 1
+    censored_attempts = counts["timed_out"] + counts["failed"] + counts["cancelled"] + counts["interrupted"]
+    censoring = {
+        "timed_out": counts["timed_out"],
+        "failed": counts["failed"],
+        "cancelled": counts["cancelled"],
+        "interrupted": counts["interrupted"],
+        "censored_attempts": censored_attempts,
+        "censored_rate": (censored_attempts / counts["attempted"]) if counts["attempted"] else 0.0,
+    }
+    validation_reuse_warning = (
+        "Retrospective protocol or reused/cached results risk validation-set contamination; "
+        "confirm on an untouched holdout or fresh runs."
+        if protocol["timing"] == "retrospective" or counts["declared_reused"] > 0
+        else None
+    )
+    cost_separation = {
+        "run_entries": scope_counts["run"],
+        "search_entries": scope_counts["search"],
+        "selected_candidate_entries": scope_counts["selected_candidate"],
+        "search_cost_reported": scope_counts["search"] > 0,
+    }
     evidence = {"protocol_id": protocol["protocol_id"], "protocol": protocol, "attempts": attempts,
                 "denominator": dict(counts), "pairs": paired,
                 "descriptive": {"mean_directional_improvement": sum(x / len(deltas) for x in deltas) if deltas else None},
+                "censoring": censoring,
+                "validation_reuse_warning": validation_reuse_warning,
+                "cost_separation": cost_separation,
                 "budget_basis": "wall_timeout_only", "total_cost": "unknown",
                 "managed_attempt_wall_seconds": sum(known_walls),
                 "wall_cost_coverage": {"known": len(known_walls), "attempts": len(attempts)},

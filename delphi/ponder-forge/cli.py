@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 try:
+    from .claims import dispatch_update
     from .delegation import prepare_delegations, record_dispatch, report_content
     from .gates import evaluate_gate
     from .planner import plan_run, task_board
@@ -18,6 +19,7 @@ try:
     from .swarm import normalize_swarm_budget
     from .verifier import verify_run
 except ImportError:
+    from claims import dispatch_update
     from delegation import prepare_delegations, record_dispatch, report_content
     from gates import evaluate_gate
     from planner import plan_run, task_board
@@ -114,9 +116,18 @@ def cmd_verify(args):
     if args.mode == "final":
         draft = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
         payload = {"mode": "final", "draft": draft}
+    elif args.mode == "check_report":
+        spec = _load_json_file(args.file)
+        if "draft_path" in spec and "draft" not in spec:
+            spec["draft"] = Path(spec["draft_path"]).read_text(encoding="utf-8")
+        payload = {**spec, "mode": "check_report"}
     else:
         payload = {**_load_json_file(args.file), "mode": "local"}
     return verify_run(_store(), args.run_id, payload)
+
+
+def cmd_update(args):
+    return dispatch_update(_store(), args.run_id, _load_json_file(args.file))
 
 
 def cmd_gate(args):
@@ -173,9 +184,13 @@ def build_parser():
     p.set_defaults(handler=cmd_submit_report)
     p = sub.add_parser("verify")
     p.add_argument("--run-id", required=True)
-    p.add_argument("--mode", choices=("final", "local"), default="final")
+    p.add_argument("--mode", choices=("final", "local", "check_report"), default="final")
     p.add_argument("--file", required=True)
     p.set_defaults(handler=cmd_verify)
+    p = sub.add_parser("update")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--file", required=True)
+    p.set_defaults(handler=cmd_update)
     p = sub.add_parser("finalize")
     p.add_argument("--run-id", required=True)
     p.add_argument("--file")

@@ -87,3 +87,32 @@ def test_missing_pair_duplicate_valid_and_failed_attempt_have_explicit_denominat
     assert report["denominator"]["failed"] == 1
     assert report["denominator"]["excluded"] == 1
     assert len(report["attempts"]) == 4
+    assert report["censoring"]["failed"] == 1
+    assert report["censoring"]["censored_attempts"] == 1
+    assert report["censoring"]["censored_rate"] == pytest.approx(0.25)
+    assert report["validation_reuse_warning"] is None
+    assert report["cost_separation"]["search_cost_reported"] is False
+
+
+def test_comparison_flags_retrospective_validation_reuse_and_cost_separation(project):
+    root, _, _ = project
+    proto = protocol_for(project)
+    proto["timing"] = "retrospective"
+    write(root / "protocol.json", proto)
+
+    def add_search_cost(spec):
+        spec["cost_path"] = "cost.json"
+        code = (
+            "import json, os, pathlib; p = pathlib.Path(os.environ['KVASIR_RUN_DIR']); "
+            "(p / 'metrics.json').write_text(json.dumps({'score': 0.8})); "
+            "(p / 'cost.json').write_text(json.dumps({'schema_version': 1, 'run_id': os.environ['KVASIR_RUN_ID'], "
+            "'entries': [{'resource': 'wall_seconds', 'unit': 's', 'basis': 'observed', 'value': 12.0, 'scope': 'search'}]}))"
+        )
+        spec["command"] = [spec["command"][0], "-c", code]
+
+    b = bound_run(project, 1, "baseline", "retro-base", change=add_search_cost)
+    bound_run(project, 1, "experiment", "retro-cand", b)
+    _, report = check(project)
+    assert report["validation_reuse_warning"] and "validation-set contamination" in report["validation_reuse_warning"]
+    assert report["cost_separation"]["search_cost_reported"] is True
+    assert report["cost_separation"]["search_entries"] == 1

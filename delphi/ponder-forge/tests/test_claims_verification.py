@@ -1,0 +1,293 @@
+"""Behavioral tests for Colombo P0/P2 claim trust, firewall, repair routing, and claim-map."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+from claims import (
+    challenge_claim,
+    evaluate_claim_trust,
+    record_verdict,
+    register_claims,
+    resolve_challenge,
+    sha256_text,
+)
+from delegation import prepare_delegations
+from gates import evaluate_gate
+from planner import plan_run
+from renderer import render_final_report
+from report_ingest import ingest_report
+from verifier import verify_run
+
+
+def _resolve_board(store, run_id: str) -> str:
+    board = plan_run(store, run_id, {"tasks": [{"description": "Core question"}]})["task_board"]
+    tid = board[0]["id"]
+    plan_run(store, run_id, {"tasks": [{"id": tid, "resolution": "resolved"}]})
+    return tid
+
+
+def test_service_derived_trust_scope_revocation_cascade_and_anti_laundering(state, run):
+    rid = run["run_id"]
+    board_id = _resolve_board(state, rid)
+
+    # Caller cannot supply service-derived trust labels.
+    with pytest.raises(ValueError, match="service-derived"):
+        register_claims(state, rid, {"claims": [{
+            "claim_id": "C1", "statement": "Lemma 1 holds.", "current_trust": "supported",
+        }]})
+
+    # Cycles are rejected.
+    with pytest.raises(ValueError, match="cycle"):
+        register_claims(state, rid, {"claims": [
+            {"claim_id": "A", "statement": "Claim A", "depends_on": ["B"]},
+            {"claim_id": "B", "statement": "Claim B", "depends_on": ["A"]},
+        ]})
+
+    # Two different runs in the same SQLite DB can both register C1 without PK collision.
+    other = state.create_run("Second run", "general_research")
+    register_claims(state, other["run_id"], {"claims": [{"claim_id": "C1", "statement": "Other run claim."}]})
+
+    register_claims(state, rid, {"claims": [
+        {"claim_id": "C1", "statement": "For all x > 0, f(x) >= 0.", "evidence_kind": "analytical", "board_task_id": board_id},
+        {"claim_id": "C2", "statement": "Integral bound from C1.", "evidence_kind": "analytical", "depends_on": ["C1"]},
+        {"claim_id": "C3", "statement": "Main theorem from C2.", "evidence_kind": "analytical", "depends_on": ["C2"]},
+    ]})
+
+    # Application and draft findings do NOT revoke valid claim C1.
+    record_verdict(state, rid, {
+        "verifier_mode": "local",
+        "verdict": "revise",
+        "repair_kind": "presentation",
+        "rationale": "C1 misapplied to x = 0 in draft.",
+        "confirmed_claim_ids": ["C1"],
+        "findings": [
+            {"scope": "application", "severity": "error", "target_claim_id": "C1", "reason": "Applied at boundary x=0."},
+            {"scope": "draft", "severity": "gap", "reason": "Missing boundary caveat in prose."},
+        ],
+    })
+    trust = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid)["claims"]}
+    assert trust["C1"]["current_trust"] == "supported"
+    assert len(trust["C1"]["application_issues"]) == 1
+    assert trust["C2"]["current_trust"] == "unverified"
+
+    # Challenge suspends C2 and cascades to C3; dismissing restores C2.
+    ch = challenge_claim(state, rid, {"claim_id": "C2", "reason": "Check constant factor."})
+    trust = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid)["claims"]}
+    assert trust["C2"]["current_trust"] == "suspended"
+    assert trust["C3"]["current_trust"] == "stale_dependency"
+    assert not evaluate_gate(state, rid)["pass"]
+    resolve_challenge(state, rid, {"challenge_id": ch["challenge_id"], "outcome": "dismiss", "rationale": "Constant is exact."})
+    trust = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid)["claims"]}
+    assert trust["C2"]["current_trust"] == "unverified"
+    assert trust["C3"]["current_trust"] == "unverified"
+
+    # Record-scope revocation revokes C1, cascades C2->C3, marks board_task stale, and blocks laundering under a new ID.
+    record_verdict(state, rid, {
+        "verifier_mode": "local",
+        "verdict": "revise",
+        "repair_kind": "research",
+        "rationale": "Counterexample disproves C1.",
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "False at x=0.5."}],
+    })
+    register_claims(state, rid, {"claims": [
+        {"claim_id": "C1_relabelled", "statement": "  for all x > 0,   f(x) >= 0  ", "evidence_kind": "analytical"},
+    ]})
+    snapshot = evaluate_claim_trust(state, rid)
+    by_id = {c["claim_id"]: c for c in snapshot["claims"]}
+    assert by_id["C1"]["current_trust"] == "revoked"
+    assert by_id["C2"]["current_trust"] == "stale_dependency"
+    assert by_id["C3"]["current_trust"] == "stale_dependency"
+    assert by_id["C1_relabelled"]["current_trust"] == "revoked"
+    assert by_id["C1_relabelled"]["laundered_from"] == "C1"
+    assert board_id in snapshot["stale_board_task_ids"]
+    assert not evaluate_gate(state, rid)["pass"]
+
+
+def test_empirical_cannot_certify_analytical_quarantine(state, run):
+    rid = run["run_id"]
+    _resolve_board(state, rid)
+    register_claims(state, rid, {"claims": [
+        {"claim_id": "E1", "statement": "Numerical check holds on 1000 samples.", "evidence_kind": "empirical"},
+        {"claim_id": "T1", "statement": "Analytical theorem holds for all n.", "evidence_kind": "analytical", "depends_on": ["E1"]},
+    ]})
+    trust = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid)["claims"]}
+    assert trust["T1"]["current_trust"] == "stale_dependency"
+    assert any("empirical_cannot_certify_analytical:E1" in b for b in trust["T1"]["blocked_by"])
+    with pytest.raises(ValueError, match="blocked_claims"):
+        render_final_report(state, rid, "# Draft\nClaims T1.")
+
+
+def test_repair_kind_research_blocks_prose_patch_and_check_report_confirmation(state, run):
+    rid = run["run_id"]
+    _resolve_board(state, rid)
+    worker = prepare_delegations(state, rid, {"tasks": [{"agent": "r1", "prompt": "Solve"}]})["assignments"][0]
+    ingest_report(state, {"run_id": rid, "task_id": worker["task_id"], "content": "Initial proof.", "evidence_kind": "analytical"})
+
+    draft_v1 = "# Draft v1\nInitial derivation."
+    v1_task = verify_run(state, rid, {"mode": "final", "draft": draft_v1})["assignments"][0]
+    assert "Information Firewall" in v1_task["system_prompt"]
+    assert v1_task["frozen_inputs"]["draft_sha256"] == sha256_text(draft_v1)
+    v1_rep = ingest_report(state, {"run_id": rid, "task_id": v1_task["task_id"], "content": "Gap in step 2; Repair Kind: research."})
+
+    v1 = record_verdict(state, rid, {
+        "verifier_mode": "final",
+        "verifier_task_id": v1_task["task_id"],
+        "verdict": "revise",
+        "repair_kind": "research",
+        "rationale": "Missing proof for step 2.",
+        "findings": [{"scope": "draft", "severity": "gap", "reason": "Step 2 unproved."}],
+    })
+    assert v1["needs_research_repair"] is True
+
+    # Cannot finalize or record final verdict=pass without new worker research (or check_report overturn).
+    with pytest.raises(ValueError, match="needs_research_repair"):
+        render_final_report(state, rid, draft_v1)
+    with pytest.raises(ValueError, match="repair_kind=research"):
+        record_verdict(state, rid, {
+            "verifier_mode": "final",
+            "verdict": "pass",
+            "repair_kind": "none",
+            "rationale": "Trying to pass via prose edit alone.",
+        })
+
+    # Stage-2 check_report requires independent verifier_task_id.
+    chk_task = verify_run(state, rid, {
+        "mode": "check_report", "draft": draft_v1, "first_report_id": v1_rep["report_id"],
+    })["assignments"][0]
+    assert chk_task["agent"] == "report_checker"
+    assert chk_task["frozen_inputs"]["first_report_id"] == v1_rep["report_id"]
+    with pytest.raises(ValueError, match="distinct independent"):
+        record_verdict(state, rid, {
+            "verifier_mode": "check_report",
+            "verifier_task_id": v1_task["task_id"],
+            "confirmation_of": v1["verdict_id"],
+            "confirmation_status": "confirmed",
+            "verdict": "revise",
+            "repair_kind": "research",
+            "rationale": "Same task cannot confirm itself.",
+        })
+
+    # Collecting a NEW non-verifier worker report clears needs_research_repair and allows fresh verification.
+    worker2 = prepare_delegations(state, rid, {"tasks": [{"agent": "r2", "prompt": "Prove step 2 <attach agent=\"r1\"/>"}]})["assignments"][0]
+    assert worker2["frozen_attachments"][0]["content_sha256"] == sha256_text("Initial proof.")
+    ingest_report(state, {"run_id": rid, "task_id": worker2["task_id"], "content": "Complete proof of step 2.", "evidence_kind": "analytical"})
+
+    draft_v2 = "# Draft v2\nComplete derivation with step 2."
+    v2_task = verify_run(state, rid, {"mode": "final", "draft": draft_v2})["assignments"][0]
+    v2_rep = ingest_report(state, {"run_id": rid, "task_id": v2_task["task_id"], "content": "CONFIRMED; Repair Kind: none."})
+    v2 = record_verdict(state, rid, {
+        "verifier_mode": "final",
+        "verifier_task_id": v2_task["task_id"],
+        "verdict": "pass",
+        "repair_kind": "none",
+        "rationale": "All steps verified.",
+    })
+    chk2_task = verify_run(state, rid, {
+        "mode": "check_report", "draft": draft_v2, "first_report_id": v2_rep["report_id"],
+    })["assignments"][0]
+    record_verdict(state, rid, {
+        "verifier_mode": "check_report",
+        "verifier_task_id": chk2_task["task_id"],
+        "confirmation_of": v2["verdict_id"],
+        "confirmation_status": "confirmed",
+        "verdict": "pass",
+        "repair_kind": "none",
+        "rationale": "Stage-2 confirms no omitted defects.",
+    })
+
+    # Modifying the draft after verification blocks completion.
+    with pytest.raises(ValueError, match="draft_changed_after_verification"):
+        render_final_report(state, rid, draft_v2 + "\nUnverified addendum.")
+
+    final = render_final_report(state, rid, draft_v2, embedded_receipts=[{"kind": "verdict", "verdict_id": v2["verdict_id"]}])
+    assert final["status"] == "final"
+    claim_map = json.loads(Path(final["claim_map_path"]).read_text(encoding="utf-8"))
+    assert claim_map["draft_sha256"] == sha256_text(draft_v2)
+    assert claim_map["embedded_receipts"] == [{"kind": "verdict", "verdict_id": v2["verdict_id"], "verified": True}]
+
+
+def test_honest_inconclusive_and_embedded_receipts_reject_bare_passed(state, run, tmp_path):
+    rid = run["run_id"]
+    _resolve_board(state, rid)
+    worker = prepare_delegations(state, rid, {"tasks": [{"agent": "emp", "prompt": "Probe"}]})["assignments"][0]
+    rep = ingest_report(state, {
+        "run_id": rid, "task_id": worker["task_id"],
+        "content": "Observed variance too high to separate hypotheses.",
+        "evidence_kind": "empirical", "outcome": "inconclusive",
+    })
+    assert rep["evidence_kind"] == "empirical" and rep["outcome"] == "inconclusive"
+
+    draft = "# Honest Inconclusive Result\nEvidence does not separate H1 and H2."
+    vt = verify_run(state, rid, {"mode": "final", "draft": draft})["assignments"][0]
+    record_verdict(state, rid, {
+        "verifier_mode": "final",
+        "verifier_task_id": vt["task_id"],
+        "verdict": "inconclusive",
+        "repair_kind": "none",
+        "rationale": "Inconclusive conclusion accurately reflects measurements.",
+    })
+
+    # Bare passed status without metric or hash is rejected.
+    with pytest.raises(ValueError, match="bare status"):
+        render_final_report(state, rid, draft, embedded_receipts=[{
+            "kind": "managed_run", "run_id": "r_1", "status": "completed",
+            "evidence_status": "recorded", "exit_code": 0,
+        }])
+
+    receipt_file = tmp_path / "evidence.txt"
+    receipt_file.write_text("measured_delta=0.01\n", encoding="utf-8")
+    digest = hashlib.sha256(receipt_file.read_bytes()).hexdigest()
+    final = render_final_report(state, rid, draft, embedded_receipts=[
+        {"kind": "file_hash", "path": str(receipt_file), "sha256": digest},
+    ])
+    assert final["status"] == "final"
+    assert Path(final["artifact_paths"]["claim-map.json"]).is_file()
+
+
+def test_delphi_api_update_claims_and_frozen_manifest(tmp_path, monkeypatch):
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from delphi.api import dispatch_call
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.setenv("DELPHI_HOME", str(tmp_path / "delphi_home"))
+
+    opened = dispatch_call({"project": str(project), "workflow": "ponder_forge", "action": "open", "goal": "Verify claim flow", "request_id": "req-open"})
+    run_id = opened["run_id"]
+    assert "register_claims" in opened["input_templates"]
+    assert "check_report" in opened["input_templates"]
+
+    reg_path = tmp_path / "reg.json"
+    reg_path.write_text(json.dumps({
+        "op": "register_claims",
+        "claims": [{"claim_id": "C1", "statement": "Base fact.", "evidence_kind": "analytical"}],
+    }), encoding="utf-8")
+    updated = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "input_path": str(reg_path), "request_id": "req-reg",
+    })
+    assert updated["ok"] is True and updated["registered"] == ["C1"]
+    assert Path(updated["claims_path"]).is_file()
+
+    draft_path = project / "draft.md"
+    draft_path.write_text("# Answer\nBase fact verified.", encoding="utf-8")
+    ver_in = tmp_path / "ver.json"
+    ver_in.write_text(json.dumps({"mode": "final", "draft_path": str(draft_path)}), encoding="utf-8")
+    verified = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "verify",
+        "run_id": run_id, "input_path": str(ver_in), "request_id": "req-ver",
+    })
+    manifest_path = Path(verified["assignments"][0]["frozen_manifest_path"])
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["frozen_inputs"]["draft_sha256"] == sha256_text(draft_path.read_text(encoding="utf-8"))
+
+    status = dispatch_call({"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id})
+    assert status["claims_summary"]["claim_counts"] == {"unverified": 1}

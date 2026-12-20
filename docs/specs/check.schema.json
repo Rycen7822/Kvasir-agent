@@ -152,6 +152,28 @@
         "record_ids"
       ],
       "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 2
+        },
+        "target": {
+          "const": "claim_map"
+        },
+        "claim_map_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "schema_version",
+        "target",
+        "claim_map_path"
+      ],
+      "additionalProperties": false
     }
   ]
 }

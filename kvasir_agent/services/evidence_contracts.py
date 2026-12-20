@@ -93,6 +93,7 @@ CHECK = {"oneOf": [
     obj({"schema_version": {"const": 2}, "target": {"const": "comparison"}, "protocol_path": PATH}),
     obj({"schema_version": {"const": 2}, "target": {"const": "research"},
          "record_ids": {"type": "array", "items": ID, "minItems": 1, "maxItems": 100, "uniqueItems": True}}),
+    obj({"schema_version": {"const": 2}, "target": {"const": "claim_map"}, "claim_map_path": PATH}),
 ]}
 IMPORT = obj({
     "schema_version": VERSION,
@@ -126,6 +127,8 @@ RESEARCH_METADATA = {
         "statement": TEXT,
         "limitations": TEXT,
         "status": {"enum": ["proposal", "supported", "inconclusive", "contradicted"]},
+        "evidence_kind": {"enum": ["empirical", "analytical", "verified_code", "mixed"]},
+        "claim_map_location": TEXT,
         "origin_record": REFERENCE,
         "scope_relation": {"enum": ["matches_original", "narrowed_requires_independent_test", "diagnostic_pivot"]},
         "independent_validation_run_ids": {"type": "array", "items": ID, "maxItems": 100, "uniqueItems": True},
@@ -133,7 +136,11 @@ RESEARCH_METADATA = {
     }, ["statement", "limitations", "status"]),
     "review": obj({"target": FILE, "reviewer": TEXT, "outcome": {"enum": ["draft", "partial", "approved", "rejected"]},
                    "issues": {"type": "array", "items": TEXT, "maxItems": 100},
-                   "unresolved": {"type": "array", "items": TEXT, "maxItems": 100}}),
+                   "unresolved": {"type": "array", "items": TEXT, "maxItems": 100},
+                   "repair_kind": {"enum": ["none", "presentation", "research"]},
+                   "evidence_outcome": {"enum": ["supported", "refuted", "inconclusive", "not_tested"]},
+                   "finding_scopes": {"type": "array", "items": {"enum": ["record", "application", "draft"]}, "maxItems": 100}},
+                  ["target", "reviewer", "outcome", "issues", "unresolved"]),
     "negative_result": obj({
         "observation": TEXT,
         "scope": TEXT,

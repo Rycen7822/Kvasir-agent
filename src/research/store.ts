@@ -3,7 +3,7 @@ import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } fro
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 export type CycleStatus = "active" | "paused" | "stopped" | "completed" | "limited" | "interrupted";
-export type CycleIntent = "explore_new" | "refine_incumbent" | "discriminate" | "verify_robustness" | "surgical_repair" | "explain_fixed";
+export type CycleIntent = "explore_new" | "refine_incumbent" | "discriminate" | "verify_robustness" | "challenge_probe" | "surgical_repair" | "explain_fixed";
 export type CycleDecision = "continue" | "supplement" | "pivot" | "stop_inconclusive" | "stop_refuted";
 export type CycleScopeStatus = "original" | "narrowed_diagnostic" | "secondary_only";
 export type CyclePivotPolicy = "allow_alternatives" | "fixed_method" | "replication";
@@ -266,8 +266,16 @@ export function metaReviewNotice(state: CycleState): string {
   if (budgetHits.length) {
     reasons.push(`budget >=50% used (${budgetHits.join(", ")})`);
   }
+  const inc = state.incumbent;
+  const untestedIncumbent = Boolean(inc) && !entries.some(
+    e => e.round >= inc!.round && (e.intent === "challenge_probe" || e.intent === "verify_robustness"),
+  );
+  if (untestedIncumbent && completed - inc!.round >= 2) {
+    reasons.push(`incumbent from round ${inc!.round} unchallenged for ${completed - inc!.round} rounds (consider challenge_probe)`);
+  }
   if (!reasons.length) return "";
-  return `Meta-review notice (${reasons.join("; ")}): audit whether recent moves are Tier-2 tweaks masking exploration collapse, whether any failed run left an unacted-on insight or untested Tier-1 structural hypothesis, and whether triggering clean_reset: true (with an optional pure-numeric stretch_target, zero algorithmic prose, so the next Executor runs in a clean incumbent workspace stripped of prior sweep scripts and narrative handovers), revisiting literature, or calibrated stopping beats another local iteration.`;
+  const challengeHint = untestedIncumbent ? " running a challenge_probe hard-case stress test against the current incumbent," : "";
+  return `Meta-review notice (${reasons.join("; ")}): audit whether recent moves are Tier-2 tweaks masking exploration collapse, whether any failed run left an unacted-on insight or untested Tier-1 structural hypothesis, and whether${challengeHint} triggering clean_reset: true (with an optional pure-numeric stretch_target, zero algorithmic prose, so the next Executor runs in a clean incumbent workspace stripped of prior sweep scripts and narrative handovers), revisiting literature, or calibrated stopping beats another local iteration.`;
 }
 
 function cell(value: string | undefined, max = 90): string {

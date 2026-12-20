@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { access, copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -539,10 +540,66 @@ export class ResearchCycle {
         if (store.state.incumbent) sections.push(`## Final incumbent\n\n${JSON.stringify(store.state.incumbent, null, 2)}\n`);
         if (store.state.diagnosticLeads?.length) sections.push(`## Diagnostic leads (non-incumbent)\n\n${JSON.stringify(store.state.diagnosticLeads, null, 2)}\n`);
         if (receipts.length) sections.push(`## Actual run receipts at finish\n\n${JSON.stringify(receipts, null, 2)}\n`);
-        const report = await store.file("report.md", sections.join("\n\n"));
-        if (!this.active) return { ok: true, status: store.state.status, report_path: report };
+        const reportContent = sections.join("\n\n");
+        const report = await store.file("report.md", reportContent);
+        const reportSha = createHash("sha256").update(reportContent, "utf8").digest("hex");
+        const relReport = relative(store.state.project, report).split(sep).join("/");
+        const validRunIds = receipts
+          .map(r => (typeof r.run_id === "string" && r.run_id.trim() ? r.run_id.trim() : undefined))
+          .filter((r): r is string => Boolean(r));
+        const claimEntries = (store.state.ledger || []).map(entry => {
+          const matchedRun = store.state.incumbent?.round === entry.round && store.state.incumbent.runId
+            ? [store.state.incumbent.runId]
+            : [];
+          return {
+            claim_id: `R${entry.round}`,
+            location: `ledger.md#round-${entry.round}`,
+            statement: entry.summary,
+            direction: entry.direction,
+            intent: entry.intent,
+            scope_status: entry.scopeStatus || "original",
+            outcome: entry.outcome,
+            metric: entry.metric,
+            run_ids: matchedRun,
+            artifact: entry.artifact,
+            result: entry.result,
+          };
+        });
+        claimEntries.push({
+          claim_id: "FINAL",
+          location: `${relReport}#summary`,
+          statement: summarizeHandover(text),
+          direction: store.state.ledger?.at(-1)?.direction,
+          intent: store.state.ledger?.at(-1)?.intent,
+          scope_status: store.state.ledger?.at(-1)?.scopeStatus || "original",
+          outcome: store.state.ledger?.at(-1)?.outcome || "completed",
+          metric: store.state.incumbent?.metric,
+          run_ids: validRunIds,
+          artifact: undefined,
+          result: relReport,
+        });
+        const editorialGaps: string[] = [];
+        if (store.state.incumbent && !store.state.incumbent.runId) {
+          editorialGaps.push("incumbent_missing_managed_run_id");
+        }
+        if (!validRunIds.length) {
+          editorialGaps.push("no_managed_run_receipts_attached");
+        }
+        const claimMapPath = await store.file("claim-map.json", JSON.stringify({
+          schema_version: 1,
+          cycle_id: store.state.id,
+          goal: store.state.goal,
+          report_path: relReport,
+          report_sha256: reportSha,
+          incumbent: store.state.incumbent || null,
+          diagnostic_leads: store.state.diagnosticLeads || [],
+          claims: claimEntries,
+          embedded_run_receipts: receipts,
+          editorial_gaps: editorialGaps,
+        }, null, 2) + "\n");
+        if (!this.active) return { ok: true, status: store.state.status, report_path: report, claim_map_path: claimMapPath };
         store.state.status = "completed"; await store.save(); this.restore();
-        return { ok: true, status: "completed", report_path: report };
+        return { ok: true, status: "completed", report_path: report, claim_map_path: claimMapPath };
       } catch (error) { await this.interrupt(error); throw error; }
     }
     if (store.exhausted()) { await this.limit(); throw new Error("Research budget exhausted"); }

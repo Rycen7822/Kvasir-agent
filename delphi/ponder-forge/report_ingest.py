@@ -4,11 +4,15 @@ import json
 import math
 
 try:
+    from .claims import EVIDENCE_KINDS
     from .store import json_dumps, new_id, now_iso
     from .delegation import report_content
 except ImportError:
+    from claims import EVIDENCE_KINDS
     from store import json_dumps, new_id, now_iso
     from delegation import report_content
+
+REPORT_OUTCOMES = frozenset({"supported", "refuted", "inconclusive", "not_tested"})
 
 
 def ingest_report(store, payload: dict) -> dict:
@@ -29,6 +33,12 @@ def ingest_report(store, payload: dict) -> dict:
     title = payload.get("title")
     if title is not None and not isinstance(title, str):
         raise ValueError("report title must be text")
+    evidence_kind = payload.get("evidence_kind")
+    if evidence_kind is not None and evidence_kind not in EVIDENCE_KINDS:
+        raise ValueError(f"evidence_kind must be one of {', '.join(sorted(EVIDENCE_KINDS))}")
+    outcome = payload.get("outcome")
+    if outcome is not None and outcome not in REPORT_OUTCOMES:
+        raise ValueError(f"outcome must be one of {', '.join(sorted(REPORT_OUTCOMES))}")
     event = None
     with store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -80,6 +90,10 @@ def ingest_report(store, payload: dict) -> dict:
                          (status, timestamp, task_id))
             result = {"run_id": run_id, "report_id": report_id, "task_id": task_id}
         result["status"] = conn.execute("select status from agent_tasks where task_id = ?", (task_id,)).fetchone()[0]
+        if evidence_kind is not None:
+            result["evidence_kind"] = evidence_kind
+        if outcome is not None:
+            result["outcome"] = outcome
     if event:
         try:
             store._append_jsonl(run_id, {**event, "payload": json.loads(event["payload_json"])})

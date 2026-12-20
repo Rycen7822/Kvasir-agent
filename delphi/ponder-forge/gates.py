@@ -1,15 +1,58 @@
-"""The source task-board completion gate; it does not certify claim correctness."""
+"""Completion gate: task board + service-derived claim trust + verification routing."""
 from __future__ import annotations
 try:
+    from .claims import evaluate_claim_trust, sha256_text
     from .planner import task_board
 except ImportError:
+    from claims import evaluate_claim_trust, sha256_text
     from planner import task_board
 
 
-def evaluate_gate(store, run_id: str) -> dict:
+def evaluate_gate(store, run_id: str, *, draft: str | None = None, trust: dict | None = None) -> dict:
     if not store.get_run(run_id):
         raise ValueError(f"unknown run_id: {run_id}")
     board = task_board(store, run_id)
     pending = [x for x in board if x["resolution"] not in {"resolved", "cancelled"}]
-    return {"run_id": run_id, "pass": not pending, "pending_tasks": pending,
-            "task_board": board, "scope": "research task resolutions; not scientific verification"}
+    trust = trust if trust is not None else evaluate_claim_trust(store, run_id)
+
+    blockers: list[str] = []
+    if pending:
+        blockers.append(f"pending_board_tasks:{len(pending)}")
+    if trust["open_challenges"]:
+        blockers.append(f"open_challenges:{len(trust['open_challenges'])}")
+    blocked_claims = [
+        c["claim_id"] for c in trust["claims"]
+        if c["current_trust"] in {"revoked", "suspended", "stale_dependency"}
+    ]
+    if blocked_claims:
+        blockers.append(f"blocked_claims:{','.join(blocked_claims)}")
+    if trust["needs_research_repair"]:
+        blockers.append("needs_research_repair")
+
+    latest_final = trust["latest_final_verdict"]
+    latest_conf = trust["latest_confirmation"]
+    if latest_final:
+        if latest_conf and latest_conf.get("confirmation_status") == "needs_correction":
+            blockers.append("check_report_needs_correction")
+        elif latest_final["verdict"] == "revise":
+            blockers.append(f"final_verdict_revise:{latest_final.get('repair_kind')}")
+        elif latest_final["verdict"] == "inconclusive" and latest_final.get("repair_kind") == "research":
+            blockers.append("inconclusive_needs_research")
+        if draft is not None and latest_final.get("draft_sha256"):
+            if sha256_text(draft) != latest_final["draft_sha256"]:
+                blockers.append("draft_changed_after_verification")
+
+    return {
+        "run_id": run_id,
+        "pass": not blockers,
+        "blockers": blockers,
+        "pending_tasks": pending,
+        "task_board": board,
+        "claim_counts": trust["claim_counts"],
+        "open_challenges": trust["open_challenges"],
+        "stale_board_task_ids": trust["stale_board_task_ids"],
+        "needs_research_repair": trust["needs_research_repair"],
+        "latest_final_verdict": latest_final,
+        "latest_confirmation": latest_conf,
+        "scope": "task board, service-derived claim trust, and recorded verifier verdicts",
+    }

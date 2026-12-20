@@ -18,6 +18,36 @@ except ImportError:
         TEAM_MANAGEMENT, render_team_effort)
 
 
+CHECK_REPORT_VERIFIER = """# Stage-2 Independent Verification Report Checker
+You are checking a Stage-1 verification report against the frozen original question and frozen proposed answer.
+Your job is symmetric:
+1. Check whether any Stage-1 rejection/error is a false positive or mis-scoped (`record` vs `application` vs `draft`).
+2. Check whether a Stage-1 `CONFIRMED`/`pass` verdict missed a fatal mathematical, empirical, or completeness defect.
+3. Judge strictly from the frozen inputs supplied in this prompt and primary sources — NEVER read worker scratchpads (`.work/delphi/`) or rely on prior session narratives.
+
+# Output Format (MANDATORY — return as your final reply)
+- **Confirmation Status**: `confirmed` | `needs_correction`
+- **Verdict**: `pass` | `revise` | `inconclusive`
+- **Repair Kind**: `none` | `presentation` | `research`
+- **Scope-Tagged Findings**: list each finding as `[record|application|draft] (error|gap|uncertain|note) [target_claim_id if record]: reason`
+- **Justification**: concise, evidence-grounded comparison between Stage-1 findings and the frozen draft.
+"""
+
+_VERIFIER_FIREWALL_ADDENDUM = """
+# Verifier Information Firewall & Structured Routing Contract
+- **Information Firewall**: Judge strictly from the frozen inputs and SHA-256-pinned attachments supplied in this prompt (plus primary sources if web/file verification is required). NEVER inspect worker `.work/delphi/` scratchpads, chat history, or unverified narrator summaries.
+- **Repair Kind Routing** (mandatory in your report):
+  - `Repair Kind: none` — only when no blocking `error`/`gap` remains (verdict `pass` or honest `inconclusive`).
+  - `Repair Kind: presentation` — evidence/proof is sound; only wording, formatting, or citation mapping in the draft needs fixing.
+  - `Repair Kind: research` — a missing proof step, false lemma, broken derivation, or unverified empirical gap requires NEW worker research before passing (never patch silently in prose).
+- **Finding Scope Separation**: Tag every blocking finding with one scope:
+  - `[record]` (requires `target_claim_id`): the underlying claim/lemma itself is false or unsupported → revokes that claim and cascades `stale_dependency` downstream.
+  - `[application]`: the cited claim is valid, but misapplied outside its assumptions/quantifiers here → do NOT revoke the valid claim.
+  - `[draft]`: presentation, scoping, or formatting defect only.
+- **Epistemic Quarantine**: Empirical/numerical checks CANNOT certify an `analytical` claim; label evidence kinds honestly and return `inconclusive` when evidence is genuinely insufficient.
+"""
+
+
 def team_effort(run: dict) -> str:
     value = json.loads(run.get("config_json") or "{}").get("team_effort", "max")
     return value if value in ("high", "max") else "high"
@@ -47,7 +77,12 @@ it does not run models or supervise processes. Map the strategy's tool names as 
 - Prepare a final verifier: {cli} verify --run-id {rid} --mode final --file draft.md.
   Prepare conflict arbitration: verify --run-id {rid} --mode local --file conflict.json;
   conflict.json contains conflict and report_ids (at least two).
-- Before returning a final answer, save the complete draft using
+  Optional Stage-2 confirmation (`max` effort): verify --run-id {rid} --mode check_report --file check_report.json
+  (with draft_path and first_report_id).
+- Claim trust & structured verdicts: {cli} update --run-id {rid} --file update.json with op in
+  register_claims, record_verdict, challenge_claim, resolve_challenge.
+  Service derives current_trust; repair_kind=research cannot be bypassed by prose edits alone.
+- Before returning a final answer, save the complete draft (also emits claim-map.json) using
   {cli} finalize --run-id {rid} --file draft.md.
   On budget exhaustion or interruption, use --partial --reason REASON to save a partial result.
 """
@@ -66,11 +101,17 @@ Use ka_delphi with common arguments {base} and explicit action. Native host tool
   Worker identity does not require a submit_report tool. Preparation alone is not proof of launch.
 - stop_subagent: cancel with the native host, then action=record with task_id and status=cancelled
   only after confirmation. Cancel board questions separately when warranted.
-- final verifier / local arbitration: action=verify, input_path=verification.json,
+- final verifier / local arbitration / Stage-2 check: action=verify, input_path=verification.json,
   request_id=NEW_VERIFICATION_ID. Final input contains mode=final and draft_path;
-  local input contains mode=local, conflict and at least two independent report_ids.
-  Run the returned verifier assignment through native tools, collect its complete file and interpret it.
-- Save the complete final draft using action=finish, file_path=draft.md, status=completed.
+  local input contains mode=local, conflict and at least two independent report_ids;
+  Stage-2 check_report (recommended for max effort) contains mode=check_report, draft_path and first_report_id.
+  Run the returned verifier assignment through native tools, collect its complete file and record its structured verdict.
+- Claim graph & verdicts: action=update with input_path JSON containing op in
+  register_claims, record_verdict, challenge_claim, resolve_challenge.
+  Trust states (current_trust) are service-derived; never supply trust labels. If a verdict sets repair_kind=research,
+  dispatch new worker research rather than silently patching the draft.
+- Save the complete final draft using action=finish, file_path=draft.md, status=completed (writes final.md + claim-map.json;
+  optional input_path may include claim_map, editorial_gaps, embedded_receipts).
   For interruption or budget exhaustion use status=partial and input_path to a JSON object with reason.
 Only the coordinator writes state and makes research decisions. Read instruction_path in full once;
 use returned input templates and next_call examples. Status returns bounded summaries and file paths.
@@ -102,10 +143,17 @@ state gate as proof that a scientific claim has been verified.
 
 
 def worker_prompt(name: str, role: str = "") -> str:
-    if "local_verifier" in name.lower():
+    lower = name.lower()
+    is_verifier = False
+    if "report_checker" in lower:
+        prompt = CHECK_REPORT_VERIFIER
+        is_verifier = True
+    elif "local_verifier" in lower:
         prompt = LOCAL_VERIFIER
-    elif "verifier" in name.lower():
+        is_verifier = True
+    elif "verifier" in lower:
         prompt = FINAL_VERIFIER
+        is_verifier = True
     else:
         prompt = SUBAGENT_RESEARCH
         if role:
@@ -115,6 +163,8 @@ def worker_prompt(name: str, role: str = "") -> str:
                     prompt, flags=re.S)
     prompt = prompt.replace("# Output Format (MANDATORY — pass this as `content` to submit_report)",
                             "# Output Format (MANDATORY — return as your final reply)")
+    if is_verifier:
+        prompt += _VERIFIER_FIREWALL_ADDENDUM
     return prompt + SEARCH_QUERY_LANGUAGE_NOTE + """\n# Host contract
 Use the native tools available to this worker. Complete this assignment with the
 full report as your final reply; the coordinator records it through Ponder CLI.

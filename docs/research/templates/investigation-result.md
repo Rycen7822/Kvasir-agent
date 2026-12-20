@@ -26,8 +26,9 @@ Question, fixed input/candidate paths, preserved invariants verified, actual cha
 Actual run IDs, metrics, seeds, config/environment, boundary/OOD checks, and artifact/log paths. Record comparable conditions or the differences that prevent comparison. When applicable, include:
 - **Smoke-test profiling** (substantial changes): expected vs observed data-loading and step time, projected full runtime, accelerator/GPU verification, and resource contention notes.
 - **Failure triage** (OOM/NaN/crash/divergence): classify as `fixable_engineering` | `implementation_pivot` | `principled_abandon` with concrete root cause.
-- **Single-model vs ensemble & inference cost**: report standalone single-model score alongside any ensemble/TTA score and inference-time multiplier.
-Keep failures, divergent seeds, missing data, controls, and negative findings visible.
+- **Single-model vs ensemble & compute separation**: report standalone single-model score alongside any ensemble/TTA score, separate search/tuning compute from final selected-candidate evaluation/inference cost, and note inference-time multiplier.
+- **Methodology hygiene**: state exact estimand & quantifier order, censoring/failure count & rate kept in the denominator, and validation-reuse status (`fresh_holdout` | `iterative_proxy` | `retrospective_reused`).
+Keep failures, timeouts, divergent seeds, missing data, controls, and negative findings visible. Honest `inconclusive` is a valid outcome.
 
 ## Interpretation and next decision
 

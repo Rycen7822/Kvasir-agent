@@ -1,6 +1,7 @@
 """Bounded research cycle state store compatible with Kvasir v1 cycle files."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -28,8 +29,11 @@ SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^-]{1,64}$")
 CLEAN_RESET_EXTRA_EXCLUDES: set[str] = {"node_modules", ".venv", "__pycache__"}
 VALID_STATUSES = {"active", "paused", "stopped", "completed", "limited", "interrupted"}
 VALID_PHASES = {"preparing", "deciding", "executing", "ready"}
-VALID_INTENTS = ["explore_new", "refine_incumbent", "discriminate", "verify_robustness", "surgical_repair", "explain_fixed"]
-VALID_OUTCOMES = ["completed", "established", "exploratory", "refuted", "stalled", "failed", "partial"]
+VALID_INTENTS = [
+    "explore_new", "refine_incumbent", "discriminate", "verify_robustness",
+    "challenge_probe", "surgical_repair", "explain_fixed",
+]
+VALID_OUTCOMES = ["completed", "established", "exploratory", "inconclusive", "refuted", "stalled", "failed", "partial"]
 VALID_DECISIONS = ["continue", "supplement", "pivot", "stop_inconclusive", "stop_refuted"]
 VALID_SCOPE_STATUSES = ["original", "narrowed_diagnostic", "secondary_only"]
 VALID_PIVOT_POLICIES = ["allow_alternatives", "fixed_method", "replication"]
@@ -448,12 +452,32 @@ def _meta_review_notice(state: dict[str, Any]) -> str | None:
         budget_hits.append("time >=50%")
     if budget_hits:
         reasons.append(f"budget >=50% used ({', '.join(budget_hits)})")
+    inc = state.get("incumbent")
+    untested_incumbent = (
+        isinstance(inc, dict)
+        and isinstance(inc.get("round"), int)
+        and not any(
+            isinstance(e.get("round"), int)
+            and e["round"] >= inc["round"]
+            and e.get("intent") in {"challenge_probe", "verify_robustness"}
+            for e in entries
+        )
+    )
+    if untested_incumbent and completed - inc["round"] >= 2:
+        reasons.append(
+            f"incumbent from round {inc['round']} unchallenged for {completed - inc['round']} rounds (consider challenge_probe)"
+        )
     if not reasons:
         return None
+    challenge_hint = (
+        " running a challenge_probe hard-case stress test against the current incumbent,"
+        if untested_incumbent
+        else ""
+    )
     return (
         f"Meta-review notice ({'; '.join(reasons)}): audit whether recent moves are Tier-2 tweaks masking "
         "exploration collapse, whether any failed run left an unacted-on insight or untested Tier-1 structural "
-        "hypothesis, and whether triggering clean_reset=true (with an optional pure-numeric stretch_target, zero "
+        f"hypothesis, and whether{challenge_hint} triggering clean_reset=true (with an optional pure-numeric stretch_target, zero "
         "algorithmic prose, so the next Executor runs in a clean incumbent workspace stripped of prior sweep scripts "
         "and narrative handovers), revisiting literature, or calibrated stopping beats another local iteration."
     )
@@ -1119,10 +1143,67 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
     if state.get("diagnosticLeads"):
         lines.extend(["", "## Diagnostic Leads (Non-Incumbent)", "", f"```json\n{json.dumps(state['diagnosticLeads'], indent=2, ensure_ascii=False)}\n```"])
     lines.extend(_format_receipt_lines("Managed Runs", receipts))
-    report_path = _atomic_write(_safe_path(directory, "report.md"), "\n".join(lines).rstrip() + "\n")
+    report_text = "\n".join(lines).rstrip() + "\n"
+    report_path = _atomic_write(_safe_path(directory, "report.md"), report_text)
+    report_sha = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
+    rel_report = report_path.resolve().relative_to(Path(project).resolve()).as_posix()
+    valid_run_ids = [r["run_id"] for r in receipts if isinstance(r.get("run_id"), str) and r["run_id"].strip()]
+    inc = state.get("incumbent") if isinstance(state.get("incumbent"), dict) else None
+    claim_entries: list[dict[str, Any]] = []
+    for entry in _ledger_entries(state):
+        rnum = entry.get("round")
+        matched_runs = [inc["runId"]] if inc and inc.get("round") == rnum and inc.get("runId") else []
+        claim_entries.append({
+            "claim_id": f"R{rnum}",
+            "location": f"ledger.md#round-{rnum}",
+            "statement": entry.get("summary") or "",
+            "direction": entry.get("direction"),
+            "intent": entry.get("intent"),
+            "scope_status": entry.get("scopeStatus") or "original",
+            "outcome": entry.get("outcome") or "completed",
+            "metric": entry.get("metric"),
+            "run_ids": matched_runs,
+            "artifact": entry.get("artifact"),
+            "result": entry.get("result"),
+        })
+    last_entry = _ledger_entries(state)[-1] if _ledger_entries(state) else {}
+    claim_entries.append({
+        "claim_id": "FINAL",
+        "location": f"{rel_report}#summary",
+        "statement": summary.splitlines()[0][:140],
+        "direction": last_entry.get("direction"),
+        "intent": last_entry.get("intent"),
+        "scope_status": last_entry.get("scopeStatus") or "original",
+        "outcome": last_entry.get("outcome") or "completed",
+        "metric": inc.get("metric") if inc else None,
+        "run_ids": valid_run_ids,
+        "artifact": None,
+        "result": rel_report,
+    })
+    editorial_gaps: list[str] = []
+    if inc and not inc.get("runId"):
+        editorial_gaps.append("incumbent_missing_managed_run_id")
+    if not valid_run_ids:
+        editorial_gaps.append("no_managed_run_receipts_attached")
+    claim_map_doc = {
+        "schema_version": 1,
+        "cycle_id": state["id"],
+        "goal": state["goal"],
+        "report_path": rel_report,
+        "report_sha256": report_sha,
+        "incumbent": inc,
+        "diagnostic_leads": list(state.get("diagnosticLeads") or []),
+        "claims": claim_entries,
+        "embedded_run_receipts": receipts,
+        "editorial_gaps": editorial_gaps,
+    }
+    claim_map_path = _atomic_write(
+        _safe_path(directory, "claim-map.json"),
+        json.dumps(claim_map_doc, indent=2, ensure_ascii=False) + "\n",
+    )
     state["result"] = "report.md"
     _save_state(directory, state)
-    return _ok_view(state, directory, report_path=str(report_path), requests=receipts)
+    return _ok_view(state, directory, report_path=str(report_path), claim_map_path=str(claim_map_path), requests=receipts)
 
 
 def call_research_cycle(args: dict[str, Any]) -> dict[str, Any]:

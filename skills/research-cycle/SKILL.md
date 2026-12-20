@@ -7,13 +7,13 @@ description: Advance a bounded research task in Pi with fresh decision contexts,
 
 ## 1. Routing & Setup
 - **Use** ONLY for explicitly requested sustained, bounded investigation (never auto-started). Clear next steps → native tools; Delphi is separate.
-- **Defaults**: Needs initialized Kvasir state. Defaults: `4` rounds, `60`m, `8` launches, `max_pivots=1`, `max_supplements_per_direction=1`. Fixed Actor/Critic models (no training); policies load in-cycle.
+- **Defaults**: Needs initialized Kvasir state. Defaults: `4` rounds, `60`m, `8` launches, `max_pivots=1`, `max_supplements_per_direction=1`. Fixed Actor/Critic models; policies load in-cycle.
 
 ## 2. Hard Invariants
-- **Contracts (opt-in ONLY)**: Default=no contract. Freeze (`--contract PATH`, `--max-pivots N`, `--max-supplements N`, `--pivot-policy`) ONLY if asked — NEVER auto-create. `--pivot-policy`: `allow_alternatives` *(pivot<=`max_pivots` after refutation)*|`fixed_method` *(1 method; stop if refuted)*|`replication` *(reproduce w/o swapping)*. Caps persist across `resume`.
-- **Incumbent & anti-collapse**: Separate original-scope `incumbent` from `diagnostic_lead`; NEVER promote `narrowed_diagnostic`/`secondary_only` as `incumbent` (need independent validation). Never relabel `direction`, dress Tier-2 tweaks as Tier-1, or promote greedy val blending. Require boundary/OOD checks for complex incumbents; prefer surgical edits for local bugs.
-- **Clean-artifact reset**: On stagnation/collapse, pass `clean_reset: true` (+ opt pure-numeric `stretch_target <=160` chars, zero algorithmic prose) to stage stripped `rounds/NNNN/clean-work` (no `.git`/sweep scripts/narrative handovers/workspace context files) while keeping compact `negative_result` tombstones.
-- **Epistemic hygiene**: Separate completion, support, and improvement; keep failed/divergent runs; log refuted directions as `ka_evidence` `negative_result` (`research/index.json`). Run smoke tests on substantial edits & triage (`fixable_engineering|implementation_pivot|principled_abandon`). Critic advises w/o approval gate.
+- **Contracts (opt-in ONLY)**: Default=no contract. Freeze (`--contract`, `--max-pivots`, `--max-supplements`, `--pivot-policy`) ONLY if asked — NEVER auto-create. `--pivot-policy`: `allow_alternatives`|`fixed_method`|`replication`. Caps persist across `resume`.
+- **Incumbent, co-evolution & anti-collapse**: Separate original-scope `incumbent` from `diagnostic_lead`; NEVER promote `narrowed_diagnostic`/`secondary_only` as `incumbent`. Never relabel `direction`, dress Tier-2 tweaks as Tier-1, or promote greedy val blending. Periodically run `intent="challenge_probe"` (adversarial hard-case stress test on current incumbent) and cheap mechanism probes before sweeps; prefer surgical edits for local bugs.
+- **Clean-artifact reset**: On stagnation/collapse, pass `clean_reset: true` (+ opt pure-numeric `stretch_target <=160` chars, zero prose) to stage stripped `rounds/NNNN/clean-work` while keeping compact `negative_result` tombstones.
+- **Methodology & epistemic hygiene**: Separate completion, support, and improvement; guard validation-reuse contamination, verify estimand/quantifier order, keep censored/timed-out/failed runs in denominator, separate search vs eval compute, treat honest `inconclusive` as valid, and log refuted directions as `ka_evidence` `negative_result`. Smoke-test substantial edits & triage (`fixable_engineering|implementation_pivot|principled_abandon`).
 
 ## 3. Commands & `ka_research_step`
 
@@ -24,17 +24,17 @@ description: Advance a bounded research task in Pi with fresh decision contexts,
 |`/research pause`|—|Stop after current step.|
 |`/research resume`|`ID`|Keep budget/caps; check saved runs first.|
 |`/research stop`|—|Cancel cycle & clean up owned runs.|
-|`ka_research_step`|`action="execute"`|Req:`work_order`; opt:`direction,intent,decision,scope_status,prev_outcome,incumbent,diagnostic_lead,clean_reset(bool),stretch_target(numeric<=160)`.|
-|`ka_research_step`|`action="finish"`|Req:`summary` (honest result + scientific/ecological validity w/ literature & `file:line`); opt:`scope_status,incumbent,diagnostic_lead`.|
+|`ka_research_step`|`action="execute"`|Req:`work_order`; opt:`direction,intent(incl. challenge_probe),decision,scope_status,prev_outcome(incl. inconclusive),incumbent,diagnostic_lead,clean_reset,stretch_target`.|
+|`ka_research_step`|`action="finish"`|Req:`summary` (honest result + scientific validity w/ literature & `file:line`); opt:`scope_status,incumbent,diagnostic_lead`. Writes `report.md` + `claim-map.json`.|
 
 ## 4. Execution Flow (`[EXT]`=Pi ext, `[CRITIC]`=read-only, `[ACTOR]`=main, `[EXEC]`=fresh worker)
 1. **Start/Resume**: `/research start ...` or `/research resume ID`.
-2. **Reconstruct (`[EXT]`)**: Builds `ledger.md` (stagnation + `meta_review_notice`), recalls `negative_result` (`research/index.json`), gathers read-only Git diff, rebuilds fresh context, enables `ka_research_step`.
-3. **Critique (`[CRITIC]`)**: One advisory critique: Claim Drift, `So what/Why this`, opportunity-cost, novelty/collapse, val-overfitting/inference-bloat + `Selected Evidence`.
+2. **Reconstruct (`[EXT]`)**: Builds `ledger.md` (stagnation + `meta_review_notice`, incl. unchallenged-incumbent `challenge_probe` prompt), recalls `negative_result`, gathers Git diff, rebuilds fresh context.
+3. **Critique (`[CRITIC]`)**: One advisory critique: Claim Drift, `So what/Why this`, opportunity-cost, novelty/collapse, empirical methodology hygiene (val-reuse, estimand, censoring, compute split, `inconclusive`/`challenge_probe`) + `Selected Evidence`.
 4. **Decide (`[ACTOR]`→`ka_research_step`)**:
-   - `execute`: `work_order` (`direction_id,intent,decision,scope_status,intervention_tier:structural|engineering_tweak`, competing hypotheses + `If supported/If refuted`, invariants, smallest test, proxy vs gold & single vs ensemble, finite budget/stop, artifacts); set `clean_reset: true` (+ opt numeric `stretch_target`) on stagnation/collapse.
-   - `finish`: honest `summary` per Section 3.
-5. **Execute & Save (`[EXEC]`→`[EXT]`)**: Fresh executor runs the work order (in stripped `rounds/NNNN/clean-work` w/o narrative handover or workspace context files when `clean_reset: true`, keeping compact `negative_result` tombstones); parent saves handover, receipts, reports.
+   - `execute`: `work_order` (`direction_id,intent,decision,scope_status,intervention_tier`, competing hypotheses + `If supported/If refuted`, invariants, mechanism probe before sweep, proxy vs gold & single vs ensemble, budget/stop, artifacts); use `challenge_probe` or `clean_reset: true` when triggered.
+   - `finish`: honest `summary`→saves `report.md` + `claim-map.json` (verifiable via `ka_evidence` `target:"claim_map"`).
+5. **Execute & Save (`[EXEC]`→`[EXT]`)**: Fresh executor runs the work order; parent saves handover, receipts, reports.
 
 ## 5. Templates
-- [work-order](../../docs/research/templates/work-order.md) · [handover](../../docs/research/templates/investigation-result.md) · opt [trajectory-audit](../../docs/research/templates/trajectory-audit.md) *(requested or high-stakes claims)*.
+- [work-order](../../docs/research/templates/work-order.md) · [handover](../../docs/research/templates/investigation-result.md) · opt [trajectory-audit](../../docs/research/templates/trajectory-audit.md).

@@ -221,3 +221,76 @@ def test_narrowed_claim_validation_and_negative_result_index_summary(project):
     neg_entry = next(e for e in index["entries"] if e["record_id"] == "neg-method-a")
     assert neg_entry["direction_id"] == "method-a"
     assert "Method A beats Baseline X" in neg_entry["summary"]
+
+
+def test_material_hashes_review_repair_kind_and_inconclusive_records(project):
+    root, state, _ = project
+    records = ResearchRecords(str(root))
+    (root / "target.md").write_text("# Target\nClaim 1.\n", encoding="utf-8")
+
+    # Approved review with repair_kind=research is flagged as invalid.
+    bad_review = document(
+        root,
+        "review",
+        "rev-bad-repair",
+        {
+            "target": {"path": "target.md"},
+            "reviewer": "independent_verifier",
+            "outcome": "approved",
+            "issues": [],
+            "unresolved": [],
+            "repair_kind": "research",
+            "finding_scopes": ["draft"],
+        },
+    )
+    register(root, records, bad_review)
+    issues, rows = records.inspect(["rev-bad-repair"])
+    assert any("approved_review_requires_repair_kind_none" in item for item in issues)
+    assert rows[0]["status"] == "stale_or_invalid"
+
+    # Approved review with repair_kind=none and evidence_outcome=inconclusive records a reliable inconclusive limitation.
+    ok_inconclusive = document(
+        root,
+        "review",
+        "rev-inconclusive",
+        {
+            "target": {"path": "target.md"},
+            "reviewer": "independent_verifier",
+            "outcome": "approved",
+            "issues": [],
+            "unresolved": [],
+            "repair_kind": "none",
+            "evidence_outcome": "inconclusive",
+            "finding_scopes": ["application"],
+        },
+    )
+    saved_rev = register(root, records, ok_inconclusive)
+    issues, rows = records.inspect(["rev-inconclusive"])
+    assert issues == []
+    assert "reliable_inconclusive_finding" in rows[0]["limitations"]
+
+    # Claim with evidence_kind and status=inconclusive records claim_inconclusive limitation.
+    inc_claim = document(
+        root,
+        "claim",
+        "claim-inconclusive",
+        {
+            "statement": "Signal variance leaves effect size indeterminate.",
+            "limitations": "Needs larger sample.",
+            "status": "inconclusive",
+            "evidence_kind": "empirical",
+            "claim_map_location": "report.md#sec-3",
+        },
+    )
+    register(root, records, inc_claim)
+    c_issues, c_rows = records.inspect(["claim-inconclusive"])
+    assert c_issues == []
+    assert "claim_inconclusive" in c_rows[0]["limitations"]
+
+    # Tampering with a snapshotted material copy is detected via saved material_hashes.
+    rev_json = json.loads(Path(saved_rev["record_path"]).read_text(encoding="utf-8"))
+    snap_rel = rev_json["materials"]["target.md"]
+    state.path(snap_rel).write_text("# Tampered Target\n", encoding="utf-8")
+    tamper_issues, tamper_rows = records.inspect(["rev-inconclusive"])
+    assert any("material_snapshot_modified:target.md" in item for item in tamper_issues)
+    assert tamper_rows[0]["status"] == "stale_or_invalid"

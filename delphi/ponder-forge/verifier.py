@@ -1,9 +1,11 @@
-"""Prepare Frontier's whole-answer verification and local source arbitration."""
+"""Prepare Frontier's whole-answer verification, local arbitration, and Stage-2 report checking."""
 from __future__ import annotations
 try:
+    from .claims import sha256_text
     from .planner import require_active_run
     from .delegation import prepare_delegations, report_content
 except ImportError:
+    from claims import sha256_text
     from planner import require_active_run
     from delegation import prepare_delegations, report_content
 
@@ -16,7 +18,13 @@ def verify_run(store, run_id: str, args: dict, *, allocation_ids: list[str] | No
         if not isinstance(draft, str) or not draft.strip():
             raise ValueError("final verifier requires the complete draft")
         name = "final_verifier"
-        prompt = f"Original question:\n{run['user_goal']}\n\nComplete proposed answer:\n{draft}"
+        draft_sha = sha256_text(draft)
+        frozen_inputs = {"mode": "final", "draft_sha256": draft_sha}
+        prompt = (
+            f"Original question:\n{run['user_goal']}\n\n"
+            f"Frozen draft SHA-256: {draft_sha}\n\n"
+            f"Complete proposed answer:\n{draft}"
+        )
     elif mode == "local":
         conflict, ids = args.get("conflict"), args.get("report_ids")
         if not isinstance(conflict, str) or not conflict.strip():
@@ -30,10 +38,45 @@ def verify_run(store, run_id: str, args: dict, *, allocation_ids: list[str] | No
         if len(producers) < 2:
             raise ValueError("local verifier requires reports from different assignments")
         name = "local_verifier"
+        report_hashes = {}
         prompt = f"Original question:\n{run['user_goal']}\n\nConflict to resolve from sources:\n{conflict}\n"
         for report in reports:
-            prompt += f"\nFull report {report['report_id']} ({report['role']}):\n{report_content(report)}\n"
+            body = report_content(report)
+            digest = sha256_text(body)
+            report_hashes[report["report_id"]] = digest
+            prompt += f"\nFull report {report['report_id']} ({report['role']}, sha256={digest[:16]}):\n{body}\n"
+        frozen_inputs = {"mode": "local", "report_hashes": report_hashes}
+    elif mode == "check_report":
+        draft = args.get("draft")
+        first_report_id = args.get("first_report_id")
+        if not isinstance(draft, str) or not draft.strip():
+            raise ValueError("check_report requires the complete frozen draft")
+        if not isinstance(first_report_id, str) or not first_report_id.strip():
+            raise ValueError("check_report requires first_report_id naming a Stage-1 verifier report")
+        first_report = store.get_report(first_report_id)
+        if not first_report or first_report["run_id"] != run_id:
+            raise ValueError("first_report_id must belong to this run")
+        if "verifier" not in (first_report.get("role") or "").lower():
+            raise ValueError("first_report_id must reference a Stage-1 verifier report")
+        name = "report_checker"
+        draft_sha = sha256_text(draft)
+        first_body = report_content(first_report)
+        first_sha = sha256_text(first_body)
+        frozen_inputs = {
+            "mode": "check_report",
+            "draft_sha256": draft_sha,
+            "first_report_id": first_report_id,
+            "first_report_sha256": first_sha,
+            "first_verifier_task_id": first_report["task_id"],
+        }
+        prompt = (
+            f"Original question:\n{run['user_goal']}\n\n"
+            f"Frozen draft SHA-256: {draft_sha}\n"
+            f"Stage-1 verifier report ({first_report_id}, sha256={first_sha[:16]}):\n{first_body}\n\n"
+            f"Complete frozen proposed answer:\n{draft}"
+        )
     else:
-        raise ValueError("verification mode must be final or local")
+        raise ValueError("verification mode must be final, local, or check_report")
     return prepare_delegations(store, run_id, {"tasks": [{"agent": name, "prompt": prompt,
-        "system_prompt": "", "task_ids": args.get("task_ids", [])}]}, allocation_ids=allocation_ids)
+        "system_prompt": "", "task_ids": args.get("task_ids", []),
+        "frozen_inputs": frozen_inputs}]}, allocation_ids=allocation_ids)

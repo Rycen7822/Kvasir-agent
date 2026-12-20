@@ -88,6 +88,19 @@
             "contradicted"
           ]
         },
+        "evidence_kind": {
+          "enum": [
+            "empirical",
+            "analytical",
+            "verified_code",
+            "mixed"
+          ]
+        },
+        "claim_map_location": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
         "origin_record": {
           "type": "object",
           "properties": {

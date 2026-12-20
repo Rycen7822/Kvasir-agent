@@ -1,6 +1,7 @@
 """One detached wrapper per run; it owns completion, timeout and cancellation."""
 from __future__ import annotations
 
+import hashlib
 import os
 import selectors
 import signal
@@ -190,7 +191,22 @@ def execute(project, run_id):
                     path = within(run_dir, output, exists=True)
                     if not path.is_file():
                         raise EvidenceError("artifact_unavailable", "Declared output is not a file.")
-                    record["artifacts"].append({"path": output, "size_bytes": path.stat().st_size})
+                    raw_bytes = path.read_bytes()
+                    record["artifacts"].append({
+                        "path": output,
+                        "size_bytes": len(raw_bytes),
+                        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    })
+                stdout_path = state.path(f"runs/{run_id}/stdout.log")
+                stderr_path = state.path(f"runs/{run_id}/stderr.log")
+                record["execution_receipt"] = {
+                    "command": list(spec["command"]),
+                    "exit_code": process.returncode if process else None,
+                    "timed_out": forced == "timed_out",
+                    "stdout_sha256": hashlib.sha256(stdout_path.read_bytes()).hexdigest() if stdout_path.is_file() else None,
+                    "stderr_sha256": hashlib.sha256(stderr_path.read_bytes()).hexdigest() if stderr_path.is_file() else None,
+                    "logs_truncated": bool(record.get("logs_truncated", False)),
+                }
                 metric = extract_metric_value(read_json(within(run_dir, spec["metrics_path"], exists=True)), env["primary_metric"])
                 if not metric["ok"]:
                     raise EvidenceError(metric["error_type"], "Run metric is invalid.")

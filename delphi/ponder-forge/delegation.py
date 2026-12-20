@@ -4,9 +4,11 @@ import json
 import re
 
 try:
+    from .claims import sha256_text
     from .planner import plan_run, require_active_run, task_board
     from .strategy import worker_prompt
 except ImportError:
+    from claims import sha256_text
     from planner import plan_run, require_active_run, task_board
     from strategy import worker_prompt
 
@@ -18,7 +20,7 @@ def report_content(report: dict) -> str:
     return raw.get("content") or report["summary"]
 
 
-def _attach_reports(store, run_id: str, prompt: str) -> str:
+def _attach_reports(store, run_id: str, prompt: str) -> tuple[str, list[dict]]:
     tasks = {x["task_id"]: x for x in store.list_rows("agent_tasks", run_id)}
     latest = {}
     for report in store.list_rows("reports", run_id):
@@ -26,12 +28,26 @@ def _attach_reports(store, run_id: str, prompt: str) -> str:
         if task:
             name = json.loads(task["raw_json"] or "{}").get("agent", task["role"])
             latest[name] = report
+    frozen: list[dict] = []
+
     def replace(match):
         name = match.group(1)
         if name not in latest:
             raise ValueError(f"no returned report for attachment agent: {name}")
-        return f"\n--- Full report from {name} ---\n{report_content(latest[name])}\n--- End report ---\n"
-    return ATTACH.sub(replace, prompt)
+        rep = latest[name]
+        body = report_content(rep)
+        digest = sha256_text(body)
+        rep_raw = json.loads(rep.get("raw_json") or "{}")
+        frozen.append({
+            "agent": name,
+            "report_id": rep["report_id"],
+            "task_id": rep["task_id"],
+            "content_sha256": digest,
+            "evidence_kind": rep_raw.get("evidence_kind"),
+        })
+        return f"\n--- Full report from {name} (report_id={rep['report_id']}, sha256={digest[:16]}) ---\n{body}\n--- End report ---\n"
+
+    return ATTACH.sub(replace, prompt), frozen
 
 
 def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allocation_ids: list[str] | None = None) -> dict:
@@ -64,13 +80,20 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
             ids = item.get("task_ids", [])
             if not isinstance(ids, list) or any(not isinstance(x, str) or x not in board for x in ids):
                 raise ValueError("assignment task_ids must belong to this run's board")
-            prompt = _attach_reports(store, run_id, prompt)
-            normalized.append((name, prompt, role, list(dict.fromkeys(ids))))
+            prompt, frozen_attachments = _attach_reports(store, run_id, prompt)
+            frozen_inputs = item.get("frozen_inputs")
+            if frozen_inputs is not None and not isinstance(frozen_inputs, dict):
+                raise ValueError("frozen_inputs must be a JSON object")
+            normalized.append((name, prompt, role, list(dict.fromkeys(ids)), frozen_attachments, frozen_inputs))
         selected = []
-        for index, (name, prompt, role, ids) in enumerate(normalized):
+        for index, (name, prompt, role, ids, frozen_attachments, frozen_inputs) in enumerate(normalized):
             task_id = allocation_ids[index] if allocation_ids else None
             task = store.get_task(task_id) if task_id else None
             raw = {"agent": name, "system_prompt": role, "task_ids": ids}
+            if frozen_attachments:
+                raw["frozen_attachments"] = frozen_attachments
+            if frozen_inputs:
+                raw["frozen_inputs"] = frozen_inputs
             if task and (task["run_id"] != run_id or json.loads(task["raw_json"] or "{}") != raw):
                 raise ValueError("allocation identity belongs to a different assignment")
             task = task or store.create_task(run_id, name, prompt, context=worker_prompt(name, role)
@@ -79,7 +102,7 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
                 raw=raw, task_id=task_id)
             selected.append(task)
         # Bind logical owners; this does not claim execution or resolve a research question.
-        updates = [{"id": tid, "owners": [name]} for name, _, _, ids in normalized for tid in ids]
+        updates = [{"id": tid, "owners": [name]} for name, _, _, ids, _, _ in normalized for tid in ids]
         if updates:
             plan_run(store, run_id, {"tasks": updates})
     # Old lane/child records stay in history; do not dispatch their retired nested prompts.
@@ -91,9 +114,14 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
         raw = json.loads(task["raw_json"] or "{}")
         name = raw.get("agent", task["role"])
         context = task["context"]
-        assignments.append({"task_id": task["task_id"], "agent": name, "prompt": task["goal"],
-                            "system_prompt": context, "role_template": raw.get("system_prompt") or worker_prompt(name),
-                            "task_ids": raw.get("task_ids", [])})
+        entry = {"task_id": task["task_id"], "agent": name, "prompt": task["goal"],
+                 "system_prompt": context, "role_template": raw.get("system_prompt") or worker_prompt(name),
+                 "task_ids": raw.get("task_ids", [])}
+        if raw.get("frozen_attachments"):
+            entry["frozen_attachments"] = raw["frozen_attachments"]
+        if raw.get("frozen_inputs"):
+            entry["frozen_inputs"] = raw["frozen_inputs"]
+        assignments.append(entry)
     return {"run_id": run_id, "assignments": assignments,
             "execution_owner": "native_host",
             "remaining_queued_tasks": max(0, len(queued) - len(selected)),

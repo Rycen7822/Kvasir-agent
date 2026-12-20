@@ -231,3 +231,56 @@ def test_clean_overlay_fallback_copy_excludes_and_force_rmtree(tmp_path):
     os.chmod(ro_dir, 0o555)
     force_rmtree(dst)
     assert not dst.exists()
+
+
+def test_claim_map_check_verifies_embedded_receipts_and_rejects_bare_passed(project):
+    import hashlib
+
+    root, state, _ = project
+    service = EvidenceService(str(root))
+    run_id = start(project, key="claim-map-run")
+    record = finish(state, run_id)
+    assert record["status"] == "completed"
+    assert record["execution_receipt"]["exit_code"] == 0
+    assert record["execution_receipt"]["timed_out"] is False
+    assert all(len(a["sha256"]) == 64 for a in record["artifacts"])
+
+    deliverable = root / "final_report.md"
+    deliverable.write_text("# Final Report\nMeasured score from managed run.\n", encoding="utf-8")
+    deliverable_sha = hashlib.sha256(deliverable.read_bytes()).hexdigest()
+
+    # Valid claim-map passes embedded receipt verification.
+    write(root / "claim-map.json", {
+        "schema_version": 1,
+        "deliverable_path": "final_report.md",
+        "deliverable_sha256": deliverable_sha,
+        "claims": [{"claim_id": "C1", "location": "final_report.md#L2", "run_ids": [run_id]}],
+        "embedded_run_receipts": [{"run_id": run_id}],
+    })
+    write(root / "check-claim-map.json", {
+        "schema_version": 2, "target": "claim_map", "claim_map_path": "claim-map.json",
+    })
+    ok = service.check("check-claim-map.json")
+    assert ok["ok"] and ok["status"] == "passed"
+    ok_report = json.loads(Path(ok["report_path"]).read_text(encoding="utf-8"))
+    assert ok_report["integrity_check"] == "embedded_receipts"
+    assert ok_report["assessment"]["integrity"] == "embedded_receipts_verified"
+
+    # Bare "passed" label without real run/record/verdict binding is rejected.
+    write(root / "bare-claim-map.json", {
+        "schema_version": 1,
+        "claims": [{"claim_id": "C_bare", "status": "passed"}],
+        "embedded_receipts": ["passed"],
+    })
+    write(root / "check-bare.json", {
+        "schema_version": 2, "target": "claim_map", "claim_map_path": "bare-claim-map.json",
+    })
+    bad = service.check("check-bare.json")
+    assert bad["ok"] and bad["status"] == "failed"
+    assert any("bare_passed_label_without_evidence" in item for item in bad["issues"])
+
+    # Tampering with stdout.log after run completion is caught by claim_map receipt hash check.
+    state.path(f"runs/{run_id}/stdout.log").write_text("forged stdout\n", encoding="utf-8")
+    tampered = service.check("check-claim-map.json")
+    assert tampered["ok"] and tampered["status"] == "failed"
+    assert any("receipt_log_hash_mismatch:stdout.log" in item for item in tampered["issues"])

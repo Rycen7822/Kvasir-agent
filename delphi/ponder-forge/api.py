@@ -7,6 +7,7 @@ import sqlite3
 import uuid
 
 from delphi.api import check_fields, next_call, templates, text, worker_delivery, write_json
+from .claims import UPDATE_OPS, dispatch_update, evaluate_claim_trust
 from .delegation import prepare_delegations, record_dispatch, report_content
 from .planner import plan_run
 from .profiles import select_profile
@@ -49,14 +50,20 @@ def validate(args: dict, payload: dict) -> None:
         if not isinstance(payload["tasks"], list) or not 1 <= len(payload["tasks"]) <= 20:
             raise ValueError("prepare requires 1 to 20 assignments")
     elif action == "verify":
-        check_fields(payload, {"mode", "draft_path", "conflict", "report_ids", "task_ids"})
-        if payload.get("mode", "final") == "final":
+        check_fields(payload, {"mode", "draft_path", "conflict", "report_ids", "task_ids", "first_report_id"})
+        mode = payload.get("mode", "final")
+        if mode in {"final", "check_report"}:
             text(payload.get("draft_path"), "draft_path")
-            # This is allocation input, not a file checksum: reserve the exact
-            # answer assigned to this verifier and reject changed-request reuse.
+            # Reserve the exact frozen draft assigned to this verifier and reject changed-request reuse.
             payload["draft"] = text(Path(payload["draft_path"]).read_text(encoding="utf-8"), "complete draft")
-        elif payload.get("mode") != "local":
-            raise ValueError("verification mode must be final or local")
+            if mode == "check_report":
+                text(payload.get("first_report_id"), "first_report_id")
+        elif mode != "local":
+            raise ValueError("verification mode must be final, local, or check_report")
+    elif action == "update":
+        op = payload.get("op")
+        if op not in UPDATE_OPS:
+            raise ValueError(f"update op must be one of {', '.join(sorted(UPDATE_OPS))}")
     elif action == "record":
         if args["status"] not in {"started", "cancelled"}:
             raise ValueError("record status must be started or cancelled")
@@ -67,10 +74,10 @@ def validate(args: dict, payload: dict) -> None:
     elif action == "finish":
         if args.get("status", "completed") not in {"completed", "partial"}:
             raise ValueError("finish status must be completed or partial")
-        check_fields(payload, {"reason"})
+        check_fields(payload, {"reason", "claim_map", "editorial_gaps", "embedded_receipts"})
         if args.get("status") == "partial":
             text(payload.get("reason"), "partial reason")
-        elif payload:
+        elif "reason" in payload:
             raise ValueError("reason is only used for partial finish")
         text(Path(args["file_path"]).read_text(encoding="utf-8"), "complete final draft")
 
@@ -81,6 +88,10 @@ def _contracts(run_id: str) -> dict:
         "prepare": {"tasks": [{"agent": "researcher", "system_prompt": "", "prompt": "Focused work", "task_ids": []}]},
         "verify": {"mode": "final", "draft_path": "/absolute/project/draft.md"},
         "local_verify": {"mode": "local", "conflict": "Specific conflict", "report_ids": []},
+        "check_report": {"mode": "check_report", "draft_path": "/absolute/project/draft.md", "first_report_id": "report_id"},
+        "register_claims": {"op": "register_claims", "claims": [{"claim_id": "C1", "statement": "Claim text", "evidence_kind": "analytical", "depends_on": []}]},
+        "record_verdict": {"op": "record_verdict", "verifier_mode": "final", "verdict": "pass", "repair_kind": "none", "rationale": "Summary", "findings": [], "confirmed_claim_ids": []},
+        "challenge_claim": {"op": "challenge_claim", "claim_id": "C1", "reason": "Concrete counterexample or contradiction"},
         "partial_finish": {"reason": "Observed interruption or budget exhaustion"},
         "collect_metadata": {"status": "finished"},
     })
@@ -102,10 +113,21 @@ def _assignments(args: dict, result: dict) -> dict:
             write_json(receipt, data)
         scratch = Path(args["project"]) / ".work/delphi" / item["task_id"]
         instructions = worker_delivery(item["system_prompt"] + "\n\n" + item["prompt"], output, scratch)
-        assignments.append({"task_id": item["task_id"], "agent": item["agent"], "task_ids": item["task_ids"],
-                            "role_template": item["role_template"],
-                            "instructions": instructions, "file_path": str(output), "receipt_path": str(receipt),
-                            "scratch_path": str(scratch)})
+        entry = {"task_id": item["task_id"], "agent": item["agent"], "task_ids": item["task_ids"],
+                 "role_template": item["role_template"],
+                 "instructions": instructions, "file_path": str(output), "receipt_path": str(receipt),
+                 "scratch_path": str(scratch)}
+        if item.get("frozen_attachments") or item.get("frozen_inputs"):
+            manifest = directory / "frozen-manifest.json"
+            if not manifest.exists():
+                write_json(manifest, {
+                    "run_id": args["run_id"],
+                    "task_id": item["task_id"],
+                    "frozen_attachments": item.get("frozen_attachments", []),
+                    "frozen_inputs": item.get("frozen_inputs", {}),
+                })
+            entry["frozen_manifest_path"] = str(manifest)
+        assignments.append(entry)
     return {"run_id": args["run_id"], "assignments": assignments, "execution_owner": "native_host",
             "instruction": "Launch with native tools, record only confirmed starts, then wait and collect complete files. A retry does not authorize redispatch.",
             "next_call": next_call(args, "collect", receipt_paths=[x["receipt_path"] for x in assignments])}
@@ -135,8 +157,11 @@ def _status(args: dict) -> dict:
             item["title"] = (item["title"] or "")[:160]
             item["role"] = item["role"][:160]
     questions = [{"id": x["node_id"], "resolution": x["status"], **json.loads(x["input_json"])} for x in board]
+    trust = evaluate_claim_trust(store, args["run_id"])
     history = store.run_dir(args["run_id"]) / "history-index.json"
-    write_json(history, {"task_board": questions, "assignments": tasks, "reports": reports})
+    write_json(history, {"task_board": questions, "assignments": tasks, "reports": reports,
+                         "claim_counts": trust["claim_counts"], "open_challenges": trust["open_challenges"],
+                         "needs_research_repair": trust["needs_research_repair"]})
     visible_tasks = [x for x in tasks if not args.get("task_id") or x["task_id"] == args["task_id"]]
     counts = {status: sum(x["status"] == status for x in tasks) for status in {x["status"] for x in tasks}}
     return {"run_id": args["run_id"], "status": run["status"], "effort": team_effort(run), "task_counts": counts,
@@ -144,13 +169,25 @@ def _status(args: dict) -> dict:
                             "owners": [name[:160] for name in x.get("owners", [])[:limit]]} for x in questions[:limit]],
             "assignments": [{**x, "role": x["role"][:160], "host_agent_id": (x["host_agent_id"] or "")[:1024] or None}
                             for x in visible_tasks[:limit]], "reports": selected,
+            "claims_summary": {
+                "claim_counts": trust["claim_counts"],
+                "open_challenges_count": len(trust["open_challenges"]),
+                "stale_board_task_ids": trust["stale_board_task_ids"],
+                "needs_research_repair": trust["needs_research_repair"],
+                "latest_final_verdict": (
+                    {"verdict_id": trust["latest_final_verdict"]["verdict_id"],
+                     "verdict": trust["latest_final_verdict"]["verdict"],
+                     "repair_kind": trust["latest_final_verdict"]["repair_kind"]}
+                    if trust["latest_final_verdict"] else None
+                ),
+            },
             "has_more": max(len(questions), len(visible_tasks), len(reports)) > limit,
             "history_index_path": str(history), "database_path": str(store.db_path),
             "final_file_path": str(store.run_dir(args["run_id"]) / "final.md") if run.get("final_report_md") else None}
 
 
 def _collect(args: dict, payload: dict) -> dict:
-    check_fields(payload, {"status", "title", "confidence"})
+    check_fields(payload, {"status", "title", "confidence", "evidence_kind", "outcome"})
     store = _store()
     if args.get("receipt_paths"):
         deliveries = []
@@ -161,7 +198,7 @@ def _collect(args: dict, payload: dict) -> dict:
                     raise ValueError("receipt belongs to another project/run or has an unsupported version")
                 data = {**{key: value for key, value in args.items() if key != "receipt_paths"},
                         "task_id": receipt["task_id"], "file_path": receipt["file_path"]}
-                meta = {key: receipt[key] for key in ("status", "title", "confidence") if key in receipt}
+                meta = {key: receipt[key] for key in ("status", "title", "confidence", "evidence_kind", "outcome") if key in receipt}
                 result = _collect(data, meta)
                 deliveries.append({"receipt_path": name, **result})
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -209,13 +246,26 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         return record_dispatch(store, args["run_id"], args["task_id"], host_agent_id=args.get("host_agent_id"), cancelled=args["status"] == "cancelled")
     if action == "collect":
         return _collect(args, payload)
+    if action == "update":
+        result = dispatch_update(store, args["run_id"], payload)
+        claims_path = store.run_dir(args["run_id"]) / "claims.json"
+        write_json(claims_path, result.get("claims", []))
+        return {**{k: v for k, v in result.items() if k != "claims"}, "claims_path": str(claims_path)}
     if action == "verify":
         spec = dict(payload)
-        if spec.get("mode", "final") == "final":
+        if spec.get("mode", "final") in {"final", "check_report"}:
             spec.pop("draft_path")
         return _assignments(args, verify_run(store, args["run_id"], spec, allocation_ids=identities["task_ids"]))
     if action == "finish":
-        result = render_final_report(store, args["run_id"], Path(args["file_path"]).read_text(encoding="utf-8"),
-                                     partial=args.get("status") == "partial", reason=payload.get("reason", ""))
+        result = render_final_report(
+            store,
+            args["run_id"],
+            Path(args["file_path"]).read_text(encoding="utf-8"),
+            partial=args.get("status") == "partial",
+            reason=payload.get("reason", ""),
+            claim_map=payload.get("claim_map"),
+            editorial_gaps=payload.get("editorial_gaps"),
+            embedded_receipts=payload.get("embedded_receipts"),
+        )
         return {key: value for key, value in result.items() if key != "final_report_md"}
     raise ValueError("unsupported Ponder action")

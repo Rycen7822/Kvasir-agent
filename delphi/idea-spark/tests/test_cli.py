@@ -242,6 +242,16 @@ def test_ideacard_collect_attaches_advisory_bloat_metrics_without_rejecting(temp
     assert clean["success"] is True
     assert clean["bloat_metrics"]["display_equation_count"] == 0
     assert clean["bloat_metrics"]["warnings"] == []
+    assert clean["bloat_metrics"]["has_hard_case_signal"] is False
+    assert clean["bloat_metrics"]["diagnostic_notes"] == ["stage1_missing_hard_case_challenge"]
+
+    challenged = prepare_and_collect(
+        "ideator-hardcase", "IdeaCard",
+        "# Clean Card\nOne plain-language mechanism. Hard-case: fails when labels are adversarial.",
+    )
+    assert challenged["success"] is True
+    assert challenged["bloat_metrics"]["has_hard_case_signal"] is True
+    assert challenged["bloat_metrics"]["diagnostic_notes"] == []
 
     bloated_body = "# Bloated Card\n" + ("word " * 800) + "\n$$\nL = a + b\n$$\nInline $x_1$ and $x_2$.\n"
     bloated = prepare_and_collect("ideator-bloated", "IdeaCard", bloated_body)

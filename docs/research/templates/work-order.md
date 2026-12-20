@@ -5,7 +5,7 @@ Keep only relevant sections. This is a writing aid, not an approval form.
 ## Direction, intention, and question
 
 - `direction_id`: short stable tag for this line of inquiry (reuse when refining; change via counted `pivot` only when switching approaches)
-- `intent`: `explore_new` | `refine_incumbent` | `discriminate` | `verify_robustness` | `surgical_repair` | `explain_fixed`
+- `intent`: `explore_new` | `refine_incumbent` | `discriminate` | `verify_robustness` | `challenge_probe` | `surgical_repair` | `explain_fixed`
 - `decision`: `continue` | `supplement` (<=1 decisive fair-comparison check per direction) | `pivot` | `stop_inconclusive` | `stop_refuted`
 - `scope_status`: `original` | `narrowed_diagnostic` | `secondary_only`
 - `intervention_tier`: `structural` (Tier 1: domain/mechanistic/architectural/paradigm change) | `engineering_tweak` (Tier 2: HPO, LR/scheduler tweak, seed sweep, or ensembling) — calibrate honestly before launching
@@ -25,7 +25,7 @@ Describe the bounded action, permitted changes, and desired decision.
 
 ## Conditions and budget
 
-Preserve user constraints. Distinguish **proxy evaluation** (for iteration) from **gold evaluation** (held-out/final confirmation only), and separate **single-model vs ensemble** metrics plus **inference-cost / latency impact** whenever ensembling, TTA, or extra forward passes are introduced. State dataset/split, sampling/voting, compute or inference budget, allowed tuning, paired seeds, and finite time/launch limits plus the stopping condition.
+Preserve user constraints. Distinguish **proxy evaluation** (for iteration) from **gold evaluation** (held-out/final confirmation only; avoid validation-reuse contamination), confirm the hypothesized mechanism via a cheap probe before launching sweeps, state the exact **estimand & quantifier order**, retain censored/timed-out/failed runs in the denominator, and separate **single-model vs ensemble** metrics plus **search/tuning compute vs selected-candidate inference cost** whenever ensembling, TTA, or search is introduced. State dataset/split, sampling/voting, compute or inference budget, allowed tuning, paired seeds, and finite time/launch limits plus the stopping condition.
 
 ## File handover
 

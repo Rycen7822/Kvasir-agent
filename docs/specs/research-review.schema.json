@@ -118,6 +118,32 @@
             "maxLength": 4096
           },
           "maxItems": 100
+        },
+        "repair_kind": {
+          "enum": [
+            "none",
+            "presentation",
+            "research"
+          ]
+        },
+        "evidence_outcome": {
+          "enum": [
+            "supported",
+            "refuted",
+            "inconclusive",
+            "not_tested"
+          ]
+        },
+        "finding_scopes": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "record",
+              "application",
+              "draft"
+            ]
+          },
+          "maxItems": 100
         }
       },
       "required": [
