@@ -12,18 +12,19 @@ import { Backend, domainTools, type RunTracker } from "../backend.ts";
 export interface WorkerResult { text: string; evidence: string; sessionFile?: string; usage: { input: number; output: number } }
 export type Worker = (role: "critic" | "executor", prompt: string, options: {
   ctx: ExtensionContext; project: string; deadline: number; signal: AbortSignal;
-  tracker?: RunTracker; sessionDir?: string;
+  tracker?: RunTracker; sessionDir?: string; workDir?: string; cleanReset?: boolean;
 }) => Promise<WorkerResult>;
 
 export function sdkWorker(backend: Backend): Worker {
   return async (role, prompt, options) => {
     if (!options.ctx.model) throw new Error("Select a Pi model before starting research");
     if (options.signal.aborted) throw new Error("Research cancelled");
+    const execCwd = options.workDir || options.project;
     const systemPrompt = await readFile(new URL(`../../policies/${role}.md`, import.meta.url), "utf8");
     const loader = new DefaultResourceLoader({
-      cwd: options.project, agentDir: getAgentDir(), systemPrompt,
+      cwd: execCwd, agentDir: getAgentDir(), systemPrompt,
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
-      noContextFiles: role === "critic",
+      noContextFiles: role === "critic" || Boolean(options.cleanReset),
       extensionFactories: role === "executor" ? [
         { name: "codemode", factory: createCodemodeExtension({ models: false }) },
         { name: "tool-search", factory: createToolSearchExtension() },
@@ -50,9 +51,9 @@ export function sdkWorker(backend: Backend): Worker {
     }
     const executorTools = role === "executor" ? domainTools(backend, options.tracker) : [];
     const { session } = await createAgentSession({
-      cwd: options.project, model: options.ctx.model, modelRuntime,
+      cwd: execCwd, model: options.ctx.model, modelRuntime,
       thinkingLevel: options.ctx.thinkingLevel, resourceLoader: loader,
-      sessionManager: options.sessionDir ? SessionManager.create(options.project, options.sessionDir) : SessionManager.inMemory(options.project),
+      sessionManager: options.sessionDir ? SessionManager.create(execCwd, options.sessionDir) : SessionManager.inMemory(execCwd),
       tools: role === "critic" ? ["read", "grep", "find", "ls"] : [
         "read", "bash", "edit", "write", "codemode", "tool_search",
         "mcp__alphaxiv__*", "mcp__huggingface__*", "mcp__paperswithcode__*",

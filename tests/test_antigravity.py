@@ -278,6 +278,7 @@ def test_kvasir_mcp_stdio_protocol_and_research_cycle_lifecycle(tmp_path):
     assert "Per-cell write gate" in obs2 and "Read-Only Git Workspace Summary" in obs2
     rec3 = followups[8]["result"]["structuredContent"]
     assert rec3["stagnation_warning"] and "write-gate" in rec3["stagnation_warning"]
+    assert "clean_reset=true" in rec3["stagnation_warning"] and "stretch_target" in rec3["stagnation_warning"]
     finished = followups[9]["result"]["structuredContent"]
     assert finished["ok"] is True and finished["status"] == "completed"
 
@@ -519,6 +520,7 @@ def test_agy_meta_review_notice_catches_refine_collapse_and_budget_midpoint(tmp_
     })
     assert r2["stagnation_warning"] is None
     assert r2["meta_review_notice"] and "2 consecutive refine_incumbent rounds" in r2["meta_review_notice"]
+    assert "clean_reset=true" in r2["meta_review_notice"] and "stretch_target" in r2["meta_review_notice"]
 
     # Next prepare_round embeds the notice in observation.md and ledger.md.
     prep3 = call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
@@ -540,3 +542,169 @@ def test_agy_meta_review_notice_catches_refine_collapse_and_budget_midpoint(tmp_
     state_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
     st = call_cycle({"project": str(project), "action": "status", "cycle_id": cid})
     assert st["ok"] is True and st["meta_review_notice"] and "rounds 3/6" in st["meta_review_notice"]
+
+
+def test_agy_cycle_clean_reset_stages_stripped_workspace_and_brief(tmp_path):
+    project, call_cycle = _init_agy_cycle_caller(tmp_path)
+
+    # Set up a git repository with committed src/model.py + noisy committed nohup.out.
+    (project / "src").mkdir()
+    (project / "src" / "model.py").write_text("MODEL_VERSION = 'committed'\n", encoding="utf-8")
+    (project / "nohup.out").write_text("committed noisy log\n", encoding="utf-8")
+    for git_args in (
+        ["init", "-q"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "src/model.py", "nohup.out"],
+        ["commit", "-q", "-m", "baseline"],
+    ):
+        proc = subprocess.run(["git", *git_args], cwd=project, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # Add dirty untracked sweep scripts, ledger logs, agent memory, and a negative_result in research index.
+    (project / "sweep_sa.py").write_text("for temp in [0.9, 0.95]: pass\n", encoding="utf-8")
+    (project / "results.tsv").write_text("run\tval_loss\n1\t3.10\n", encoding="utf-8")
+    (project / ".claude").mkdir()
+    (project / ".claude" / "memory.md").write_text("ALWAYS_USE_SIMULATED_ANNEALING\n", encoding="utf-8")
+    index_path = project / "Kvasir-agent" / "research" / "index.json"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    index_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "entries": [
+                    {
+                        "record_id": "neg-sa-grid",
+                        "kind": "negative_result",
+                        "title": "SA cooling schedule sweep failed",
+                        "run_ids": ["r_sa_1"],
+                        "summary": "Simulated annealing cooling schedule sweep plateaued at val_loss=3.10",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    started = call_cycle(
+        {
+            "project": str(project),
+            "action": "start",
+            "goal": "Minimize validation loss on benchmark without leakage",
+            "rounds": 5,
+            "contract": {
+                "primary_prediction": "Structural rewrite beats SA baseline",
+                "success_criterion": "val_loss < 2.85 on held-out split",
+            },
+        }
+    )["structuredContent"]
+    cid = started["cycle_id"]
+
+    # Round 1 (default prepare_round without clean_reset keeps legacy outputs untouched).
+    prep1 = call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})["structuredContent"]
+    assert "clean_reset" not in prep1 and "clean_work_dir" not in prep1 and "clean_brief_path" not in prep1
+
+    # Uncommitted incumbent edit to src/model.py + verbose round-1 narrative handover.
+    (project / "src" / "model.py").write_text("MODEL_VERSION = 'incumbent-uncommitted'\n", encoding="utf-8")
+    rec1 = call_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "PRIOR_VERBOSE_HANDOVER_NARRATIVE: simulated annealing lr=0.01 sweep plateaued at 3.02.",
+            "direction": "sa-sweep",
+            "intent": "refine_incumbent",
+            "outcome": "established",
+            "metric": "val_loss=3.02",
+            "incumbent": {
+                "summary": "INCUMBENT_NARRATIVE_BELIEF: keep SA alpha=0.98",
+                "metric": "val_loss=3.02",
+                "candidate_path": "src/model.py",
+            },
+        }
+    )["structuredContent"]
+    assert "PRIOR_VERBOSE_HANDOVER_NARRATIVE" in Path(rec1["result_path"]).read_text(encoding="utf-8")
+
+    # Reject invalid whitespace-only stretch_target and unsupported action args without advancing round.
+    bad_stretch_prep = call_cycle(
+        {"project": str(project), "action": "prepare_round", "cycle_id": cid, "clean_reset": True, "stretch_target": "   "}
+    )
+    assert bad_stretch_prep["isError"] is True and bad_stretch_prep["structuredContent"]["error_type"] == "invalid_arguments"
+    bad_stretch_rec = call_cycle(
+        {"project": str(project), "action": "record_round", "cycle_id": cid, "summary": "x", "stretch_target": "   "}
+    )
+    assert bad_stretch_rec["isError"] is True and bad_stretch_rec["structuredContent"]["error_type"] == "invalid_arguments"
+    bad_action_arg = call_cycle(
+        {"project": str(project), "action": "status", "cycle_id": cid, "clean_reset": True}
+    )
+    assert bad_action_arg["isError"] is True and bad_action_arg["structuredContent"]["error_type"] == "invalid_arguments"
+    assert call_cycle({"project": str(project), "action": "status", "cycle_id": cid})["structuredContent"]["round"] == 1
+
+    # Round 2: clean_reset stages stripped clean-work with uncommitted incumbent.candidate_path overlaid.
+    prep2 = call_cycle(
+        {
+            "project": str(project),
+            "action": "prepare_round",
+            "cycle_id": cid,
+            "clean_reset": True,
+            "stretch_target": "val_loss < 2.85",
+        }
+    )["structuredContent"]
+    assert prep2["ok"] is True and prep2["round"] == 2
+    assert prep2["clean_reset"] is True
+    assert prep2["stretch_target"] == "val_loss < 2.85"
+    assert prep2["clean_snapshot_method"] == "git_archive"
+
+    clean_work = Path(prep2["clean_work_dir"])
+    assert clean_work == project / "Kvasir-agent" / "research" / "cycles" / cid / "rounds" / "0002" / "clean-work"
+    assert (clean_work / "src" / "model.py").read_text(encoding="utf-8") == "MODEL_VERSION = 'incumbent-uncommitted'\n"
+    for forbidden in (".git", "sweep_sa.py", "results.tsv", ".claude", "nohup.out", "Kvasir-agent"):
+        assert not (clean_work / forbidden).exists(), f"Forbidden entry leaked into clean-work: {forbidden}"
+    # Main project working tree stays untouched.
+    assert (project / "sweep_sa.py").is_file() and (project / ".git").is_dir()
+
+    clean_brief = Path(prep2["clean_brief_path"]).read_text(encoding="utf-8")
+    assert "Clean-Artifact Structural Reset" in clean_brief
+    assert f"Clean workspace (cwd): {clean_work}" in clean_brief
+    assert "val_loss < 2.85" in clean_brief
+    assert "Frozen Target Contract" in clean_brief
+    assert "neg-sa-grid" in clean_brief
+    assert "Simulated annealing cooling schedule sweep plateaued at val_loss=3.10" in clean_brief
+    assert "PRIOR_VERBOSE_HANDOVER_NARRATIVE" not in clean_brief
+    assert "INCUMBENT_NARRATIVE_BELIEF" not in clean_brief
+    assert "sweep_sa.py" not in clean_brief
+
+    rec2 = call_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "Structural rewrite beat target cleanly.",
+            "direction": "arch-reset",
+            "intent": "explore_new",
+            "outcome": "established",
+            "metric": "val_loss=2.82",
+            "clean_reset": True,
+            "stretch_target": "val_loss < 2.85",
+            "incumbent": {"summary": "Unsafe ref test", "git_ref": "--exec=evil"},
+        }
+    )["structuredContent"]
+    assert rec2["ok"] is True
+
+    ledger_text = Path(rec2["ledger_path"]).read_text(encoding="utf-8")
+    assert "[clean_reset]" in ledger_text
+    assert "target=val_loss < 2.85" in ledger_text
+
+    saved_state = json.loads(
+        (project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json").read_text(encoding="utf-8")
+    )
+    assert "cleanReset" not in saved_state["ledger"][0] and "stretchTarget" not in saved_state["ledger"][0]
+    assert saved_state["ledger"][1]["cleanReset"] is True
+    assert saved_state["ledger"][1]["stretchTarget"] == "val_loss < 2.85"
+
+    # Leading-dash incumbent.git_ref is cleanly rejected before advancing round 3.
+    bad_ref = call_cycle(
+        {"project": str(project), "action": "prepare_round", "cycle_id": cid, "clean_reset": True}
+    )
+    assert bad_ref["isError"] is True and bad_ref["structuredContent"]["error_type"] == "invalid_git_ref"
+    assert call_cycle({"project": str(project), "action": "status", "cycle_id": cid})["structuredContent"]["round"] == 2

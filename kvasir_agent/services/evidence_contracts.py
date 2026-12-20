@@ -55,6 +55,10 @@ RUN_V2 = obj({**RUN["properties"], "schema_version": {"const": 2},
     "candidate_path": PATH, "progress_path": PATH, "cost_path": PATH,
     "result_origin": obj({"kind": {"enum": ["fresh", "cached", "replayed", "unknown"]},
                           "source_run_id": ID, "reason": TEXT}, ["kind"]),
+    "clean_overlay": obj({"enabled": {"type": "boolean"},
+                          "keep_files": {"type": "array", "items": PATH, "minItems": 1, "maxItems": 200, "uniqueItems": True},
+                          "base_ref": {"type": "string", "minLength": 1, "maxLength": 128}},
+                         ["enabled", "keep_files"]),
 }, RUN["required"])
 RUN_V2["allOf"] = RUN["allOf"]
 RUN_CONTRACT = {"oneOf": [RUN, RUN_V2]}

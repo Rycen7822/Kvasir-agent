@@ -30,12 +30,12 @@
 
 与强绑定自定义 harness 或需要策略训练的研究框架不同，**Kvasir-agent** 让宿主（**Pi** 或 **Antigravity**）保留完整的交互体验、模型选择、文件权限与原生子智能体调度，由共享 Python 引擎提供严谨的研究、实验与多智能体治理能力：
 
-- **有界研究循环（`research-cycle`）**：显式启动的 Actor–Critic–Executor 迭代实验循环，支持受保护原范围 `incumbent` 与 `diagnostic_lead` 分离、跨轮自动重建 `ledger.md`、只读 Git 变更摘要、防问题越改越小护栏（按需冻结目标契约、pivot/supplement 上限、跨循环负结果召回）以及确定性 `meta_review_notice` 防探索坍塌告警。
+- **有界研究循环（`research-cycle`）**：显式启动的 Actor–Critic–Executor 迭代实验循环，支持受保护原范围 `incumbent` 与 `diagnostic_lead` 分离、跨轮自动重建 `ledger.md`、只读 Git 变更摘要、防问题越改越小护栏（按需冻结目标契约、pivot/supplement 上限、跨循环负结果召回）、确定性 `meta_review_notice` 告警，以及停滞/探索坍塌时可选的 `clean_reset` + 纯数值 `stretch_target` 洁净代码重置。
 - **Delphi 多智能体协作工作流（`ka_delphi`）**：基于文件交付与宿主原生子智能体的三大协作工作流：
   - **Idea-Spark**：采用 **Stage-1/Stage-2 解耦、反过度工程化/反硬凑数学堆叠** 与 **按认知角色分层推理**（`Reader`/`PortfolioWriter` 用 `low`–`medium`，Track B 盲抽发散用 `medium` + Track A 减法谱系/速筛用 `high`，Stage-2 深挖蓝图与终审门控用 `xhigh`）并附带非阻断式 `IdeaCard` 膨胀遥测：支持 `breadth_exploration`（低锚定双轨发散生成 ≤500 词无公式 `IdeaCard`、去光环单轮速筛 + 交换一致 `A↔B` 淘汰后 50%、精简 3 层 `IdeaPortfolio`）、`deep_exploration`（分代方法谱系树 `GapFinder` → 锁定单核机制 → 4 支柱反膨胀审计的固定机制 `ResearchProposal`）与 `open_discussion`（红队评审、非膨胀反驳与 `GateDecision`）；严格纯 ideation，不编造实验数据。
   - **Ponder-Forge**：面向数学、系统设计、复杂分析与编码难题，提供任务分解、独立取证、对抗评审/反证（默认 `effort="max"`，可选 `"high"`）、冲突仲裁与 `final_verifier` 终审复推。
-  - **Gestalt-Work**：提供双模式异步协作 —— `mode="async_collaboration"` *(默认，`worker_count=2` 或 `4`)* 用于轻量/中等规模并行复现与耦合构建（父节点总装），以及 **`mode="hard"`** *(默认 `4` 槽、`2..8` 槽、无 LLM Parent 的多代自组织接力)*，内置确定性证据门禁、跨边界 `SUGGESTION`/`resolve_suggestion`、`BLOCKED` 与 `FAIL` 分离、主会话实时 `directive`/`set_phase` 纠偏与顺路 `alerts`，以及本地受锁 `integration.git` fast-forward 滚动合并（AGY 顶层主会话通过 `run_workflow(..., WaitMsBeforeAsync=0)` 托管后台、主对话全程自由；Pi 端通过 `subagent-pi` 共用同一 CLI/SQLite/Git 引擎）。
-- **托管实验与证据安全（`ka_experiment`、`ka_evidence`、`ka_research_status`）**：持久化的运行身份、环境/配置/种子/指标/产物追踪、超时与进程树清理、外部结果 `external_unverified` 溯源导入，严格区分进程退出状态与科学有效性。
+  - **Gestalt-Work**：提供三种显式协作/优化模式 —— `mode="async_collaboration"` *(默认，`worker_count=2` 或 `4`)* 用于轻量/中等规模并行复现与耦合构建（父节点总装）；**`mode="hard"`** *(默认 `4` 槽、`2..8` 槽、无 LLM Parent 的多代自组织接力)*，内置确定性证据门禁、跨边界 `SUGGESTION`/`resolve_suggestion`、`BLOCKED` 与 `FAIL` 分离、主会话实时 `directive`/`set_phase` 纠偏与顺路 `alerts`、本地受锁 `integration.git` fast-forward 滚动合并、并发双门高原裁判（Two-Gate Plateau Referee）与每代独立临时主目录/OAuth 隔离；以及 **`mode="relay_climb"`** *(`1..8` 槽、无 LLM Parent、零群聊洁净代码接力集群)*，面向标量数值优化与 autoresearch 爬坡，提供宿主隔离 `relay-eval` 与局内即时晋升、多档纯数值拉伸目标、Top-M 结构多样性池、Nelson 渐缩（Tapering）与双门高原重置（AGY 顶层主会话通过 `run_workflow(..., WaitMsBeforeAsync=0)` 托管后台、主对话全程自由；Pi 端通过 `subagent-pi` 共用同一 CLI/SQLite/Git 引擎）。
+- **托管实验与证据安全（`ka_experiment`、`ka_evidence`、`ka_research_status`）**：持久化的运行身份、环境/配置/种子/指标/产物追踪、可选 RunSpec v2 `clean_overlay` 洁净覆层验证（一次性洁净目录 + 独立 `TMPDIR`，详细回执输出 `clean_overlay_verified`）、超时与进程树清理、外部结果 `external_unverified` 溯源导入，严格区分进程退出状态与科学有效性。
 - **文献检索与本地学术 PDF 解析（`research-search`、`docling`）**：内置 **Hugging Face Hub**、**Papers with Code** 与 **alphaXiv** 只读 MCP 检索，并附带独立 `uv` 环境的 **Docling** 技能（含 WSL2 NVIDIA 驱动兼容层），支持高精度 Markdown、表格（`TableFormer`）、LaTeX 公式与图表提取。
 
 ```mermaid
@@ -59,9 +59,9 @@ flowchart LR
 | 工具 | 职责 |
 | --- | --- |
 | `ka_research_status` | 只读查询项目或指定运行，返回有限摘要和文件路径 |
-| `ka_experiment` | 启动/停止托管实验，保留身份、环境、配置、种子、指标、产物、超时及进程清理 |
+| `ka_experiment` | 启动/停止托管实验，保留身份、环境、配置、种子、指标、产物、可选 `clean_overlay` 洁净验证、超时及进程清理 |
 | `ka_evidence` | 检查相关证据，或导入带 `external_unverified` 溯源的外部结果 |
-| `ka_delphi` | 多智能体工作流：Idea-Spark（`open_discussion` / `breadth_exploration` / `deep_exploration`）、Ponder-Forge（`high` / `max`）、Gestalt-Work（`async_collaboration` 2/4 协程；`hard` 2..8 槽多代接力 + 受锁 Git 集成） |
+| `ka_delphi` | 多智能体工作流：Idea-Spark（`open_discussion` / `breadth_exploration` / `deep_exploration`）、Ponder-Forge（`high` / `max`）、Gestalt-Work（`async_collaboration` 2/4 协程；`hard` 2..8 槽多代接力 + 受锁 Git + 双门裁判；`relay_climb` 1..8 槽标量优化接力集群） |
 | `ka_research_step` *(Pi)* / `ka_research_cycle` *(AGY)* | 显式启动的有界顺序研究循环执行/状态管理；普通聊天中不自动启动 |
 
 ---
@@ -128,14 +128,15 @@ bash /absolute/Kvasir-agent/skills/docling/scripts/setup_env.sh
 
 | 你的输入与目标 | 对应技能（Pi `/skill:...` 或 AGY） | 显式模式 / 参数 | 核心交付物 |
 | --- | --- | --- | --- |
-| **持续迭代跑实验**（有界轮次、托管运行、最优候选保护与防局部停滞） | `research-cycle` | Pi `/research start ...` 或 AGY `ka_research_cycle`（冻结 `contract` 仅在用户明确要求时开启） | 受保护 `incumbent`、跨轮 `ledger.md`、运行收据、`report.md` |
-| **单次托管实验或证据检查**（下一步动作已非常明确） | `kvasir-agent` | `ka_experiment`（`run`/`stop`）、`ka_evidence`（`check`/`import`）、`ka_research_status` | 运行记录、检查报告或 `external_unverified` 导入 |
+| **持续迭代跑实验**（有界轮次、托管运行、最优候选保护与洁净重置防停滞） | `research-cycle` | Pi `/research start ...` 或 AGY `ka_research_cycle`（冻结 `contract` 仅按需开启；停滞时可选 `clean_reset` + 纯数值 `stretch_target`） | 受保护 `incumbent`、跨轮 `ledger.md`、运行收据、`report.md` |
+| **单次托管实验或证据检查**（下一步动作已非常明确） | `kvasir-agent` | `ka_experiment`（`run`/`stop`，可选 RunSpec v2 `clean_overlay`）、`ka_evidence`（`check`/`import`）、`ka_research_status` | 运行记录（`clean_overlay_verified`）、检查报告或 `external_unverified` 导入 |
 | **手里已有 1 个具体 Idea / 草案** → 需要红队审稿、反驳、复审与正式采纳/拒稿结论 | `delphi-idea-spark` | `mode="open_discussion"` *(API 默认值，**严禁用于从零构思新方向**)* | 审计后的评审/反驳账本 + 终端 `GateDecision` |
 | **只有研究问题、路线未定** → 需要先发散并横向对比多条正交机制再决定押哪条 | `delphi-idea-spark` | `mode="breadth_exploration"` *(纯 ideation；Track B `medium` + Track A/速筛 `high`)* | 精简 3 层 `IdeaPortfolio` + 无公式 `IdeaCard` |
 | **已有单个痛点轴或 1 条选定方向** → 需要纵深打透为一份完整方法论方案 | `delphi-idea-spark` | `mode="deep_exploration"` *(不跑实验；Stage-2 与终审 `xhigh`)* | 固定机制的 4 支柱审计 `ResearchProposal` |
 | **攻克 1 个复杂难题**（数学/设计/分析/编码），需要分解、独立论证、冲突仲裁与终审复推 | `delphi-ponder-forge` | `effort="max"` *(默认，高风险/需反证波次)* 或 `"high"` *(预算更紧)* | 经 `final_verifier` 验证的完整答案 |
 | **轻量/中等规模并行复现或耦合构建**，需要多 worker 动态认领任务并由父节点整合 | `delphi-gestalt-work` | `mode="async_collaboration"` *(默认；`worker_count=2` 或 `4`)* | 父节点整合后的最终交付物 + 不可变发布快照 |
-| **中大型可验证编码 / 复现 / 工程构建**（无 LLM Parent、多代接力后台自治舰队） | `delphi-gestalt-work` | `mode="hard"` *(默认 `4` 槽、`2..8` 槽；支持 `verify_cmd` 与可选 `reviewer_on_landing: true`；AGY 须从顶层主会话启动 `run_workflow`；Pi 用 `subagent-pi`)* | 本地 `gestalt/<run_id>` 集成分支（`integration.git`）+ `hard_final.md`（支持实时 `status`/`git-status`、`directive`、`set_phase`） |
+| **中大型可验证编码 / 复现 / 工程构建**（无 LLM Parent、多代接力后台自治舰队） | `delphi-gestalt-work` | `mode="hard"` *(默认 `4` 槽、`2..8` 槽；支持 `verify_cmd`、双门高原裁判、`worker_home_isolation` 与可选 `reviewer_on_landing: true`；AGY 须从顶层主会话启动 `run_workflow`；Pi 用 `subagent-pi`)* | 本地 `gestalt/<run_id>` 集成分支（`integration.git`）+ `hard_final.md`（支持实时 `status`/`git-status`、`directive`、`set_phase`） |
+| **标量目标数值优化 / autoresearch 爬坡**（无 LLM Parent、零群聊、洁净代码接力棒） | `delphi-gestalt-work` | `mode="relay_climb"` *(`1..8` 槽；`keep_files`、`eval_cmd`、`direction`、Top-M 多样性池、Nelson 渐缩与双门高原裁判；AGY 须从顶层主会话启动 `run_workflow`；Pi 用 `subagent-pi`)* | `.work/gestalt-work/<run_id>/relay/best/` 全局最优快照 + `relay_final.md`（安全手工拷回；支持实时 `status`/`relay-status`、`directive`、`set_phase`） |
 | **文献 / 基准 / 模型调研**（先做 2×2 正交调研再去读 baseline 代码） | `research-search` | 只读 `alphaxiv`、`paperswithcode`、`huggingface` MCP | 带溯源的论文、代码、榜单与去风险分析 |
 | **本地 PDF / 扫描论文 / 公式 / 图表解析** | `docling` | 独立 `uv` 环境（`read_paper.py` 快速略读或深度解析） | `paper.md`、`tables/*.csv`、`figures/*.png`、`metadata.json` |
 | **LaTeX 论文图表绘制与安装**（Figure 1、正文实验图、表格、附录） | `paper-draw` *(仅手动触发)* | 显式调用 `/paper-draw`（AGY）或 `/skill:paper-draw`（Pi）；技能内独立 `.venv` + Chrome + `tectonic`/`latexmk` | 矢量 PDF、LaTeX 表格、`display-plan.md`、已安装浮动体与 `layout.png` |

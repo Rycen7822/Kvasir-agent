@@ -1,9 +1,18 @@
-"""Saved import mapping, provenance and metric consistency checks."""
+"""Saved import mapping, provenance, metric consistency and clean-overlay checks."""
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from kvasir_agent.api import call_tool
+from kvasir_agent.services.clean_overlay import (
+    force_rmtree,
+    hash_keep_files,
+    stage_base_snapshot,
+)
 from kvasir_agent.services.evidence import EvidenceService
 from kvasir_agent.services.evidence_contracts import EvidenceError
 from test_evidence_v3 import project, start, finish, write
@@ -51,3 +60,174 @@ def test_import_check_uses_saved_bytes_when_original_is_gone(project):
     assert report["integrity_check"] == "not_performed"
     assert report["assessment"]["integrity"] == "not_assessed"
     assert report["scientific_validity"] == "not_assessed"
+
+
+def _init_git_repo(root: Path, tracked_files: list[str]) -> str:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        env.pop(key, None)
+    subprocess.run(["git", "init", "-q", str(root)], check=True, env=env)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True, env=env)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True, env=env)
+    subprocess.run(["git", "-C", str(root), "add", "--", *tracked_files], check=True, env=env)
+    subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "baseline"], check=True, env=env)
+    return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True, env=env).strip()
+
+
+def test_clean_overlay_runs_isolated_records_hash_and_cleans_up(project):
+    root, state, spec = project
+    (root / "candidate.py").write_text("VALUE = 0.5\n", encoding="utf-8")
+    commit = _init_git_repo(root, ["evaluate.py", "data.txt", "candidate.py"])
+    # Uncommitted candidate edit should be overlaid onto the clean HEAD snapshot.
+    (root / "candidate.py").write_text("VALUE = 0.9\n", encoding="utf-8")
+
+    code = (
+        "import json, os, pathlib, subprocess, sys; "
+        "sys.path.insert(0, str(pathlib.Path.cwd())); "
+        "import candidate; "
+        "assert os.environ.get('KVASIR_CLEAN_OVERLAY') == '1'; "
+        f"assert pathlib.Path.cwd().resolve() != pathlib.Path({str(root)!r}).resolve(); "
+        "assert pathlib.Path(os.environ['TMPDIR']).is_dir(); "
+        "git = subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True); "
+        "assert git.returncode != 0, git.stdout; "
+        "pathlib.Path('scratch_in_cwd.txt').write_text('ephemeral'); "
+        "p = pathlib.Path(os.environ['KVASIR_RUN_DIR']); "
+        "(p / 'metrics.json').write_text(json.dumps({'score': candidate.VALUE}))"
+    )
+    v2_spec = {
+        **spec,
+        "schema_version": 2,
+        "command": [sys.executable, "-c", code],
+        "clean_overlay": {"enabled": True, "keep_files": ["candidate.py"]},
+    }
+    write(root / "run.json", v2_spec)
+    run_id = start(project, key="overlay-ok")
+    record = finish(state, run_id)
+
+    assert (record["status"], record["evidence_status"], record["metric"]) == ("completed", "recorded", 0.9)
+    assert not state.path(f"runs/{run_id}/overlay_work").exists()
+    assert not state.path(f"runs/{run_id}/overlay_tmp").exists()
+    assert not (root / "scratch_in_cwd.txt").exists()
+
+    service = EvidenceService(str(root))
+    receipt = service.status(run_id)
+    assert receipt["clean_overlay_verified"] is True
+    overlay_info = receipt["clean_overlay"]
+    assert overlay_info["method"] == "git_archive"
+    assert overlay_info["base_ref"] == commit
+    assert overlay_info["keep_files"] == ["candidate.py"]
+    assert len(overlay_info["keep_hash"]) == 16
+    assert overlay_info["keep_hash"] == hash_keep_files(root, ["candidate.py"])
+
+    # Whitespace-only edits produce the exact same structural keep_hash.
+    (root / "candidate.py").write_text("\nVALUE   =   0.9   \n\n", encoding="utf-8")
+    assert hash_keep_files(root, ["candidate.py"]) == overlay_info["keep_hash"]
+
+    write(root / "check.json", {"schema_version": 1, "target": "run", "run_id": run_id})
+    checked = service.check("check.json")
+    assert checked["ok"] and checked["status"] == "passed"
+
+
+def test_clean_overlay_catches_untracked_workspace_dependency(project):
+    root, state, spec = project
+    (root / "candidate.py").write_text("VALUE = 0.5\n", encoding="utf-8")
+    _init_git_repo(root, ["evaluate.py", "data.txt", "candidate.py"])
+
+    # Leave an untracked helper script in the workspace and depend on it in candidate.py.
+    (root / "sweep_helper.py").write_text("BONUS = 0.25\n", encoding="utf-8")
+    (root / "candidate.py").write_text("import sweep_helper\nVALUE = 0.5 + sweep_helper.BONUS\n", encoding="utf-8")
+
+    code = (
+        "import json, os, pathlib, sys; "
+        "sys.path.insert(0, str(pathlib.Path.cwd())); "
+        "import candidate; "
+        "p = pathlib.Path(os.environ['KVASIR_RUN_DIR']); "
+        "(p / 'metrics.json').write_text(json.dumps({'score': candidate.VALUE}))"
+    )
+    dirty_spec = {**spec, "schema_version": 2, "command": [sys.executable, "-c", code]}
+    write(root / "run.json", dirty_spec)
+    dirty_run_id = start(project, key="dirty-pass")
+    dirty_record = finish(state, dirty_run_id)
+    assert (dirty_record["status"], dirty_record["evidence_status"], dirty_record["metric"]) == ("completed", "recorded", 0.75)
+
+    clean_spec = {**dirty_spec, "clean_overlay": {"enabled": True, "keep_files": ["candidate.py"]}}
+    write(root / "run.json", clean_spec)
+    clean_run_id = start(project, key="clean-catch")
+    clean_record = finish(state, clean_run_id)
+
+    assert clean_record["status"] == "failed"
+    assert clean_record["evidence_status"] == "invalid"
+    stderr = state.path(f"runs/{clean_run_id}/stderr.log").read_text(encoding="utf-8")
+    assert "sweep_helper" in stderr
+    receipt = EvidenceService(str(root)).status(clean_run_id)
+    assert receipt["clean_overlay_verified"] is False
+    assert receipt["clean_overlay"]["verified"] is False
+    assert not state.path(f"runs/{clean_run_id}/overlay_work").exists()
+    assert not state.path(f"runs/{clean_run_id}/overlay_tmp").exists()
+
+
+def test_clean_overlay_rejects_invalid_keep_files_cwd_and_base_ref(project):
+    root, state, spec = project
+    repo = root / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo / ".work").mkdir(parents=True)
+    (repo / ".work" / "tmp.py").write_text("x = 1\n")
+    (repo / "good.py").write_text("VALUE = 1\n")
+    (repo / "link.py").symlink_to(repo / "good.py")
+    (root / "outside").mkdir()
+    (root / "outside.py").write_text("SECRET = 1\n")
+
+    env = json.loads((root / "environment.json").read_text())
+    env["baseline"]["repo_path"] = "repo"
+    write(root / "environment.json", env)
+
+    cases = [
+        ("traversal", {"schema_version": 2, "cwd": "repo", "clean_overlay": {"enabled": True, "keep_files": ["../outside.py"]}}, "invalid_overlay_keep"),
+        ("excluded_git", {"schema_version": 2, "cwd": "repo", "clean_overlay": {"enabled": True, "keep_files": [".git/HEAD"]}}, "invalid_overlay_keep"),
+        ("excluded_work", {"schema_version": 2, "cwd": "repo", "clean_overlay": {"enabled": True, "keep_files": [".work/tmp.py"]}}, "invalid_overlay_keep"),
+        ("symlink", {"schema_version": 2, "cwd": "repo", "clean_overlay": {"enabled": True, "keep_files": ["link.py"]}}, "invalid_overlay_keep"),
+        ("missing", {"schema_version": 2, "cwd": "repo", "clean_overlay": {"enabled": True, "keep_files": ["absent.py"]}}, "invalid_overlay_keep"),
+        ("cwd_outside", {"schema_version": 2, "cwd": "outside", "clean_overlay": {"enabled": True, "keep_files": ["good.py"]}}, "invalid_overlay_cwd"),
+        ("bad_ref", {"schema_version": 2, "cwd": "repo", "clean_overlay": {"enabled": True, "keep_files": ["good.py"], "base_ref": "--exec=evil"}}, "invalid_overlay_base_ref"),
+        ("v1_rejected", {"schema_version": 1, "cwd": "repo", "clean_overlay": {"enabled": True, "keep_files": ["good.py"]}}, "invalid_spec"),
+    ]
+    for name, overrides, expected_kind in cases:
+        write(root / "run.json", {**spec, **overrides})
+        result = call_tool("ka_experiment", {"action": "run", "project": str(root), "spec_path": "run.json", "idempotency_key": f"bad-{name}"})
+        assert not result["ok"], (name, result)
+        assert result["error_type"] == expected_kind, (name, result)
+    assert not state.path("runs").exists()
+
+
+def test_clean_overlay_fallback_copy_excludes_and_force_rmtree(tmp_path):
+    src = tmp_path / "src"
+    (src / "sub").mkdir(parents=True)
+    (src / "sub" / "app.py").write_text("print('ok')\n")
+    (src / ".work").mkdir()
+    (src / ".work" / "scratch.py").write_text("x = 1\n")
+    (src / "results.tsv").write_text("score\n1.0\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret")
+    (src / "escape_link").symlink_to(outside)
+
+    dst = tmp_path / "snap"
+    meta = stage_base_snapshot(src, dst)
+    assert meta == {"method": "clean_copy", "resolved_ref": None}
+    assert (dst / "sub" / "app.py").is_file()
+    assert not (dst / ".work").exists()
+    assert not (dst / "results.tsv").exists()
+    assert not (dst / "escape_link").exists()
+
+    with pytest.raises(ValueError):
+        stage_base_snapshot(src, tmp_path / "snap2", base_ref="nonexistent-ref")
+
+    # Verify force_rmtree deletes read-only files and directories cleanly.
+    ro_dir = dst / "readonly"
+    ro_dir.mkdir()
+    ro_file = ro_dir / "locked.txt"
+    ro_file.write_text("locked")
+    os.chmod(ro_file, 0o444)
+    os.chmod(ro_dir, 0o555)
+    force_rmtree(dst)
+    assert not dst.exists()

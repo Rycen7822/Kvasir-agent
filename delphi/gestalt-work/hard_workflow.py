@@ -8,17 +8,47 @@ subprocesses so no `delphi.*` local imports are required inside `run_workflow`.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
-import os
 from pathlib import Path
-import re
 import shlex
-import shutil
 import sys
 import tempfile
 import time
 from typing import Any, Callable
-import uuid
+
+
+def _load_common() -> Any:
+    key = "_gestalt_work_workflow_common"
+    cached = sys.modules.get(key)
+    if cached is not None:
+        return cached
+    path = Path(__file__).resolve().with_name("_workflow_common.py")
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load _workflow_common.py from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+    return mod
+
+
+_common = _load_common()
+_isolation = _common.load_sibling_module(__file__, "_gestalt_work_isolation", "isolation.py")
+_referee = _common.load_sibling_module(__file__, "_gestalt_work_referee", "referee.py")
+
+MAX_CONSECUTIVE_FAILURES = _common.MAX_CONSECUTIVE_FAILURES
+DEFAULT_STAGGER_SLICE_SECONDS = _common.DEFAULT_STAGGER_SLICE_SECONDS
+DEFAULT_PAUSE_POLL_SECONDS = _common.DEFAULT_PAUSE_POLL_SECONDS
+_atomic_write_text = _common.atomic_write_text
+_append_jsonl = _common.append_jsonl
+_load_index_json = _common.load_index_json
+_initial_slot_generations = _common.initial_slot_generations
+_resolve_python_bin = _common.resolve_python_bin
 
 
 WORKER_RETIRE_SCHEMA: dict[str, Any] = {
@@ -41,204 +71,9 @@ WORKER_RETIRE_SCHEMA: dict[str, Any] = {
     "required": ["outcome", "completed_task_ids", "merged_commits", "summary"],
 }
 
-MAX_CONSECUTIVE_FAILURES = 2
-DEFAULT_STAGGER_SLICE_SECONDS = 1.0
-DEFAULT_PAUSE_POLL_SECONDS = 5.0
-_SLOT_AGENT_RE = re.compile(r"^s(\d+)-g(\d+)$")
 
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp.write_text(content, encoding="utf-8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-def _parse_json_stdout(stdout: str, stderr: str, returncode: int) -> dict[str, Any]:
-    text = (stdout or "").strip()
-    if text:
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, dict):
-                return parsed
-        except ValueError:
-            for line in reversed(text.splitlines()):
-                candidate = line.strip()
-                if not candidate:
-                    continue
-                try:
-                    parsed = json.loads(candidate)
-                    if isinstance(parsed, dict):
-                        return parsed
-                except ValueError:
-                    continue
-    detail = (stderr or stdout or f"CLI exited with code {returncode}").strip()
-    return {"ok": False, "error_type": "cli_error", "error": detail[-400:], "returncode": returncode}
-
-
-def _mcp_configured_python() -> str | None:
-    plugin_dir = Path(os.environ.get("AGY_PLUGIN_DIR") or (Path.home() / ".gemini/config/plugins/kvasir-agent")).expanduser()
-    cfg_path = plugin_dir / "mcp_config.json"
-    if not cfg_path.is_file():
-        return None
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cmd = ((data.get("mcpServers") or {}).get("core") or {}).get("command")
-        return str(cmd).strip() if isinstance(cmd, str) and cmd.strip() else None
-    except (OSError, ValueError, AttributeError):
-        return None
-
-
-async def _resolve_python_bin(args: dict[str, Any]) -> str:
-    """Choose a Python interpreter that can run `delphi/cli.py` (needs jsonschema + yaml).
-
-    Antigravity's `run_workflow` runs inside an isolated bundled Python without
-    third-party packages, so we probe `args['python']`, `KVASIR_PYTHON`,
-    `sys.executable`, the installed AGY plugin's configured interpreter, and
-    `python3` on PATH.
-    """
-    raw_candidates = [
-        args.get("python"),
-        os.environ.get("KVASIR_PYTHON"),
-        sys.executable,
-        _mcp_configured_python(),
-        shutil.which("python3"),
-        shutil.which("python"),
-    ]
-    candidates: list[str] = []
-    seen: set[str] = set()
-    for item in raw_candidates:
-        if not isinstance(item, str) or not item.strip():
-            continue
-        stripped = item.strip()
-        resolved = shutil.which(stripped) if os.sep not in stripped and not stripped.startswith("~") else stripped
-        if not resolved:
-            continue
-        candidate_path = os.path.abspath(os.path.expanduser(resolved))
-        if candidate_path not in seen and Path(candidate_path).is_file():
-            seen.add(candidate_path)
-            candidates.append(candidate_path)
-
-    for cand in candidates:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                cand,
-                "-c",
-                "import jsonschema, yaml",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            rc = await asyncio.wait_for(proc.wait(), timeout=10.0)
-            if rc == 0:
-                return cand
-        except (OSError, asyncio.TimeoutError):
-            continue
-    return candidates[0] if candidates else sys.executable
-
-
-class CliBridge:
-    """Async subprocess client for `<kvasir_root>/delphi/cli.py gestalt-work`."""
-
-    def __init__(
-        self,
-        *,
-        kvasir_root: Path,
-        project: Path,
-        run_id: str,
-        state_dir: Path,
-        tmp_dir: Path,
-        python_bin: str = sys.executable,
-    ) -> None:
-        self.kvasir_root = kvasir_root
-        self.cli_path = kvasir_root / "delphi" / "cli.py"
-        self.project = project
-        self.run_id = run_id
-        self.state_dir = state_dir
-        self.tmp_dir = tmp_dir
-        self.python_bin = python_bin
-
-    async def _exec(self, cli_args: list[str], *, timeout: float = 120.0) -> dict[str, Any]:
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-        cmd = [
-            self.python_bin,
-            str(self.cli_path),
-            "--state-dir",
-            str(self.state_dir),
-            "gestalt-work",
-            *cli_args,
-        ]
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-        except OSError as exc:
-            return {"ok": False, "error_type": "spawn_error", "error": str(exc)[:400]}
-        try:
-            out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return {"ok": False, "error_type": "timeout", "error": f"CLI timed out after {timeout:.0f}s"}
-        return _parse_json_stdout(
-            out_bytes.decode("utf-8", errors="replace"),
-            err_bytes.decode("utf-8", errors="replace"),
-            int(proc.returncode or 0),
-        )
-
-    async def call(
-        self,
-        action: str,
-        *,
-        payload: dict[str, Any] | None = None,
-        timeout: float = 120.0,
-        **fields: Any,
-    ) -> dict[str, Any]:
-        req: dict[str, Any] = {
-            "project": str(self.project),
-            "workflow": "gestalt_work",
-            "run_id": self.run_id,
-            "action": action,
-            **{k: v for k, v in fields.items() if v is not None},
-        }
-        if action != "status" and "request_id" not in req:
-            req["request_id"] = f"wf_{uuid.uuid4().hex}"
-
-        call_file = self.tmp_dir / f"call_{uuid.uuid4().hex}.json"
-        input_file: Path | None = None
-        try:
-            if payload is not None:
-                input_file = self.tmp_dir / f"input_{uuid.uuid4().hex}.json"
-                input_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-                req["input_path"] = str(input_file)
-            call_file.write_text(json.dumps(req, ensure_ascii=False), encoding="utf-8")
-            return await self._exec(["call", "--json-file", str(call_file)], timeout=timeout)
-        finally:
-            call_file.unlink(missing_ok=True)
-            if input_file is not None:
-                input_file.unlink(missing_ok=True)
-
-    async def status(self, *, limit: int = 50) -> dict[str, Any]:
-        return await self.call("status", limit=limit)
-
-    async def prepare(self, agent_id: str, *, followup_of: str | None = None) -> dict[str, Any]:
-        payload = {"followup_of": followup_of} if followup_of else None
-        return await self.call("prepare", agent_id=agent_id, payload=payload)
-
-    async def record(
-        self,
-        agent_id: str,
-        status: str,
-        *,
-        host_agent_id: str | None = None,
-    ) -> dict[str, Any]:
-        extra = {"host_agent_id": host_agent_id} if status == "started" and host_agent_id else {}
-        return await self.call("record", agent_id=agent_id, status=status, **extra)
+class CliBridge(_common.BaseCliBridge):
+    """Async subprocess client for `<kvasir_root>/delphi/cli.py gestalt-work` (hard mode)."""
 
     async def release_abandoned(self, owner_agent_id: str) -> dict[str, Any]:
         return await self.call(
@@ -249,10 +84,6 @@ class CliBridge:
                 "owner_agent_id": owner_agent_id,
             },
         )
-
-    async def finish(self, file_path: str | Path, *, status: str = "completed", reason: str = "") -> dict[str, Any]:
-        payload = {"reason": reason} if status != "completed" else None
-        return await self.call("finish", file_path=str(file_path), status=status, payload=payload)
 
     async def _worktree(self, action: str, agent_id: str) -> dict[str, Any]:
         return await self._exec(
@@ -268,13 +99,7 @@ class CliBridge:
 
     async def git_status(self) -> dict[str, Any]:
         return await self._exec(
-            [
-                "git-status",
-                "--project",
-                str(self.project),
-                "--run-id",
-                self.run_id,
-            ],
+            ["git-status", "--project", str(self.project), "--run-id", self.run_id],
             timeout=120.0,
         )
 
@@ -311,6 +136,7 @@ def _slot_result(
     *,
     generations: int = 0,
     failed_generations: int = 0,
+    referee_resets: int = 0,
     stop_reason: str = "completed",
     error: str | None = None,
 ) -> dict[str, Any]:
@@ -318,6 +144,7 @@ def _slot_result(
         "slot": slot,
         "generations": generations,
         "failed_generations": failed_generations,
+        "referee_resets": referee_resets,
         "stop_reason": stop_reason,
     }
     if error is not None:
@@ -345,6 +172,7 @@ def build_worker_prompt(
     workspace_mode: str,
     verify_cmd: str | None,
     integration_branch: str | None,
+    isolated_home: Any | None = None,
 ) -> str:
     """Combine prepared Gestalt-Work instructions with runtime slot/workspace/retire bindings."""
     agent_id = str(prep["agent_id"])
@@ -379,6 +207,25 @@ def build_worker_prompt(
             f"- **NEVER** modify `{bridge.project}` directly; write deliverables inside `{repo_dir}` and snapshot stable files via `paths`."
         )
 
+    home_block = ""
+    if isolated_home is not None:
+        tmp_dir = getattr(isolated_home, "tmp_dir", None)
+        claude_dir = getattr(isolated_home, "claude_config_dir", None)
+        nanocode_dir = getattr(isolated_home, "nanocode_home", None)
+        if isinstance(isolated_home, dict):
+            tmp_dir = isolated_home.get("tmp_dir", tmp_dir)
+            claude_dir = isolated_home.get("claude_config_dir", claude_dir)
+            nanocode_dir = isolated_home.get("nanocode_home", nanocode_dir)
+        home_block = (
+            "\n\n### Ephemeral Per-Generation Home Isolation\n"
+            f"- Disposable `TMPDIR`: `{tmp_dir}`\n"
+            f"- Disposable `CLAUDE_CONFIG_DIR`: `{claude_dir}`\n"
+            f"- Disposable `NANOCODE_HOME`: `{nanocode_dir}`\n"
+            "- Keep temporary files inside `TMPDIR` or your assigned workspace/scratch; "
+            "do **not** rely on global host memory, prior-generation state, or scratch files outside "
+            f"`{repo_dir}` — this ephemeral home is wiped automatically when the generation exits."
+        )
+
     schema_hint = (
         '{"outcome": "completed_slice|no_work|blocked|handoff", '
         '"completed_task_ids": ["task_..."], "merged_commits": ["<sha>"], "summary": "..."}'
@@ -392,7 +239,7 @@ def build_worker_prompt(
         f"ready={len(ready_ids)} ({', '.join(ready_ids[:8]) if ready_ids else 'none'}), "
         f"open_suggestions={len(open_sugs)}\n"
         f"- Pinned active directives:\n{_format_directives(directives)}\n\n"
-        f"### Workspace & Integration Binding\n{ws_block}\n\n"
+        f"### Workspace & Integration Binding\n{ws_block}{home_block}\n\n"
         f"### Board Tool Access\n"
         f"- For board `status` / `update`, use `ka_delphi` MCP (`call_mcp_tool(ServerName=\"kvasir-agent_core\", ToolName=\"ka_delphi\", ...)`) "
         f"OR the CLI fallback by editing `{cli_call_path}` and running `{cli_cmd_str}`.\n"
@@ -404,19 +251,6 @@ def build_worker_prompt(
         f"3. Call the AGY `finish` tool with a JSON object matching `{schema_hint}`.\n"
     )
     return base_instructions + runtime_section
-
-
-def _load_index_json(index_path: str | None) -> dict[str, Any]:
-    if not index_path:
-        return {}
-    path = Path(index_path)
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
 
 
 def build_reviewer_prompt(
@@ -541,6 +375,7 @@ def render_hard_final_md(
     open_tasks = [t for t in tasks if t.get("state") != "done"]
     blocked_pubs = [p for p in publications if p.get("kind") == "BLOCKED"]
     fail_pubs = [p for p in publications if p.get("kind") == "FAIL"]
+    total_referee_resets = sum(int(slot.get("referee_resets", 0)) for slot in slot_results)
 
     lines = [
         f"# Gestalt-Work Hard Mode Final Report (`{run_id}`)",
@@ -558,10 +393,11 @@ def render_hard_final_md(
         f"- **Tasks**: {gen_stats.get('completed_tasks', len(done_tasks))} completed, {gen_stats.get('open_tasks', len(open_tasks))} open",
         f"- **Merged Commits**: {gen_stats.get('merged_commits', 0)}",
         f"- **Open Suggestions**: {len(open_suggestions)}",
+        f"- **Plateau Referee Resets**: {total_referee_resets}",
         "",
         "### Slot Summary",
-        "| Slot | Generations | Failed | Stop Reason |",
-        "| ---: | ---: | ---: | --- |",
+        "| Slot | Generations | Failed | Referee Resets | Stop Reason |",
+        "| ---: | ---: | ---: | ---: | --- |",
     ]
     for slot in sorted(slot_results, key=lambda item: int(item.get("slot", 0))):
         reason = str(slot.get("stop_reason", "-"))
@@ -569,7 +405,7 @@ def render_hard_final_md(
             reason = f"{reason}: {str(slot['error'])[:120]}"
         lines.append(
             f"| {slot.get('slot', '-')} | {slot.get('generations', 0)} | "
-            f"{slot.get('failed_generations', 0)} | {reason} |"
+            f"{slot.get('failed_generations', 0)} | {slot.get('referee_resets', 0)} | {reason} |"
         )
 
     if workers:
@@ -710,22 +546,93 @@ def render_hard_final_md(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _initial_slot_generations(workers: list[dict[str, Any]]) -> dict[int, int]:
-    gen_by_slot: dict[int, int] = {}
-    for worker in workers:
-        match = _SLOT_AGENT_RE.match(str(worker.get("agent_id") or ""))
-        if match:
-            slot_idx, gen = int(match.group(1)), int(match.group(2))
-            if gen > gen_by_slot.get(slot_idx, 0):
-                gen_by_slot[slot_idx] = gen
-    return gen_by_slot
-
-
 def _find_worker_row(status_view: dict[str, Any], agent_id: str) -> dict[str, Any] | None:
     for worker in status_view.get("workers") or []:
         if worker.get("agent_id") == agent_id:
             return worker
     return None
+
+
+def _build_referee_activity_digest(
+    *,
+    agent_id: str,
+    elapsed_seconds: float,
+    consecutive_stalls: int,
+    live_status: dict[str, Any],
+    live_git: dict[str, Any] | None,
+    gen_start_commits: int,
+) -> str:
+    """Build a compact, budget-redacted progress digest for the Two-Gate plateau referee."""
+    lines: list[str] = []
+    phase_now = str(live_status.get("phase", "exploring"))
+    gen_stats = live_status.get("generation_stats") or {}
+    worker_row = _find_worker_row(live_status, agent_id) or {}
+    worker_done = int(worker_row.get("tasks_completed", 0))
+    ready_ids = live_status.get("ready_task_ids") or []
+    open_sugs = live_status.get("open_suggestions") or []
+
+    lines.append(
+        f"Worker `{agent_id}`: elapsed={elapsed_seconds:.1f}s, "
+        f"phase={phase_now}, worker_completed_tasks={worker_done}, "
+        f"slot_consecutive_stalls={consecutive_stalls}"
+    )
+    lines.append(
+        f"Board totals: completed_tasks={gen_stats.get('completed_tasks', 0)}, "
+        f"open_tasks={gen_stats.get('open_tasks', 0)}, "
+        f"ready_tasks={len(ready_ids)}, open_suggestions={len(open_sugs)}"
+    )
+
+    tasks = live_status.get("tasks") or []
+    claimed = [t for t in tasks if t.get("owner") == agent_id and t.get("state") == "claimed"]
+    if claimed:
+        for task in claimed[:3]:
+            title = _referee.sanitize_snippet(str(task.get("title") or ""), max_chars=160)
+            lines.append(f"Claimed task: `{task.get('task_id', '')}` — {title}")
+    else:
+        lines.append("Claimed task: (none)")
+
+    index_data = _load_index_json(live_status.get("index_path"))
+    pubs = [
+        pub
+        for pub in (index_data.get("publications") or [])
+        if isinstance(pub, dict) and pub.get("agent_id") == agent_id
+    ]
+    if pubs:
+        lines.append(f"Recent publications by `{agent_id}` ({len(pubs)} total):")
+        for pub in pubs[-6:]:
+            summary = _referee.sanitize_snippet(str(pub.get("summary") or ""), max_chars=200)
+            lines.append(f"- [{pub.get('kind', 'NOTE')}] task=`{pub.get('task_id') or '-'}`: {summary}")
+    else:
+        events = [
+            ev
+            for ev in (live_status.get("events") or [])
+            if isinstance(ev, dict) and ev.get("actor") == agent_id
+        ]
+        if events:
+            lines.append(f"Recent board events by `{agent_id}` ({len(events)}):")
+            for ev in events[-6:]:
+                summary = _referee.sanitize_snippet(
+                    str(ev.get("summary") or ev.get("title") or ev.get("task_id") or ""),
+                    max_chars=180,
+                )
+                lines.append(f"- [{ev.get('kind', 'event')}] {summary}")
+        else:
+            lines.append(f"Recent publications by `{agent_id}`: (none)")
+
+    if live_git and live_git.get("ok"):
+        commit_count = int(live_git.get("commit_count", 0))
+        new_commits = max(0, commit_count - gen_start_commits)
+        recent = live_git.get("recent_commits") or []
+        agent_commits = [c for c in recent if c.get("author") == agent_id]
+        lines.append(
+            f"Git integration: total_commits={commit_count}, "
+            f"new_since_gen_start={new_commits}, by_{agent_id}={len(agent_commits)}"
+        )
+        for commit in recent[:5]:
+            subj = _referee.sanitize_snippet(str(commit.get("subject") or ""), max_chars=160)
+            lines.append(f"- commit `{commit.get('short', '')}` ({commit.get('author', '')}): {subj}")
+
+    return "\n".join(lines)
 
 
 async def run_hard_workflow(
@@ -738,23 +645,10 @@ async def run_hard_workflow(
     step_index: Any,
     stagger_slice_seconds: float = DEFAULT_STAGGER_SLICE_SECONDS,
     pause_poll_seconds: float = DEFAULT_PAUSE_POLL_SECONDS,
+    referee_poll_slice_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Execute the deterministic Gestalt-Work hard-mode autonomous fleet."""
-    if not isinstance(args, dict):
-        raise ValueError("Workflow Args must be a JSON object")
-    for required_key in ("kvasir_root", "project", "run_id"):
-        if not args.get(required_key):
-            raise ValueError(f"Missing required workflow Arg: {required_key}")
-
-    kvasir_root = Path(str(args["kvasir_root"])).expanduser().resolve()
-    project = Path(str(args["project"])).expanduser().resolve()
-    run_id = str(args["run_id"])
-    model = str(args.get("model") or "inherit")
-    state_dir = Path(
-        str(args.get("state_dir") or os.environ.get("DELPHI_HOME") or (project / ".kvasir" / "delphi"))
-    ).expanduser().resolve()
-
-    python_bin = await _resolve_python_bin(args)
+    kvasir_root, project, run_id, model, state_dir, python_bin = await _common.resolve_workflow_context(args)
 
     with tempfile.TemporaryDirectory(prefix=f"gestalt_wf_{run_id[:16]}_") as tmp_root:
         bridge = CliBridge(
@@ -772,6 +666,10 @@ async def run_hard_workflow(
         if init_status.get("mode") != "hard":
             raise RuntimeError(f"Run {run_id} is mode={init_status.get('mode')!r}; expected mode='hard'")
 
+        run_dir = state_dir / "gestalt-work" / "runs" / run_id
+        init_index = _load_index_json(init_status.get("index_path"))
+        run_goal = str((init_index.get("run") or {}).get("goal") or "(goal unavailable)")
+
         worker_count = int(init_status["worker_count"])
         config = init_status.get("config") or {}
         max_total_workers = int(config.get("max_total_workers", min(32, worker_count * 4)))
@@ -781,26 +679,29 @@ async def run_hard_workflow(
         verify_cmd = config.get("verify_cmd")
         reviewer_on_landing = bool(config.get("reviewer_on_landing", False))
         integration_branch = config.get("integration_branch")
+        referee_enabled = bool(config.get("referee_enabled", True))
+        referee_interval_seconds = int(config.get("referee_interval_seconds", _referee.DEFAULT_REFEREE_INTERVAL_SECONDS))
+        plateau_threshold = int(config.get("plateau_threshold", _referee.DEFAULT_PLATEAU_THRESHOLD))
+        worker_home_isolation = bool(config.get("worker_home_isolation", True))
         initial_gen_by_slot = _initial_slot_generations(init_status.get("workers") or [])
 
         async def slot_loop(slot_idx: int) -> dict[str, Any]:
-            if slot_idx > 1 and stagger_seconds > 0:
-                total_slices = stagger_seconds * (slot_idx - 1)
-                for _ in range(total_slices):
-                    st_wait = await bridge.status()
-                    if st_wait.get("ok"):
-                        if st_wait.get("status") != "active":
-                            return _slot_result(slot_idx, stop_reason="run_not_active")
-                        wait_phase = st_wait.get("phase", "exploring")
-                        if wait_phase in {"stopping", "landing"}:
-                            return _slot_result(slot_idx, stop_reason=wait_phase)
-                    await asyncio.sleep(stagger_slice_seconds)
+            early_stop = await _common.wait_stagger(
+                bridge,
+                slot_idx=slot_idx,
+                stagger_seconds=stagger_seconds,
+                slice_seconds=stagger_slice_seconds,
+            )
+            if early_stop is not None:
+                return _slot_result(slot_idx, stop_reason=early_stop)
 
             prev_agent_id: str | None = None
             gen = initial_gen_by_slot.get(slot_idx, 0)
             generations_run = 0
             failed_generations = 0
+            referee_resets = 0
             consecutive_failures = 0
+            slot_consecutive_stalls = 0
             stop_reason = "completed"
 
             while True:
@@ -846,9 +747,20 @@ async def run_hard_workflow(
                 terminal_status: str | None = None
                 worktree_created = False
                 had_exception = False
+                referee_triggered_reset = False
+                referee_reset_reason: str | None = None
                 outcome = "failed"
+                done_ids: list[str] = []
+                commits: list[str] = []
                 repo_dir = str(prep["workspace"])
                 started_at = time.monotonic()
+                gen_start_commits = int(gen_stats.get("merged_commits", 0))
+                if workspace_mode == "git" and isinstance(st.get("git_progress"), dict):
+                    gen_start_commits = max(gen_start_commits, int(st["git_progress"].get("commit_count", 0)))
+                isolated_home_root = project / ".work" / "gestalt-work" / run_id / "homes" / agent_id
+                isolated_home: Any | None = None
+                worker_task: asyncio.Task[Any] | None = None
+                watchdog_task: asyncio.Task[Any] | None = None
 
                 try:
                     if workspace_mode == "git":
@@ -857,6 +769,9 @@ async def run_hard_workflow(
                             raise RuntimeError(f"worktree create failed: {wt.get('error', 'unknown error')}")
                         worktree_created = True
                         repo_dir = str(wt["repo_dir"])
+
+                    if worker_home_isolation:
+                        isolated_home = _isolation.stage_isolated_agent_home(isolated_home_root)
 
                     host_agent_id = f"wf:{conversation_id}:{step_index}:{agent_id}"[:1024]
                     rec = await bridge.record(agent_id, "started", host_agent_id=host_agent_id)
@@ -875,6 +790,7 @@ async def run_hard_workflow(
                         workspace_mode=workspace_mode,
                         verify_cmd=verify_cmd,
                         integration_branch=integration_branch,
+                        isolated_home=isolated_home,
                     )
                     worker_agent = agent(
                         prompt=prompt,
@@ -884,7 +800,144 @@ async def run_hard_workflow(
                         workspace="inherit",
                         model=model,
                     )
-                    res = await worker_agent
+
+                    worker_task = asyncio.create_task(_common.await_agent_handle(worker_agent))
+
+                    if referee_enabled and referee_interval_seconds > 0:
+                        referee_events_path = run_dir / "workers" / agent_id / "referee_events.jsonl"
+                        first_check_delay = _referee.min_elapsed_before_referee(
+                            referee_interval_seconds, slot_consecutive_stalls
+                        )
+
+                        async def _sleep_check(duration: float) -> None:
+                            if duration <= 0:
+                                return
+                            if referee_poll_slice_seconds is None or referee_poll_slice_seconds <= 0:
+                                await asyncio.sleep(duration)
+                                return
+                            deadline = time.monotonic() + duration
+                            while worker_task is not None and not worker_task.done():
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                await asyncio.sleep(min(remaining, referee_poll_slice_seconds))
+
+                        async def _referee_watchdog() -> None:
+                            nonlocal referee_reset_reason
+                            check_idx = 0
+                            while worker_task is not None and not worker_task.done():
+                                if check_idx == 0:
+                                    wait_for = max(0.0, first_check_delay - (time.monotonic() - started_at))
+                                else:
+                                    wait_for = float(referee_interval_seconds)
+                                await _sleep_check(wait_for)
+                                if worker_task.done():
+                                    break
+                                check_idx += 1
+                                try:
+                                    live_status = await bridge.status()
+                                    if not live_status.get("ok"):
+                                        log(
+                                            f"[{agent_id}] plateau referee status read failed "
+                                            f"(check #{check_idx}, ignored): {live_status.get('error')}"
+                                        )
+                                        continue
+                                    live_git: dict[str, Any] | None = None
+                                    if workspace_mode == "git":
+                                        git_resp = await bridge.git_status()
+                                        if git_resp.get("ok"):
+                                            live_git = git_resp
+                                    if worker_task.done():
+                                        break
+                                    elapsed_now = time.monotonic() - started_at
+                                    digest = _build_referee_activity_digest(
+                                        agent_id=agent_id,
+                                        elapsed_seconds=elapsed_now,
+                                        consecutive_stalls=slot_consecutive_stalls,
+                                        live_status=live_status,
+                                        live_git=live_git,
+                                        gen_start_commits=gen_start_commits,
+                                    )
+                                    ref_prompt = _referee.build_two_gate_referee_prompt(
+                                        mode="hard",
+                                        goal=run_goal,
+                                        elapsed_seconds=elapsed_now,
+                                        activity_digest=digest,
+                                        consecutive_stalls=slot_consecutive_stalls,
+                                    )
+                                    ref_agent = agent(
+                                        prompt=ref_prompt,
+                                        schema=_referee.REFEREE_VERDICT_SCHEMA,
+                                        role=f"Gestalt Referee S{slot_idx}·G{gen}",
+                                        type_name="research",
+                                        workspace="inherit",
+                                        model=model,
+                                    )
+                                    raw_verdict = await ref_agent
+                                    verdict = _referee.parse_referee_verdict(
+                                        raw_verdict,
+                                        threshold=plateau_threshold,
+                                    )
+                                    _append_jsonl(
+                                        referee_events_path,
+                                        {
+                                            "timestamp_ns": time.time_ns(),
+                                            "run_id": run_id,
+                                            "agent_id": agent_id,
+                                            "slot": slot_idx,
+                                            "generation": gen,
+                                            "check_index": check_idx,
+                                            "elapsed_seconds": round(elapsed_now, 3),
+                                            "consecutive_stalls": slot_consecutive_stalls,
+                                            "plateau_score": verdict["plateau_score"],
+                                            "threshold": verdict["threshold"],
+                                            "decision": verdict["decision"],
+                                            "should_reset": verdict["should_reset"],
+                                            "reason": verdict["reason"],
+                                        },
+                                    )
+                                    if verdict["should_reset"] and not worker_task.done():
+                                        referee_reset_reason = (
+                                            f"{verdict['plateau_score']}/{verdict['threshold']}: {verdict['reason']}"
+                                        )
+                                        log(
+                                            f"[{agent_id}] plateau referee triggered RESET "
+                                            f"({verdict['plateau_score']}/{verdict['threshold']}): {verdict['reason']}"
+                                        )
+                                        worker_task.cancel()
+                                        break
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as ref_exc:
+                                    log(
+                                        f"[{agent_id}] plateau referee check #{check_idx} failed "
+                                        f"(ignored): {str(ref_exc)[:200]}"
+                                    )
+
+                        watchdog_task = asyncio.create_task(_referee_watchdog())
+
+                    try:
+                        res = await worker_task
+                    finally:
+                        if watchdog_task is not None:
+                            if not watchdog_task.done():
+                                watchdog_task.cancel()
+                            try:
+                                await watchdog_task
+                            except asyncio.CancelledError:
+                                pass
+                            except Exception as wd_exc:
+                                log(
+                                    f"[{agent_id}] plateau referee watchdog exited with error "
+                                    f"(ignored): {str(wd_exc)[:200]}"
+                                )
+                        if worker_task is not None and not worker_task.done():
+                            worker_task.cancel()
+                            try:
+                                await worker_task
+                            except BaseException:
+                                pass
+
                     worker_conv_id = getattr(worker_agent, "conversation_id", None)
                     if isinstance(res, dict):
                         outcome = str(res.get("outcome") or "completed_slice")
@@ -899,25 +952,41 @@ async def run_hard_workflow(
                         f"commits={len(commits)} conv={worker_conv_id or '-'}"
                     )
                 except asyncio.CancelledError:
-                    had_exception = True
-                    failed_generations += 1
-                    terminal_status = "cancelled" if started else "not_started"
-                    raise
+                    current_task = asyncio.current_task()
+                    externally_cancelled = bool(
+                        current_task is not None and getattr(current_task, "cancelling", lambda: 0)() > 0
+                    )
+                    if referee_reset_reason is not None and not externally_cancelled:
+                        referee_triggered_reset = True
+                        outcome = "referee_reset"
+                        terminal_status = "cancelled" if started else "not_started"
+                    else:
+                        had_exception = True
+                        failed_generations += 1
+                        terminal_status = "cancelled" if started else "not_started"
+                        raise
                 except Exception as exc:
                     had_exception = True
                     failed_generations += 1
                     terminal_status = "failed" if started else "not_started"
                     log(f"[{agent_id}] generation failed (isolated): {str(exc)[:300]}")
                 finally:
-                    await bridge.record(agent_id, terminal_status or ("failed" if started else "not_started"))
-                    if started:
-                        rel = await bridge.release_abandoned(agent_id)
-                        if rel.get("ok") and rel.get("released_task_ids"):
-                            log(f"[{agent_id}] released orphaned claims: {rel['released_task_ids']}")
-                    if workspace_mode == "git" and worktree_created:
-                        cln = await bridge.worktree_cleanup(agent_id)
-                        if cln.get("ok") and cln.get("archived_patch"):
-                            log(f"[{agent_id}] archived uncommitted diff: {cln['archived_patch']}")
+                    try:
+                        await bridge.record(agent_id, terminal_status or ("failed" if started else "not_started"))
+                        if started:
+                            rel = await bridge.release_abandoned(agent_id)
+                            if rel.get("ok") and rel.get("released_task_ids"):
+                                log(f"[{agent_id}] released orphaned claims: {rel['released_task_ids']}")
+                        if workspace_mode == "git" and worktree_created:
+                            cln = await bridge.worktree_cleanup(agent_id)
+                            if cln.get("ok") and cln.get("archived_patch"):
+                                log(f"[{agent_id}] archived uncommitted diff: {cln['archived_patch']}")
+                    finally:
+                        if worker_home_isolation:
+                            try:
+                                _isolation.cleanup_isolated_home(isolated_home_root)
+                            except Exception as home_exc:
+                                log(f"[{agent_id}] isolated home cleanup warning: {str(home_exc)[:200]}")
 
                 elapsed = time.monotonic() - started_at
                 generations_run += 1
@@ -927,11 +996,27 @@ async def run_hard_workflow(
                 post = await bridge.status()
                 worker_row = _find_worker_row(post, agent_id) if post.get("ok") else None
                 db_tasks_completed = int((worker_row or {}).get("tasks_completed", 0))
+                post_commits = (
+                    int((post.get("generation_stats") or {}).get("merged_commits", gen_start_commits))
+                    if post.get("ok")
+                    else gen_start_commits
+                )
+                made_commit_progress = post_commits > gen_start_commits or len(commits) > 0
 
-                if had_exception:
+                if referee_triggered_reset:
+                    referee_resets += 1
+                    consecutive_failures = 0
+                    if db_tasks_completed > 0:
+                        slot_consecutive_stalls = 0
+                    elif not made_commit_progress:
+                        slot_consecutive_stalls += 1
+                elif had_exception:
                     if db_tasks_completed > 0:
                         consecutive_failures = 0
+                        slot_consecutive_stalls = 0
                     else:
+                        if not made_commit_progress:
+                            slot_consecutive_stalls += 1
                         consecutive_failures += 1
                         if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                             log(
@@ -957,11 +1042,31 @@ async def run_hard_workflow(
                         )
                         stop_reason = "quick_retire"
                         break
+                    if db_tasks_completed > 0:
+                        slot_consecutive_stalls = 0
+                    elif not made_commit_progress:
+                        slot_consecutive_stalls += 1
+                        if post.get("ok") and (
+                            post.get("ready_task_ids")
+                            or post.get("open_suggestions")
+                            or post.get("tasks_has_more")
+                        ):
+                            next_headroom = _referee.min_elapsed_before_referee(
+                                referee_interval_seconds, slot_consecutive_stalls
+                            )
+                            log(
+                                f"[{agent_id}] premature 0-task exit (outcome={outcome}) while work remains "
+                                f"(ready={len(post.get('ready_task_ids') or [])}, "
+                                f"open_suggestions={len(post.get('open_suggestions') or [])}); "
+                                f"slot_consecutive_stalls={slot_consecutive_stalls} "
+                                f"(next referee delay={next_headroom:.0f}s)"
+                            )
 
             return _slot_result(
                 slot_idx,
                 generations=generations_run,
                 failed_generations=failed_generations,
+                referee_resets=referee_resets,
                 stop_reason=stop_reason,
             )
 
@@ -969,7 +1074,9 @@ async def run_hard_workflow(
         log(
             f"Starting Gestalt-Work hard fleet run={run_id} slots={worker_count} "
             f"max_gens={max_total_workers} workspace_mode={workspace_mode} "
-            f"stagger={stagger_seconds}s quick_retire={quick_retire_seconds}s"
+            f"stagger={stagger_seconds}s quick_retire={quick_retire_seconds}s "
+            f"referee={referee_enabled}({referee_interval_seconds}s@{plateau_threshold}) "
+            f"home_isolation={worker_home_isolation}"
         )
         raw_results = await asyncio.gather(
             *[slot_loop(i) for i in range(1, worker_count + 1)],
@@ -991,23 +1098,10 @@ async def run_hard_workflow(
             raise RuntimeError(f"Failed to read final status for {run_id}: {final_status.get('error')}")
 
         # Defense-in-depth: ensure no prepared/running workers block finish().
-        if final_status.get("status") == "active":
-            cleaned_any = False
-            for worker in final_status.get("workers") or []:
-                w_status = worker.get("status")
-                w_id = worker.get("agent_id")
-                if w_id and w_status in {"prepared", "running"}:
-                    await bridge.record(w_id, "failed" if w_status == "running" else "not_started")
-                    if w_status == "running":
-                        await bridge.release_abandoned(w_id)
-                    cleaned_any = True
-            if cleaned_any:
-                refreshed = await bridge.status()
-                if refreshed.get("ok"):
-                    final_status = refreshed
+        final_status = await _common.cleanup_unfinished_workers(bridge, final_status, release_abandoned=True)
 
         index_data = _load_index_json(final_status.get("index_path"))
-        goal = str((index_data.get("run") or {}).get("goal") or "(goal unavailable)")
+        goal = str((index_data.get("run") or {}).get("goal") or run_goal)
 
         git_info: dict[str, Any] | None = None
         if workspace_mode == "git":
@@ -1080,7 +1174,6 @@ async def run_hard_workflow(
             finish_status = "completed"
             finish_reason = ""
 
-        run_dir = state_dir / "gestalt-work" / "runs" / run_id
         hard_final_path = run_dir / "hard_final.md"
         report_md = render_hard_final_md(
             run_id=run_id,
@@ -1112,6 +1205,7 @@ async def run_hard_workflow(
             log(f"Run {run_id} already finalized with status={final_status.get('status')}; skipped finish()")
             finish_status = str(final_status.get("status"))
 
+        total_referee_resets = sum(int(s.get("referee_resets", 0)) for s in slot_results)
         summary: dict[str, Any] = {
             "ok": finish_ok,
             "run_id": run_id,
@@ -1122,6 +1216,7 @@ async def run_hard_workflow(
             "hard_final_path": str(hard_final_path),
             "final_delivery_path": final_delivery_path,
             "generation_stats": gen_stats,
+            "referee_resets": total_referee_resets,
             "slot_results": slot_results,
         }
         if finish_reason:

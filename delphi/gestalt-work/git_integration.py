@@ -29,6 +29,7 @@ _STRIPPED_GIT_ENV = (
 _BASE_REF = "refs/gestalt/base"
 _VERIFY_OUTPUT_TAIL_CHARS = 4000
 _RECENT_COMMIT_LIMIT = 20
+_UNTRACKED_AGENT_NOISE = (".claude", ".agents", ".nanocode", ".nanoclimb")
 
 
 def _validate_identifier(value: str, label: str) -> str:
@@ -44,9 +45,11 @@ def _resolve_project(project: str | Path) -> Path:
     return path
 
 
-def _clean_env() -> dict[str, str]:
+def _clean_env(*, git_ceiling: Path | None = None) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key not in _STRIPPED_GIT_ENV}
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if git_ceiling is not None:
+        env["GIT_CEILING_DIRECTORIES"] = str(git_ceiling)
     return env
 
 
@@ -165,6 +168,18 @@ def _configure_worktree_identity(repo_dir: Path, agent_id: str) -> None:
     _git(["config", "--local", "commit.gpgsign", "false"], cwd=repo_dir)
 
 
+def _strip_untracked_agent_noise(repo_dir: Path) -> None:
+    """Remove untracked agent state dirs/files without touching tracked repository files."""
+    present = [
+        name
+        for name in _UNTRACKED_AGENT_NOISE
+        if (repo_dir / name).exists() or (repo_dir / name).is_symlink()
+    ]
+    if not present:
+        return
+    _git(["clean", "-ffdx", "--", *present], cwd=repo_dir, check=False)
+
+
 def _format_git_error(exc: subprocess.CalledProcessError) -> str:
     detail = (exc.stderr or exc.stdout or "").strip()
     if isinstance(detail, bytes):
@@ -253,6 +268,7 @@ def create_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
         head = _resolve_head_commit(worktree_dir)
         if _origin_matches(worktree_dir, integration_repo) and branch_proc.returncode == 0 and branch_proc.stdout.strip() == branch and head:
             _configure_worktree_identity(worktree_dir, agent_id)
+            _strip_untracked_agent_noise(worktree_dir)
             return {"repo_dir": str(worktree_dir), "branch": branch, "head": head}
         raise ValueError(f"Worktree directory already exists: {worktree_dir}")
 
@@ -260,6 +276,7 @@ def create_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
     try:
         _git(["clone", "--branch", branch, "--", str(integration_repo), str(worktree_dir)])
         _configure_worktree_identity(worktree_dir, agent_id)
+        _strip_untracked_agent_noise(worktree_dir)
         head = _resolve_head_commit(worktree_dir)
         if not head:
             raise RuntimeError("Cloned worktree has no resolvable HEAD commit")
@@ -335,6 +352,9 @@ def cleanup_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
 
 
 def _run_verify_cmd(repo_path: Path, verify_cmd: str, timeout: int) -> dict | None:
+    # Ceiling at repo_path.parent lets git inside repo_path and its subdirs resolve
+    # repo_path/.git while blocking discovery from ascending into the parent project's .git.
+    verify_env = _clean_env(git_ceiling=repo_path.resolve().parent)
     try:
         proc = subprocess.run(
             ["bash", "-lc", verify_cmd],
@@ -344,7 +364,7 @@ def _run_verify_cmd(repo_path: Path, verify_cmd: str, timeout: int) -> dict | No
             text=True,
             errors="replace",
             timeout=timeout,
-            env=_clean_env(),
+            env=verify_env,
         )
     except subprocess.TimeoutExpired as exc:
         raw = exc.output if exc.output is not None else exc.stdout

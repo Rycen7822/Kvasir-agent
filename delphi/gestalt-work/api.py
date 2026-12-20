@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 from pathlib import Path
 import re
 import shlex
@@ -11,12 +12,15 @@ import sys
 import uuid
 
 from delphi.api import check_fields, next_call, templates, text, write_json
+from kvasir_agent.services.clean_overlay import validate_relative_keep_path, verify_regular_keep_files
 from .store import GestaltStore
 
 
 POLICY = Path(__file__).with_name("policy.md")
 HARD_POLICY = Path(__file__).with_name("hard-policy.md")
 HARD_WORKFLOW = Path(__file__).with_name("hard_workflow.wf")
+RELAY_POLICY = Path(__file__).with_name("relay-policy.md")
+RELAY_WORKFLOW = Path(__file__).with_name("relay_workflow.wf")
 
 _OPERATIONS = {
     "create": ({"op", "title"}, {"agent_id", "description", "output_scope", "depends_on"}),
@@ -50,6 +54,16 @@ def _load_git_integration():
     target = f"{__package__}.git_integration" if __package__ else "git_integration"
     try:
         return importlib.import_module(".git_integration", __package__)
+    except ModuleNotFoundError as exc:
+        if exc.name == target:
+            return None
+        raise
+
+
+def _load_relay_eval():
+    target = f"{__package__}.relay_eval" if __package__ else "relay_eval"
+    try:
+        return importlib.import_module(".relay_eval", __package__)
     except ModuleNotFoundError as exc:
         if exc.name == target:
             return None
@@ -103,7 +117,124 @@ def _resolve_hard_config(project: str, payload: dict) -> dict:
         "workspace_mode": ws_mode,
         "verify_cmd": verify_cmd,
         "reviewer_on_landing": payload.get("reviewer_on_landing", False),
+        "referee_enabled": payload.get("referee_enabled", True),
+        "referee_interval_seconds": payload.get("referee_interval_seconds", 720),
+        "plateau_threshold": payload.get("plateau_threshold", 80),
+        "worker_home_isolation": payload.get("worker_home_isolation", True),
     }
+
+
+def _resolve_relay_config(project: str, payload: dict) -> dict:
+    worker_count = payload.get("worker_count", 4)
+    keep_files = [validate_relative_keep_path(item).as_posix() for item in payload["keep_files"]]
+    raw_targets = payload.get("targets", [])
+    targets = [float(x) for x in raw_targets] if raw_targets else []
+    unit = payload.get("unit", "")
+    return {
+        "keep_files": keep_files,
+        "eval_cmd": payload["eval_cmd"].strip(),
+        "direction": payload["direction"],
+        "unit": unit.strip() if isinstance(unit, str) else "",
+        "worker_count": worker_count,
+        "max_total_workers": payload.get("max_total_workers", min(32, worker_count * 4)),
+        "swarm_mode": payload.get("swarm_mode", "greedy"),
+        "hint_first_leg": payload.get("hint_first_leg", False),
+        "targets": targets,
+        "eval_timeout_seconds": payload.get("eval_timeout_seconds", 300),
+        "referee_enabled": payload.get("referee_enabled", True),
+        "referee_interval_seconds": payload.get("referee_interval_seconds", 720),
+        "plateau_threshold": payload.get("plateau_threshold", 80),
+        "nelson_taper": payload.get("nelson_taper", True),
+        "taper_after_waves": payload.get("taper_after_waves", 2),
+        "taper_width": payload.get("taper_width", 1),
+        "diversity_top_m": payload.get("diversity_top_m", 2),
+        "stagger_seconds": payload.get("stagger_seconds", 5),
+    }
+
+
+def _validate_relay_open_payload(project: str, payload: dict) -> None:
+    check_fields(
+        payload,
+        {
+            "keep_files",
+            "eval_cmd",
+            "direction",
+            "unit",
+            "worker_count",
+            "max_total_workers",
+            "swarm_mode",
+            "hint_first_leg",
+            "targets",
+            "eval_timeout_seconds",
+            "referee_enabled",
+            "referee_interval_seconds",
+            "plateau_threshold",
+            "nelson_taper",
+            "taper_after_waves",
+            "taper_width",
+            "diversity_top_m",
+            "stagger_seconds",
+        },
+        {"keep_files", "eval_cmd", "direction"},
+    )
+    raw_keep = payload["keep_files"]
+    if not isinstance(raw_keep, list) or not 1 <= len(raw_keep) <= 50:
+        raise ValueError("keep_files must list 1 to 50 relative file paths")
+    project_root = Path(project).expanduser().resolve()
+    normalized_keep = verify_regular_keep_files(project_root, raw_keep)
+    seen_keep: set[str] = set()
+    for raw, posix in zip(raw_keep, normalized_keep):
+        if posix in seen_keep:
+            raise ValueError(f"Duplicate entry in keep_files: {raw!r}")
+        seen_keep.add(posix)
+
+    eval_cmd = payload["eval_cmd"]
+    if not isinstance(eval_cmd, str) or not eval_cmd.strip() or len(eval_cmd) > 1000:
+        raise ValueError("eval_cmd must be nonempty text of at most 1000 characters")
+
+    direction = payload["direction"]
+    if direction not in {"minimize", "maximize"}:
+        raise ValueError("direction must be minimize or maximize")
+
+    if "unit" in payload and (not isinstance(payload["unit"], str) or len(payload["unit"]) > 40):
+        raise ValueError("unit must be text of at most 40 characters")
+
+    worker_count = payload.get("worker_count", 4)
+    _integer(worker_count, "worker_count", 1, 8)
+    _integer(
+        payload.get("max_total_workers", min(32, worker_count * 4)),
+        "max_total_workers",
+        worker_count,
+        64,
+    )
+    if "swarm_mode" in payload and payload["swarm_mode"] not in {"greedy", "isolated"}:
+        raise ValueError("swarm_mode must be greedy or isolated")
+    for bool_key in ("hint_first_leg", "referee_enabled", "nelson_taper"):
+        if bool_key in payload and type(payload[bool_key]) is not bool:
+            raise ValueError(f"{bool_key} must be a boolean")
+
+    if "targets" in payload and payload["targets"] is not None:
+        raw_targets = payload["targets"]
+        if not isinstance(raw_targets, list) or len(raw_targets) > 20:
+            raise ValueError("targets must be a list of at most 20 finite numbers")
+        prev: float | None = None
+        for val in raw_targets:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError("targets must contain only finite numbers")
+            num = float(val)
+            if prev is not None:
+                ok = (num < prev - 1e-9) if direction == "minimize" else (num > prev + 1e-9)
+                if not ok:
+                    raise ValueError(f"targets must be strictly monotone in direction={direction}")
+            prev = num
+
+    _integer(payload.get("eval_timeout_seconds", 300), "eval_timeout_seconds", 1, 3600)
+    _integer(payload.get("referee_interval_seconds", 720), "referee_interval_seconds", 0, 3600)
+    _integer(payload.get("plateau_threshold", 80), "plateau_threshold", 0, 100)
+    _integer(payload.get("taper_after_waves", 2), "taper_after_waves", 1, 10)
+    _integer(payload.get("taper_width", 1), "taper_width", 1, worker_count)
+    _integer(payload.get("diversity_top_m", 2), "diversity_top_m", 1, 4)
+    _integer(payload.get("stagger_seconds", 5), "stagger_seconds", 0, 120)
 
 
 def validate(args: dict, payload: dict) -> None:
@@ -127,6 +258,10 @@ def validate(args: dict, payload: dict) -> None:
                     "workspace_mode",
                     "verify_cmd",
                     "reviewer_on_landing",
+                    "referee_enabled",
+                    "referee_interval_seconds",
+                    "plateau_threshold",
+                    "worker_home_isolation",
                 },
             )
             worker_count = payload.get("worker_count", 4)
@@ -150,8 +285,17 @@ def validate(args: dict, payload: dict) -> None:
                     raise ValueError("verify_cmd must be text of at most 500 characters")
             if "reviewer_on_landing" in payload and type(payload["reviewer_on_landing"]) is not bool:
                 raise ValueError("reviewer_on_landing must be a boolean")
+            if "referee_enabled" in payload and type(payload["referee_enabled"]) is not bool:
+                raise ValueError("referee_enabled must be a boolean")
+            _integer(payload.get("referee_interval_seconds", 720), "referee_interval_seconds", 0, 3600)
+            _integer(payload.get("plateau_threshold", 80), "plateau_threshold", 0, 100)
+            if "worker_home_isolation" in payload and type(payload["worker_home_isolation"]) is not bool:
+                raise ValueError("worker_home_isolation must be a boolean")
             return
-        raise ValueError("Gestalt-Work supports mode=async_collaboration or mode=hard")
+        if mode == "relay_climb":
+            _validate_relay_open_payload(args["project"], payload)
+            return
+        raise ValueError("Gestalt-Work supports mode=async_collaboration, mode=hard or mode=relay_climb")
 
     store = GestaltStore(args["project"])
     store.run(args["run_id"])
@@ -441,11 +585,51 @@ def _hard_instructions(store: GestaltStore, args: dict, run: dict, worker: dict,
     )
 
 
+def _relay_instructions(store: GestaltStore, args: dict, run: dict, worker: dict) -> str:
+    config = json.loads(run.get("config_json") or "{}")
+    keep_files = ", ".join(config.get("keep_files") or [])
+    direction = config.get("direction", "minimize")
+    unit = config.get("unit", "")
+    pad = f" {unit}" if unit else ""
+    incumbent = config.get("incumbent_score", config.get("baseline_score"))
+    cli_path = Path(__file__).resolve().parents[1] / "cli.py"
+    state_dir = store.root.parent
+    eval_cmd = " ".join(
+        shlex.quote(part)
+        for part in (
+            sys.executable,
+            str(cli_path),
+            "--state-dir",
+            str(state_dir),
+            "gestalt-work",
+            "relay-eval",
+            "--project",
+            str(store.project),
+            "--run-id",
+            args["run_id"],
+            "--agent-id",
+            worker["agent_id"],
+        )
+    )
+    return (
+        f"# Gestalt-Work (relay_climb): {worker['agent_id']} "
+        f"(slot {worker['ordinal']}, wave {worker.get('generation', 1)})\n\n"
+        f"Task:\n{run['goal']}\n\n"
+        f"Submission file(s): {keep_files}\n"
+        f"Metric direction: {direction}{pad} | Current incumbent: {incumbent}{pad}\n"
+        f"Official clean-overlay evaluator CLI: {eval_cmd}\n\n"
+        + RELAY_POLICY.read_text(encoding="utf-8")
+    )
+
+
 def _instructions(args: dict, worker: dict, inputs: dict) -> str:
     store = GestaltStore(args["project"])
     run = store.run(args["run_id"])
-    if run.get("mode", "async_collaboration") == "hard":
+    mode = run.get("mode", "async_collaboration")
+    if mode == "hard":
         return _hard_instructions(store, args, run, worker, inputs)
+    if mode == "relay_climb":
+        return _relay_instructions(store, args, run, worker)
     directions = (
         [
             "Split the original task into actionable work; create tasks, then claim one.",
@@ -543,6 +727,32 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
                     "run_id": opened["run_id"],
                 },
             }
+        if mode == "relay_climb":
+            config = _resolve_relay_config(args["project"], payload)
+            relay_mod = _load_relay_eval()
+            if relay_mod is None:
+                raise ValueError("mode='relay_climb' requires delphi/gestalt-work/relay_eval.py")
+            opened = store.open(
+                args["request_id"],
+                args["goal"],
+                config["worker_count"],
+                mode="relay_climb",
+                config=config,
+                on_create=lambda rid: relay_mod.init_relay_run(store.project, rid, config),
+            )
+            kvasir_root = str(Path(__file__).resolve().parents[2])
+            return {
+                **opened,
+                "mode": "relay_climb",
+                "phase": opened.get("phase", "exploring"),
+                "instruction_path": str(RELAY_POLICY),
+                "workflow_script_path": str(RELAY_WORKFLOW),
+                "workflow_args": {
+                    "kvasir_root": kvasir_root,
+                    "project": str(store.project),
+                    "run_id": opened["run_id"],
+                },
+            }
         opened = store.open(args["request_id"], args["goal"], payload.get("worker_count", 2))
         call_args = {**args, "run_id": opened["run_id"]}
         return {
@@ -593,7 +803,13 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         )
         if payload.get("task"):
             instructions += "\nCurrent focused contribution: " + payload["task"] + "\n"
-        default_role = (HARD_POLICY if mode == "hard" else POLICY).read_text(encoding="utf-8")
+        if mode == "relay_climb":
+            default_policy = RELAY_POLICY
+        elif mode == "hard":
+            default_policy = HARD_POLICY
+        else:
+            default_policy = POLICY
+        default_role = default_policy.read_text(encoding="utf-8")
         role_template = payload.get("role_text", default_role)
         if payload.get("role_text"):
             instructions = role_template + "\n\n" + instructions
@@ -634,6 +850,8 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
                             view["generation_stats"]["merged_commits"],
                             commit_count,
                         )
+        elif view.get("mode") == "relay_climb":
+            view["relay_progress"] = store.relay_summary(run_id)
         return view
     if action == "record":
         result = store.record(run_id, args["request_id"], args["agent_id"], args["status"], args.get("host_agent_id"))

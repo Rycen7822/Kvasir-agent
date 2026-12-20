@@ -263,6 +263,35 @@
             "kind"
           ],
           "additionalProperties": false
+        },
+        "clean_overlay": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "keep_files": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "minItems": 1,
+              "maxItems": 200,
+              "uniqueItems": true
+            },
+            "base_ref": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "enabled",
+            "keep_files"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

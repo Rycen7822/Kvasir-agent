@@ -27,5 +27,11 @@
     "kind": "fresh"
   },
   "progress_path": "progress.json",
-  "cost_path": "cost.json"
+  "cost_path": "cost.json",
+  "clean_overlay": {
+    "enabled": true,
+    "keep_files": [
+      "evaluate.py"
+    ]
+  }
 }

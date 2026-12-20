@@ -942,3 +942,382 @@ def test_git_integration_and_cli_concurrent_locked_merge_end_to_end(tmp_path):
     assert _git(project, "rev-parse", "HEAD").stdout.strip() == base_sha
     assert not (project / "feature_a.py").exists()
     assert not (project / "feature_b.py").exists()
+
+
+def test_isolation_strips_oauth_refresh_token_and_excludes_memory(tmp_path):
+    import stat
+
+    isolation = importlib.import_module("delphi.gestalt-work.isolation")
+
+    host_home = tmp_path / "host_home"
+    host_claude = host_home / ".claude"
+    host_nanocode = host_home / ".nanocode"
+    host_claude.mkdir(parents=True)
+    host_nanocode.mkdir(parents=True)
+
+    (host_claude / ".credentials.json").write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "acc-nested-123",
+                    "refreshToken": "ref-nested-secret",
+                    "expiresAt": 9999999999,
+                },
+                "profile": "default",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (host_claude / "CLAUDE.md").write_text("do not copy global prompt\n", encoding="utf-8")
+    (host_claude / "memory").mkdir()
+    (host_claude / "memory" / "note.md").write_text("private memory\n", encoding="utf-8")
+    (host_claude / "history.jsonl").write_text("{}\n", encoding="utf-8")
+
+    (host_nanocode / "auth.json").write_text(
+        json.dumps(
+            {
+                "access_token": "acc-top-456",
+                "refresh_token": "ref-top-secret",
+                "refreshToken": "ref-camel-secret",
+                "account": "worker@example.com",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (host_nanocode / "refresh_only_token.json").write_text(
+        json.dumps({"refresh_token": "keep-when-no-access"}),
+        encoding="utf-8",
+    )
+    for excluded in ("AGENTS.md", "CLAUDE.md", "gates.sqlite", "memory.json", "session_auth.json", "history_token.json"):
+        (host_nanocode / excluded).write_text("excluded\n", encoding="utf-8")
+
+    home_root = tmp_path / "isolated_s1_g1"
+    iso = isolation.stage_isolated_agent_home(home_root, host_home=host_home)
+
+    assert iso.root == home_root
+    assert iso.tmp_dir.is_dir()
+    assert iso.claude_config_dir.is_dir()
+    assert iso.nanocode_home.is_dir()
+    assert iso.stripped_refresh_tokens == 2
+
+    staged_claude_creds = iso.claude_config_dir / ".credentials.json"
+    assert staged_claude_creds.is_file() and not staged_claude_creds.is_symlink()
+    assert stat.S_IMODE(os.lstat(staged_claude_creds).st_mode) == 0o444
+    claude_data = json.loads(staged_claude_creds.read_text(encoding="utf-8"))
+    assert claude_data["claudeAiOauth"]["accessToken"] == "acc-nested-123"
+    assert "refreshToken" not in claude_data["claudeAiOauth"]
+
+    staged_nano_auth = iso.nanocode_home / "auth.json"
+    assert staged_nano_auth.is_file() and not staged_nano_auth.is_symlink()
+    assert stat.S_IMODE(os.lstat(staged_nano_auth).st_mode) == 0o444
+    nano_data = json.loads(staged_nano_auth.read_text(encoding="utf-8"))
+    assert nano_data["access_token"] == "acc-top-456"
+    assert "refresh_token" not in nano_data
+    assert "refreshToken" not in nano_data
+
+    staged_refresh_only = iso.nanocode_home / "refresh_only_token.json"
+    assert staged_refresh_only.is_file() and not staged_refresh_only.is_symlink()
+    assert stat.S_IMODE(os.lstat(staged_refresh_only).st_mode) == 0o444
+    assert json.loads(staged_refresh_only.read_text(encoding="utf-8"))["refresh_token"] == "keep-when-no-access"
+
+    for name in ("CLAUDE.md", "memory", "history.jsonl"):
+        assert not (iso.claude_config_dir / name).exists()
+    for name in ("AGENTS.md", "CLAUDE.md", "gates.sqlite", "memory.json", "session_auth.json", "history_token.json"):
+        assert not (iso.nanocode_home / name).exists()
+
+    env = isolation.isolated_env(iso, git_ceiling=tmp_path, base_env={})
+    assert env["TMPDIR"] == str(iso.tmp_dir)
+    assert env["CLAUDE_CONFIG_DIR"] == str(iso.claude_config_dir)
+    assert env["NANOCODE_HOME"] == str(iso.nanocode_home)
+    assert env["GIT_CEILING_DIRECTORIES"] == str(tmp_path)
+
+    isolation.cleanup_isolated_home(home_root)
+    assert not home_root.exists()
+    isolation.cleanup_isolated_home(home_root)
+
+
+def test_referee_redaction_headroom_and_two_gate_threshold():
+    referee = importlib.import_module("delphi.gestalt-work.referee")
+
+    sanitized = referee.sanitize_snippet(
+        "Spent $45.50 ($12) with cost_usd=9.2 remaining_usd=3.1 budget.reached=true while keeping $PATH intact"
+    )
+    assert "$45" not in sanitized
+    assert "$12" not in sanitized
+    assert "cost_usd" not in sanitized
+    assert "remaining_usd" not in sanitized
+    assert "budget.reached" not in sanitized
+    assert "[REDACTED_USD]" in sanitized
+    assert "[REDACTED_BUDGET]" in sanitized
+    assert "$PATH" in sanitized
+
+    assert referee.min_elapsed_before_referee(100, -1) == 100.0
+    assert referee.min_elapsed_before_referee(100, 0) == 100.0
+    assert referee.min_elapsed_before_referee(100, 1) == 150.0
+    assert referee.min_elapsed_before_referee(100, 2) == 200.0
+    assert referee.min_elapsed_before_referee(100, 3) == 250.0
+    assert referee.min_elapsed_before_referee(100, 4) == 300.0
+    assert referee.min_elapsed_before_referee(100, 8) == 300.0
+
+    prompt = referee.build_two_gate_referee_prompt(
+        mode="hard",
+        goal="Optimize parser within $45 limit",
+        elapsed_seconds=180.0,
+        activity_digest="Stalled at cost_usd=18.00 and $45 with zero commits",
+        consecutive_stalls=2,
+    )
+    assert "$45" not in prompt
+    assert "cost_usd" not in prompt
+    assert "[REDACTED_USD]" in prompt
+    assert "[REDACTED_BUDGET]" in prompt
+    assert "3.0m" in prompt
+
+    below_bar = referee.parse_referee_verdict(
+        {"plateau_score": 79, "decision": "RESET", "reason": "Borderline stall"},
+        threshold=80,
+    )
+    assert below_bar["decision"] == "RESET"
+    assert below_bar["plateau_score"] == 79
+    assert below_bar["should_reset"] is False
+
+    at_bar = referee.parse_referee_verdict(
+        {"plateau_score": 85, "decision": "RESET", "reason": "Locked into repeated retries"},
+        threshold=80,
+    )
+    assert at_bar["decision"] == "RESET"
+    assert at_bar["plateau_score"] == 85
+    assert at_bar["should_reset"] is True
+
+    continue_high = referee.parse_referee_verdict(
+        {"plateau_score": 95, "decision": "CONTINUE", "reason": "Active refactor underway"},
+        threshold=80,
+    )
+    assert continue_high["should_reset"] is False
+
+    for bad_payload in (
+        "not valid json at all",
+        {"plateau_score": "invalid", "decision": "RESET", "reason": "bad"},
+        {"plateau_score": True, "decision": "RESET", "reason": "bool"},
+    ):
+        fallback = referee.parse_referee_verdict(bad_payload, threshold=80)
+        assert fallback["decision"] == "CONTINUE"
+        assert fallback["should_reset"] is False
+
+
+def test_hard_workflow_referee_watchdog_resets_stuck_generation_and_rotates(tmp_path):
+    import asyncio
+
+    hard_workflow = importlib.import_module("delphi.gestalt-work.hard_workflow")
+
+    project = tmp_path / "hard-referee-proj"
+    project.mkdir()
+    io_dir = tmp_path / "inputs"
+    opened, call = _open_hard_session(
+        project,
+        io_dir,
+        {
+            "worker_count": 2,
+            "max_total_workers": 4,
+            "stagger_seconds": 0,
+            "quick_retire_seconds": 60,
+            "workspace_mode": "files",
+            "referee_enabled": True,
+            "referee_interval_seconds": 1,
+            "plateau_threshold": 80,
+            "worker_home_isolation": True,
+        },
+        goal="Complete task with Two-Gate referee recovery",
+    )
+    run_id = opened["run_id"]
+    assert opened["config"].get("referee_interval_seconds") == 1, (
+        f"Expected store to persist referee_interval_seconds=1, got config={opened['config']}"
+    )
+
+    created = call("update", {"op": "create", "title": "Fix stuck worker slice"})
+    assert created["ok"], created
+    task_id = created["task"]["task_id"]
+
+    homes_base = project / ".work" / "gestalt-work" / run_id / "homes"
+    s1_claimed = asyncio.Event()
+    observed: dict[str, object] = {
+        "s1_g1_cancelled": False,
+        "s1_g1_home_existed_during_run": False,
+        "s1_g1_prompt_has_tmpdir": False,
+        "s1_g1_home_cleaned_before_g2": False,
+        "s1_g2_home_existed_during_run": False,
+        "referee_calls": [],
+    }
+    logs: list[str] = []
+
+    def mock_agent(*, prompt, schema, role, type_name, workspace, model):
+        async def _run():
+            if type_name == "research":
+                observed["referee_calls"].append((role, prompt))
+                if "S1·G1" in role:
+                    return {
+                        "plateau_score": 88,
+                        "decision": "RESET",
+                        "reason": "Spinning without commits or completions.",
+                    }
+                return {
+                    "plateau_score": 10,
+                    "decision": "CONTINUE",
+                    "reason": "Healthy active progress.",
+                }
+
+            if role == "Gestalt S1·G1":
+                observed["s1_g1_home_existed_during_run"] = (homes_base / "s1-g1").is_dir()
+                observed["s1_g1_prompt_has_tmpdir"] = "TMPDIR" in prompt and "CLAUDE_CONFIG_DIR" in prompt
+                claimed = call("update", {"op": "claim", "agent_id": "s1-g1", "task_id": task_id})
+                assert claimed["ok"], claimed
+                s1_claimed.set()
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    observed["s1_g1_cancelled"] = True
+                    raise
+                return {
+                    "outcome": "completed_slice",
+                    "completed_task_ids": [],
+                    "merged_commits": [],
+                    "summary": "Unexpected uncancelled exit",
+                }
+
+            if role == "Gestalt S2·G1":
+                await asyncio.wait_for(s1_claimed.wait(), timeout=15.0)
+                ret = call(
+                    "update",
+                    {
+                        "op": "retire",
+                        "agent_id": "s2-g1",
+                        "outcome": "no_work",
+                        "summary": "No ready tasks available while peer holds sole task",
+                    },
+                )
+                assert ret["ok"], ret
+                return {
+                    "outcome": "no_work",
+                    "completed_task_ids": [],
+                    "merged_commits": [],
+                    "summary": "No ready tasks",
+                }
+
+            if role == "Gestalt S1·G2":
+                observed["s1_g1_home_cleaned_before_g2"] = not (homes_base / "s1-g1").exists()
+                observed["s1_g2_home_existed_during_run"] = (homes_base / "s1-g2").is_dir()
+                claimed = call("update", {"op": "claim", "agent_id": "s1-g2", "task_id": task_id})
+                assert claimed["ok"], claimed
+                claim_ver = claimed["task"]["claim_version"]
+                done = call(
+                    "update",
+                    {
+                        "op": "done",
+                        "agent_id": "s1-g2",
+                        "task_id": task_id,
+                        "claim_version": claim_ver,
+                        "summary": "Completed released slice; pytest -q passed 1/1",
+                    },
+                )
+                assert done["ok"], done
+                ret = call(
+                    "update",
+                    {
+                        "op": "retire",
+                        "agent_id": "s1-g2",
+                        "outcome": "completed_slice",
+                        "summary": "Finished released task cleanly",
+                    },
+                )
+                assert ret["ok"], ret
+                return {
+                    "outcome": "completed_slice",
+                    "completed_task_ids": [task_id],
+                    "merged_commits": [],
+                    "summary": "Completed released task",
+                }
+
+            # Subsequent generation (e.g., s1-g3) sees no ready tasks and quick-retires.
+            agent_id = role.split()[-1].lower().replace("·", "-")
+            ret = call(
+                "update",
+                {
+                    "op": "retire",
+                    "agent_id": agent_id,
+                    "outcome": "no_work",
+                    "summary": "All work completed",
+                },
+            )
+            assert ret["ok"], ret
+            return {
+                "outcome": "no_work",
+                "completed_task_ids": [],
+                "merged_commits": [],
+                "summary": "No work left",
+            }
+
+        return _run()
+
+    summary = asyncio.run(
+        hard_workflow.run_hard_workflow(
+            {
+                "kvasir_root": str(ROOT),
+                "project": str(project),
+                "run_id": run_id,
+                "python": sys.executable,
+            },
+            agent=mock_agent,
+            phase=lambda name: None,
+            log=logs.append,
+            conversation_id="conv-test-referee",
+            step_index=1,
+            referee_poll_slice_seconds=0.1,
+        )
+    )
+
+    assert summary["ok"] is True, summary
+    assert summary["status"] == "completed", summary
+    assert summary["referee_resets"] >= 1, summary
+    assert observed["s1_g1_cancelled"] is True
+    assert observed["s1_g1_home_existed_during_run"] is True
+    assert observed["s1_g1_prompt_has_tmpdir"] is True
+    assert observed["s1_g1_home_cleaned_before_g2"] is True
+    assert observed["s1_g2_home_existed_during_run"] is True
+    assert len(observed["referee_calls"]) >= 1
+
+    slot1 = next(s for s in summary["slot_results"] if s["slot"] == 1)
+    assert slot1["referee_resets"] == 1
+    assert slot1["failed_generations"] == 0
+
+    for aid in ("s1-g1", "s1-g2", "s2-g1", "s1-g3"):
+        assert not (homes_base / aid).exists(), f"Isolated home not cleaned up for {aid}"
+
+    events_file = (
+        project / ".kvasir" / "delphi" / "gestalt-work" / "runs" / run_id / "workers" / "s1-g1" / "referee_events.jsonl"
+    )
+    assert events_file.is_file(), f"Missing referee_events.jsonl at {events_file}"
+    records = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(
+        rec["agent_id"] == "s1-g1"
+        and rec["decision"] == "RESET"
+        and rec["plateau_score"] == 88
+        and rec["should_reset"] is True
+        for rec in records
+    ), records
+
+    final_board = call("status")
+    assert final_board["ok"], final_board
+    workers_by_id = {w["agent_id"]: w for w in final_board["workers"]}
+    assert workers_by_id["s1-g1"]["status"] == "cancelled"
+    assert workers_by_id["s1-g1"]["tasks_completed"] == 0
+    assert workers_by_id["s1-g2"]["status"] == "ended"
+    assert workers_by_id["s1-g2"]["tasks_completed"] == 1
+    assert any(
+        ev.get("kind") == "task_release" and ev.get("abandoned_by") == "s1-g1"
+        for ev in final_board["events"]
+    ), final_board["events"]
+
+    final_md = Path(summary["hard_final_path"]).read_text(encoding="utf-8")
+    assert "| Slot | Generations | Failed | Referee Resets | Stop Reason |" in final_md
+    assert "- **Plateau Referee Resets**: 1" in final_md
+    assert f"| 1 | {slot1['generations']} | 0 | 1 | {slot1['stop_reason']} |" in final_md
+

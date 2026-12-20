@@ -48,6 +48,8 @@ export function registerKvasir(pi: ExtensionAPI) {
         ...recordFields,
         scope: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })),
       }, { additionalProperties: false })),
+      clean_reset: Type.Optional(Type.Boolean()),
+      stretch_target: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
     }, { additionalProperties: false }),
     async execute(_id, args, signal, _update, ctx) {
       const result = await cycle.decision(
@@ -63,6 +65,8 @@ export function registerKvasir(pi: ExtensionAPI) {
           prevOutcome: args.prev_outcome,
           incumbent: mapRecord(args.incumbent),
           diagnosticLead: mapRecord(args.diagnostic_lead),
+          cleanReset: args.clean_reset,
+          stretchTarget: args.stretch_target,
         },
       );
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };

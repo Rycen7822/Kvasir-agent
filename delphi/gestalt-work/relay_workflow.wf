@@ -1,0 +1,30 @@
+"""AGY run_workflow entrypoint for Gestalt-Work relay_climb mode.
+
+Uses a non-.py extension so `python -m compileall delphi` stays clean while
+Antigravity's `run_workflow` executes the required top-level `await`.
+"""
+import importlib.util
+from pathlib import Path
+import sys
+
+_script = (
+    Path(args["kvasir_root"]).expanduser().resolve()
+    / "delphi"
+    / "gestalt-work"
+    / "relay_workflow.py"
+)
+_spec = importlib.util.spec_from_file_location("_gestalt_relay_workflow", _script)
+if _spec is None or _spec.loader is None:
+    raise RuntimeError(f"Unable to load relay_workflow module from {_script}")
+_mod = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = _mod
+_spec.loader.exec_module(_mod)
+
+_result = await _mod.run_relay_workflow(
+    args,
+    agent=agent,
+    phase=phase,
+    log=log,
+    conversation_id=CONVERSATION_ID,
+    step_index=STEP_INDEX,
+)

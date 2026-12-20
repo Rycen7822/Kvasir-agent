@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionCommandContext, TurnEndEvent } from '@earendil-works/pi-coding-agent';
 import { Backend, type Payload } from '../src/backend.ts';
-import { ResearchCycle } from '../src/research/cycle.ts';
-import { CycleStore } from '../src/research/store.ts';
+import { ResearchCycle, stageCleanResetWorkspace } from '../src/research/cycle.ts';
+import { CycleStore, metaReviewNotice, stagnationNotice } from '../src/research/store.ts';
 import type { Worker } from '../src/research/worker.ts';
 
 class RecordedBackend extends Backend {
@@ -321,4 +321,155 @@ test('meta_review_notice flags consecutive refine_incumbent even with incumbent 
   await writeFile(statePath,JSON.stringify(raw,null,2));
   const loaded=await CycleStore.load(project,cid);
   assert.equal(loaded.state.startedAt,undefined);
+});
+
+test('clean_reset stages stripped incumbent workspace, isolates executor context, retains negative_result tombstones and stretch_target, and logs ledger/result',async t=>{
+  const executorPrompts:string[]=[];
+  const executorOptions:Array<{workDir?:string;cleanReset?:boolean}>=[];
+  const exists=(p:string)=>access(p).then(()=>true,()=>false);
+
+  const {cycle,ctx,project}=await setup(t,async(role,prompt,options)=>{
+    if(role==='critic') return reply('Advisory: prior sweeps stalled; consider clean_reset.');
+    executorPrompts.push(prompt);
+    executorOptions.push({workDir:options.workDir,cleanReset:options.cleanReset});
+    return reply(
+      executorPrompts.length===1
+        ? 'PRIOR_VERBOSE_HANDOVER_NARRATIVE: simulated annealing lr=0.01 sweep plateaued at 920 cycles.'
+        : 'Structural kernel rewrite reached 860 cycles in clean workspace.',
+    );
+  });
+
+  await mkdir(join(project,'src'),{recursive:true});
+  await writeFile(join(project,'src/model.py'),'MODEL_VERSION = "committed"\n');
+  await writeFile(join(project,'nohup.out'),'committed noisy log\n');
+  execFileSync('git',['init','-q'],{cwd:project});
+  execFileSync('git',['config','user.email','test@example.com'],{cwd:project});
+  execFileSync('git',['config','user.name','Test'],{cwd:project});
+  execFileSync('git',['add','src/model.py','nohup.out'],{cwd:project});
+  execFileSync('git',['commit','-q','-m','baseline'],{cwd:project});
+
+  // Dirty untracked sweep scripts, ledger logs, and hidden agent memory files.
+  await writeFile(join(project,'sweep_sa.py'),'for temp in [0.9, 0.95]: pass\n');
+  await writeFile(join(project,'results.tsv'),'run\tcycles\n1\t940\n');
+  await mkdir(join(project,'.claude'),{recursive:true});
+  await writeFile(join(project,'.claude/memory.md'),'ALWAYS_USE_SIMULATED_ANNEALING\n');
+  await mkdir(join(project,'Kvasir-agent','research'),{recursive:true});
+  await writeFile(join(project,'Kvasir-agent','research','index.json'),JSON.stringify({
+    schema_version:1,
+    entries:[{
+      record_id:'neg-sa-grid',
+      kind:'negative_result',
+      title:'SA schedule sweep failed',
+      run_ids:['r_sa_1'],
+      summary:'Simulated annealing cooling schedule sweep stalled at 940 cycles',
+    }],
+  }));
+
+  await cycle.start(ctx,'Minimize kernel cycles',{rounds:4,minutes:5,launches:2});
+
+  // Validation rejects empty/overlong stretchTarget and leading-dash gitRef without advancing round.
+  await assert.rejects(
+    cycle.decision('execute','Try reset',ctx,undefined,{cleanReset:true,stretchTarget:'   '}),
+    /stretch_target/,
+  );
+  await assert.rejects(
+    cycle.decision('execute','Try reset',ctx,undefined,{cleanReset:true,stretchTarget:'x'.repeat(161)}),
+    /stretch_target/,
+  );
+  await assert.rejects(
+    cycle.decision('execute','Try reset',ctx,undefined,{
+      cleanReset:true,
+      incumbent:{summary:'Bad ref',gitRef:'--exec=evil'},
+    }),
+    /Invalid incumbent gitRef/,
+  );
+  assert.equal(cycle.store!.state.round,0);
+
+  // Round 1: clean_reset stages clean-work stripped of .git, untracked sweep scripts, results.tsv, .claude, and committed nohup.out.
+  const res1=await cycle.decision('execute','Design a fresh structural algorithm from clean incumbent code.',ctx,undefined,{
+    direction:'arch-reset',
+    intent:'explore_new',
+    cleanReset:true,
+    stretchTarget:'cycles < 880',
+  });
+  const cleanWork1=join(cycle.store!.directory,'rounds/0001/clean-work');
+  assert.equal(await readFile(join(cleanWork1,'src/model.py'),'utf8'),'MODEL_VERSION = "committed"\n');
+  assert.equal(await exists(join(cleanWork1,'.git')),false);
+  assert.equal(await exists(join(cleanWork1,'sweep_sa.py')),false);
+  assert.equal(await exists(join(cleanWork1,'results.tsv')),false);
+  assert.equal(await exists(join(cleanWork1,'.claude')),false);
+  assert.equal(await exists(join(cleanWork1,'nohup.out')),false);
+  // Main project tree remains untouched.
+  assert.equal(await exists(join(project,'sweep_sa.py')),true);
+
+  assert.equal(executorOptions[0].cleanReset,true);
+  assert.equal(executorOptions[0].workDir,cleanWork1);
+  assert.ok(executorPrompts[0].includes('Clean-Artifact Structural Reset'));
+  assert.ok(executorPrompts[0].includes('cycles < 880'));
+  assert.ok(executorPrompts[0].includes('neg-sa-grid'));
+  assert.ok(executorPrompts[0].includes('Simulated annealing cooling schedule sweep stalled at 940 cycles'));
+
+  const ledger1=await readFile(join(cycle.store!.directory,'ledger.md'),'utf8');
+  assert.ok(ledger1.includes('[clean_reset]'));
+  assert.ok(ledger1.includes('target=cycles < 880'));
+  const result1=await readFile(res1.result_path!,'utf8');
+  assert.ok(result1.includes(`Clean-reset workspace: ${cleanWork1}`));
+
+  // Round 2: verify prior round verbose handover & incumbent narrative do NOT leak into clean-reset executor prompt,
+  // while uncommitted verified edits to incumbent.candidatePath are overlaid onto clean-work.
+  await cycle.boundary(boundary(),ctx);
+  await writeFile(join(project,'src/model.py'),'MODEL_VERSION = "incumbent-uncommitted"\n');
+  await cycle.decision('execute','Explore second structural family cleanly.',ctx,undefined,{
+    direction:'arch-reset-2',
+    intent:'explore_new',
+    cleanReset:true,
+    stretchTarget:'cycles < 850',
+    incumbent:{summary:'INCUMBENT_NARRATIVE_BELIEF: keep SA alpha=0.98',candidatePath:'src/model.py'},
+  });
+  const cleanWork2=join(cycle.store!.directory,'rounds/0002/clean-work');
+  assert.equal(await readFile(join(cleanWork2,'src/model.py'),'utf8'),'MODEL_VERSION = "incumbent-uncommitted"\n');
+  assert.equal(await exists(join(cleanWork2,'.git')),false);
+  assert.equal(await exists(join(cleanWork2,'sweep_sa.py')),false);
+  assert.equal(await exists(join(cleanWork2,'results.tsv')),false);
+  assert.equal(await exists(join(cleanWork2,'.claude')),false);
+  assert.equal(executorOptions[1].cleanReset,true);
+  assert.equal(executorOptions[1].workDir,cleanWork2);
+  assert.ok(executorPrompts[1].includes('Clean-Artifact Structural Reset'));
+  assert.ok(executorPrompts[1].includes('cycles < 850'));
+  assert.ok(executorPrompts[1].includes('neg-sa-grid'));
+  assert.ok(!executorPrompts[1].includes('PRIOR_VERBOSE_HANDOVER_NARRATIVE'));
+  assert.ok(!executorPrompts[1].includes('INCUMBENT_NARRATIVE_BELIEF'));
+
+  // Non-git fallback excludes excluded directories/files and never follows escaping symlinks.
+  const nonGit=await mkdtemp(join(tmpdir(),'kvasir-nongit-'));
+  const outsideSecret=await mkdtemp(join(tmpdir(),'kvasir-outside-'));
+  t.after(async()=>{await rm(nonGit,{recursive:true,force:true});await rm(outsideSecret,{recursive:true,force:true});});
+  await writeFile(join(outsideSecret,'secret.txt'),'TOP_SECRET');
+  await mkdir(join(nonGit,'src','__pycache__'),{recursive:true});
+  await writeFile(join(nonGit,'src','algo.py'),'ALGO = 1\n');
+  await writeFile(join(nonGit,'src','__pycache__','algo.pyc'),'bytecode');
+  await writeFile(join(nonGit,'results.tsv'),'bad');
+  await symlink(join(outsideSecret,'secret.txt'),join(nonGit,'escaped.txt'));
+  const nonGitDst=join(nonGit,'Kvasir-agent','clean-work');
+  const staged=await stageCleanResetWorkspace(nonGit,nonGitDst);
+  assert.equal(staged.method,'clean_copy');
+  assert.equal(await readFile(join(nonGitDst,'src/algo.py'),'utf8'),'ALGO = 1\n');
+  assert.equal(await exists(join(nonGitDst,'results.tsv')),false);
+  assert.equal(await exists(join(nonGitDst,'src/__pycache__')),false);
+  assert.equal(await exists(join(nonGitDst,'escaped.txt')),false);
+
+  // Stagnation & meta-review notices recommend clean_reset: true when triggered.
+  const stag=stagnationNotice([
+    {round:1,direction:'sa',intent:'refine_incumbent',outcome:'completed',summary:'r1',result:'r1.md'},
+    {round:2,direction:'sa',intent:'refine_incumbent',outcome:'completed',summary:'r2',result:'r2.md'},
+  ]);
+  assert.ok(stag.includes('clean_reset: true') && stag.includes('stretch_target'));
+  const meta=metaReviewNotice({
+    ...cycle.store!.state,
+    ledger:[
+      {round:1,direction:'sa',intent:'refine_incumbent',outcome:'completed',summary:'r1',result:'r1.md'},
+      {round:2,direction:'sa',intent:'refine_incumbent',outcome:'completed',summary:'r2',result:'r2.md'},
+    ],
+  });
+  assert.ok(meta.includes('clean_reset: true') && meta.includes('stretch_target'));
 });

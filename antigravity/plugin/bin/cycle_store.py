@@ -13,11 +13,19 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
+from kvasir_agent.services.clean_overlay import (
+    EXCLUDED_NAMES,
+    overlay_keep_files,
+    stage_base_snapshot,
+    validate_relative_keep_path,
+)
 from kvasir_agent.services.evidence import EvidenceService
 from kvasir_agent.services.evidence_contracts import EvidenceError
 from kvasir_agent.services.research_records import negative_result_summary
 
 CYCLE_ID_RE = re.compile(r"^c_[a-f0-9]{16}$")
+SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^-]{1,64}$")
+CLEAN_RESET_EXTRA_EXCLUDES: set[str] = {"node_modules", ".venv", "__pycache__"}
 VALID_STATUSES = {"active", "paused", "stopped", "completed", "limited", "interrupted"}
 VALID_PHASES = {"preparing", "deciding", "executing", "ready"}
 VALID_INTENTS = ["explore_new", "refine_incumbent", "discriminate", "verify_robustness", "surgical_repair", "explain_fixed"]
@@ -96,6 +104,16 @@ CYCLE_TOOL_DEFINITION: dict[str, Any] = {
                 "required": ["summary"],
                 "additionalProperties": False,
                 "description": "Record a narrowed/diagnostic finding separately without overwriting the original-target incumbent.",
+            },
+            "clean_reset": {
+                "type": "boolean",
+                "description": "Stage a clean incumbent workspace stripped of prior sweep scripts/ledgers/narrative handovers for this round (prepare_round / record_round).",
+            },
+            "stretch_target": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160,
+                "description": "Optional pure-numeric quantitative stretch target (zero algorithmic prose) for clean_reset rounds.",
             },
         },
         "required": ["project", "action"],
@@ -278,20 +296,125 @@ def _stagnation_warning(ledger: list[dict[str, Any]]) -> str | None:
     if same_dir_streak >= 2:
         return (
             f"Stagnation notice: {same_dir_streak} consecutive rounds stayed in direction '{last_dir}' without updating the "
-            "incumbent; prefer a discriminating experiment, structural pivot, or calibrated stopping."
+            "incumbent; prefer a discriminating experiment, structural pivot, clean-artifact reset (clean_reset=true "
+            "with an optional pure-numeric stretch_target, zero algorithmic prose, so the next Executor runs in a clean "
+            "incumbent workspace stripped of prior sweep scripts and narrative handovers), or calibrated stopping."
         )
     if unimproved_streak >= 2:
         label = last_dir or "unspecified"
         return (
             f"Stagnation notice: {unimproved_streak} consecutive rounds made no original-target incumbent progress "
             f"(latest direction '{label}', without a counted pivot); avoid relabeling or scope narrowing — "
-            "run a decisive comparison, pivot within budget, or stop honestly."
+            "run a decisive comparison, pivot within budget, trigger clean_reset=true (with an optional pure-numeric "
+            "stretch_target, zero algorithmic prose, so the next Executor runs in a clean incumbent workspace stripped "
+            "of prior sweep scripts and narrative handovers), or stop honestly."
         )
     return None
 
 
 def _is_finite_number(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _is_safe_git_ref(ref: str) -> bool:
+    return bool(SAFE_GIT_REF_RE.fullmatch(ref)) and not ref.startswith("-")
+
+
+def _normalize_stretch_target(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise EvidenceError("invalid_arguments", "stretch_target must be a string.")
+    trimmed = raw.strip()
+    if not trimmed or len(trimmed) > 160:
+        raise EvidenceError("invalid_arguments", "stretch_target must be 1..160 non-whitespace characters.")
+    return trimmed
+
+
+def _validate_clean_reset_git_ref(project: str, incumbent: dict[str, Any] | None) -> str | None:
+    if not isinstance(incumbent, dict) or incumbent.get("gitRef") is None:
+        return None
+    raw_ref = incumbent.get("gitRef")
+    if not isinstance(raw_ref, str):
+        raise EvidenceError("invalid_git_ref", "Invalid incumbent gitRef for clean reset.")
+    trimmed = raw_ref.strip()
+    if not trimmed:
+        return None
+    if not _is_safe_git_ref(trimmed):
+        raise EvidenceError("invalid_git_ref", f"Invalid incumbent gitRef for clean reset: {trimmed}")
+    if _git_run(project, "rev-parse", "--verify", "--quiet", f"{trimmed}^{{commit}}"):
+        return trimmed
+    return None
+
+
+def _overlay_incumbent_candidate(project_path: Path, clean_work: Path, incumbent: dict[str, Any] | None) -> None:
+    if not isinstance(incumbent, dict):
+        return
+    raw_candidate = incumbent.get("candidatePath")
+    if not isinstance(raw_candidate, str) or not raw_candidate.strip():
+        return
+    candidate_str = raw_candidate.strip()
+    try:
+        cand = Path(candidate_str)
+        if cand.is_absolute():
+            if "\x00" in candidate_str or "\\" in candidate_str:
+                return
+            rel_str = cand.relative_to(project_path).as_posix()
+        else:
+            rel_str = candidate_str
+        rel_path = validate_relative_keep_path(rel_str)
+        all_excludes = EXCLUDED_NAMES | CLEAN_RESET_EXTRA_EXCLUDES
+        if any(part in all_excludes for part in rel_path.parts):
+            return
+        overlay_keep_files(project_path, clean_work, [rel_path.as_posix()])
+    except (OSError, ValueError):
+        return
+
+
+def _render_clean_brief(
+    *,
+    state: dict[str, Any],
+    round_dir: Path,
+    clean_work: Path,
+    request_key_prefix: str,
+    negatives: list[dict[str, Any]],
+    stretch_target: str | None,
+) -> str:
+    sections = [
+        "\n".join([
+            "# Clean-Artifact Structural Reset",
+            f"Your clean workspace ({clean_work}) is a fresh incumbent copy stripped of .git, prior sweep scripts, ledgers, workspace memory files, and narrative handovers.",
+            "Do NOT read prior round handovers, logs, or sessions, and do NOT rely on leftover tuning scripts from the main project directory.",
+            "Keep code edits inside clean_work_dir (pass the main Project path to `ka_experiment` as `project` with `cwd` inside clean_work_dir) and clearly report winning changes/paths in `artifact.md` for adoption.",
+        ]),
+        "\n".join([
+            "## Workspace & Identifiers",
+            f"- Project (for `ka_experiment` `project` arg): {state['project']}",
+            f"- Clean workspace (cwd): {clean_work}",
+            f"- Cycle: {state['id']} | Round: {state['round']}/{state['maxRounds']}",
+            f"- Request key prefix: {request_key_prefix}",
+        ]),
+        f"## Goal and Hard Constraints\n{state['goal']}",
+    ]
+    contract_lines = _render_contract_lines(state.get("contract"))
+    if contract_lines:
+        sections.append("\n".join(contract_lines))
+    if stretch_target:
+        sections.append(f"Stretch target (pure quantitative target — zero prescribed method): {stretch_target}")
+    if negatives:
+        neg_lines = [
+            f"- `{item['record_id']}` ({item['title']}; runs={item['run_ids']}): {item['summary']}"
+            for item in negatives
+        ]
+        sections.append("## Known Refuted Mechanisms (Negative Results — do not repeat)\n" + "\n".join(neg_lines))
+    sections.append(
+        "\n".join([
+            "## Outputs",
+            f"- Output directory: {round_dir}",
+            f"- Main artifact (`artifact_path`): {round_dir / 'artifact.md'}",
+        ])
+    )
+    return "\n\n".join(sections) + "\n"
 
 
 def _meta_review_notice(state: dict[str, Any]) -> str | None:
@@ -330,7 +453,9 @@ def _meta_review_notice(state: dict[str, Any]) -> str | None:
     return (
         f"Meta-review notice ({'; '.join(reasons)}): audit whether recent moves are Tier-2 tweaks masking "
         "exploration collapse, whether any failed run left an unacted-on insight or untested Tier-1 structural "
-        "hypothesis, and whether revisiting literature or calibrated stopping beats another local iteration."
+        "hypothesis, and whether triggering clean_reset=true (with an optional pure-numeric stretch_target, zero "
+        "algorithmic prose, so the next Executor runs in a clean incumbent workspace stripped of prior sweep scripts "
+        "and narrative handovers), revisiting literature, or calibrated stopping beats another local iteration."
     )
 
 
@@ -433,17 +558,29 @@ def _render_ledger(state: dict[str, Any]) -> str:
     if not entries:
         lines.extend(["", "No completed rounds yet."])
         return "\n".join(lines) + "\n"
+    def _ledger_row(e: dict[str, Any]) -> str:
+        raw_intent = e.get("intent")
+        if e.get("cleanReset"):
+            intent_val = f"{raw_intent} [clean_reset]" if raw_intent else "[clean_reset]"
+        else:
+            intent_val = raw_intent
+        summary_cell = (
+            f"target={_cell(e['stretchTarget'], 160)}; {_cell(e.get('summary'), 90)}"
+            if e.get("stretchTarget")
+            else _cell(e.get("summary"), 90)
+        )
+        return (
+            f"| {e.get('round', '-')} | {_cell(e.get('direction'), 32)} | {_cell(intent_val, 36)} | "
+            f"{_cell(e.get('decision'), 18)} | {_cell(e.get('scopeStatus'), 20)} | "
+            f"{_cell(e.get('outcome'), 16)} | {_cell(e.get('metric'), 28)} | "
+            f"{'yes' if e.get('incumbent') else '-'} | {_cell(e.get('gitRef'), 12)} | {summary_cell} |"
+        )
+
     lines.extend([
         "",
         "| Round | Direction | Intent | Decision | Scope | Outcome | Metric | Incumbent | Git | Summary |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-        *(
-            f"| {e.get('round', '-')} | {_cell(e.get('direction'), 32)} | {_cell(e.get('intent'), 20)} | "
-            f"{_cell(e.get('decision'), 18)} | {_cell(e.get('scopeStatus'), 20)} | "
-            f"{_cell(e.get('outcome'), 16)} | {_cell(e.get('metric'), 28)} | "
-            f"{'yes' if e.get('incumbent') else '-'} | {_cell(e.get('gitRef'), 12)} | {_cell(e.get('summary'), 90)} |"
-            for e in entries
-        ),
+        *(_ledger_row(e) for e in entries),
     ])
     return "\n".join(lines) + "\n"
 
@@ -669,10 +806,19 @@ def _action_status(project: str, args: dict[str, Any]) -> dict[str, Any]:
     return _ok_view(state, directory, goal=state["goal"], requests=_lookup_requests(project, state.get("requests", [])))
 
 
-def _action_prepare_round(project: str, directory: Path, state: dict[str, Any]) -> dict[str, Any]:
+def _action_prepare_round(
+    project: str,
+    directory: Path,
+    state: dict[str, Any],
+    args: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    req_args = args or {}
     cycle_id = state["id"]
     if state["status"] != "active":
         raise EvidenceError("invalid_state", f"Cycle {cycle_id} is {state['status']}, not active.")
+    clean_reset = bool(req_args.get("clean_reset", False))
+    stretch_target = _normalize_stretch_target(req_args.get("stretch_target"))
+    base_ref = _validate_clean_reset_git_ref(project, state.get("incumbent")) if clean_reset else None
     if _is_exhausted(state):
         state["status"], state["phase"] = "limited", "ready"
         report = _safe_path(directory, "report.md")
@@ -686,6 +832,7 @@ def _action_prepare_round(project: str, directory: Path, state: dict[str, Any]) 
     round_tag = f"{state['round']:04d}"
     round_dir = _safe_path(directory, f"rounds/{round_tag}")
     round_dir.mkdir(parents=True, exist_ok=True)
+    request_key_prefix = f"{cycle_id}-r{round_tag}-"
 
     receipts = _lookup_requests(project, state.get("requests", []))
     git_summary = _git_summary(project)
@@ -701,6 +848,46 @@ def _action_prepare_round(project: str, directory: Path, state: dict[str, Any]) 
     _save_ledger(directory, state)
     negatives = _recall_negative_results(project)
     policy, max_pivots, max_sup = _contract_limits(state)
+
+    extra: dict[str, Any] = {}
+    if clean_reset:
+        project_path = Path(project).resolve()
+        clean_work = _safe_path(directory, f"rounds/{round_tag}/clean-work")
+        try:
+            snap = stage_base_snapshot(
+                project_path,
+                clean_work,
+                base_ref=base_ref,
+                extra_excludes=CLEAN_RESET_EXTRA_EXCLUDES,
+            )
+        except ValueError:
+            if base_ref is None:
+                raise
+            snap = stage_base_snapshot(
+                project_path,
+                clean_work,
+                base_ref=None,
+                extra_excludes=CLEAN_RESET_EXTRA_EXCLUDES,
+            )
+        _overlay_incumbent_candidate(project_path, clean_work, state.get("incumbent"))
+        clean_brief_content = _render_clean_brief(
+            state=state,
+            round_dir=round_dir,
+            clean_work=clean_work,
+            request_key_prefix=request_key_prefix,
+            negatives=negatives,
+            stretch_target=stretch_target,
+        )
+        clean_brief_path = _atomic_write(_safe_path(directory, f"rounds/{round_tag}/clean-brief.md"), clean_brief_content)
+        extra.update({
+            "clean_reset": True,
+            "clean_work_dir": str(clean_work),
+            "clean_brief_path": str(clean_brief_path),
+            "clean_snapshot_method": snap["method"],
+        })
+    if stretch_target:
+        extra["stretch_target"] = stretch_target
+
     obs_sections = [
         f"# Round {round_tag} Reconstructed Observation",
         f"## Goal and Constraints\n{state['goal']}",
@@ -712,6 +899,7 @@ def _action_prepare_round(project: str, directory: Path, state: dict[str, Any]) 
             f"- Direction Guardrails: pivot_policy=`{policy}`, pivots={int(state.get('pivotsUsed', 0))}/{max_pivots}, "
             f"max_supplements_per_direction={max_sup}\n"
             f"- Ledger: `{directory / 'ledger.md'}` | Previous result: `{prev_path_str}`"
+            + (f"\n- Clean reset workspace: `{extra['clean_work_dir']}` | Clean brief: `{extra['clean_brief_path']}`" if clean_reset else "")
         ),
         ledger_md,
     ]
@@ -740,7 +928,8 @@ def _action_prepare_round(project: str, directory: Path, state: dict[str, Any]) 
         work_order_path=str(round_dir / "work-order.md"),
         artifact_path=str(round_dir / "artifact.md"),
         result_path=str(round_dir / "result.md"),
-        request_key_prefix=f"{cycle_id}-r{round_tag}-",
+        request_key_prefix=request_key_prefix,
+        **extra,
     )
 
 
@@ -749,6 +938,8 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
         raise EvidenceError("invalid_state", "Call prepare_round before record_round.")
     if "contract" in args:
         raise EvidenceError("invalid_arguments", "contract is frozen at action=start and cannot be modified later.")
+    clean_reset = bool(args.get("clean_reset", False))
+    stretch_target = _normalize_stretch_target(args.get("stretch_target"))
     round_num = int(state["round"])
     decision = args.get("decision")
     scope_status = args.get("scope_status")
@@ -804,6 +995,13 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
     ):
         if args.get(field):
             lines.append(f"- {label}: `{args[field]}`")
+    if clean_reset:
+        lines.append("- Clean Reset: `true`")
+        clean_work = _safe_path(directory, f"rounds/{round_tag}/clean-work")
+        if clean_work.is_dir():
+            lines.append(f"- Clean-reset workspace: `{clean_work}`")
+    if stretch_target:
+        lines.append(f"- Stretch Target: `{stretch_target}`")
     lines.extend(_format_receipt_lines("Tracked Managed Runs", receipts))
     result_rel = f"rounds/{round_tag}/result.md"
     result_path = _atomic_write(_safe_path(directory, result_rel), "\n".join(lines).rstrip() + "\n")
@@ -825,6 +1023,10 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
         entry["decision"] = decision
     if scope_status:
         entry["scopeStatus"] = scope_status
+    if clean_reset:
+        entry["cleanReset"] = True
+    if stretch_target:
+        entry["stretchTarget"] = stretch_target
     ledger.append(entry)
     state["ledger"] = ledger
     state["pivotsUsed"], state["supplementsByDirection"] = _recompute_direction_counts(ledger)
@@ -930,6 +1132,11 @@ def call_research_cycle(args: dict[str, Any]) -> dict[str, Any]:
 
     project, action = args["project"], args["action"]
     try:
+        if action not in {"prepare_round", "record_round"} and ("clean_reset" in args or "stretch_target" in args):
+            raise EvidenceError(
+                "invalid_arguments",
+                "clean_reset and stretch_target are only supported for prepare_round and record_round.",
+            )
         if action == "start":
             return _action_start(project, args)
         if action == "status":
@@ -939,7 +1146,7 @@ def call_research_cycle(args: dict[str, Any]) -> dict[str, Any]:
             raise EvidenceError("invalid_arguments", f"action={action} requires cycle_id.")
         directory, state = _load_cycle(project, cycle_id)
         if action == "prepare_round":
-            return _action_prepare_round(project, directory, state)
+            return _action_prepare_round(project, directory, state, args)
         if action == "record_round":
             return _action_record_round(project, directory, state, args)
         if action == "pause":

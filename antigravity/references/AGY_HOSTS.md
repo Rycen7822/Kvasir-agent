@@ -9,8 +9,8 @@ Delphi supplies discussion/research state, policies, templates, and durable file
 | Call Delphi ledger (`[DELPHI]`) | `call_mcp_tool(ServerName="kvasir-agent_core", ToolName="ka_delphi", Arguments=...)` |
 | Define custom worker role (optional) | `define_subagent(Name=..., Description=..., SystemPrompt=..., EnableWriteTools=..., EnableMCPTools=...)` |
 | Launch a worker (`[AGY]`) | `invoke_subagent(TypeName="self" \| "research" \| <custom>, Role=..., Prompt=..., Model="inherit")` |
-| Launch Gestalt-Work `mode="hard"` fleet | `run_workflow(ScriptPath=opened["workflow_script_path"], Args=opened["workflow_args"], WaitMsBeforeAsync=0)` *(top-level conversation only)* |
-| Bind `host_agent_id` | Store the `conversationId` returned by `invoke_subagent` (or deterministic `wf:...` handles inside `hard` workflows) |
+| Launch Gestalt-Work `mode="hard"` or `mode="relay_climb"` fleet | `run_workflow(ScriptPath=opened["workflow_script_path"], Args=opened["workflow_args"], WaitMsBeforeAsync=0)` *(top-level conversation only)* |
+| Bind `host_agent_id` | Store the `conversationId` returned by `invoke_subagent` (or deterministic `wf:...` handles inside `hard`/`relay_climb` workflows) |
 | Serial follow-up or targeted message | `send_message(Recipient=<conversationId>, Message=...)` |
 | Wait for workers | Stop calling tools and let Antigravity reactive wakeup deliver subagent or workflow completions (**never poll in a loop**) |
 | List or cancel workers | `manage_subagents(Action="list" \| "kill", ConversationIds=[...])` |
@@ -37,23 +37,31 @@ Delphi supplies discussion/research state, policies, templates, and durable file
 5. `[FILE]` On write failure, save the worker's full reply to `file_path` via `write_file`.
 6. `[DELPHI]` Collect `receipt_paths` after observed completion.
 
-## 4. Gestalt-Work `mode="hard"` Hands-Off Fleet Protocol (AGY)
+## 4. Gestalt-Work `mode="hard"` & `mode="relay_climb"` Hands-Off Fleet Protocol (AGY)
 
-Use `mode="hard"` (`2..8` slots, default `4`, zero LLM parent) for larger verifiable coding, reproduction, or engineering builds instead of parent-integrated `async_collaboration` (`2` or `4` workers). For weak-verification or subjective open tasks, enable `"reviewer_on_landing": true` or use `ponder_forge`.
+Use `mode="hard"` (`2..8` slots, default `4`, zero LLM parent) for larger verifiable coding, reproduction, or engineering builds, or `mode="relay_climb"` (`1..8` slots, default `4`, zero LLM parent, zero peer chat) for scalar objective numeric optimization / autoresearch climbs (instead of parent-integrated `async_collaboration`). For weak-verification or subjective open tasks, enable `"reviewer_on_landing": true` in `hard` or use `ponder_forge`.
 
-1. **Open**: Call `ka_delphi(project=..., workflow="gestalt_work", action="open", mode="hard", goal=..., request_id=..., input_path=...)` (optional config: `worker_count`, `max_total_workers`, `stagger_seconds`, `quick_retire_seconds`, `workspace_mode`, `verify_cmd`, `reviewer_on_landing`).
-2. **Top-level launch requirement**: Call `run_workflow(ScriptPath=opened["workflow_script_path"], Args=opened["workflow_args"], WaitMsBeforeAsync=0)` **strictly from the top-level host conversation** — Antigravity rejects `agent(type_name="self")` when `run_workflow` is invoked from inside a swarm worker. Immediately end your turn so the main chat stays free.
+1. **Open**:
+   - **`hard`**: Call `ka_delphi(project=..., workflow="gestalt_work", action="open", mode="hard", goal=..., request_id=..., input_path=...)` (optional config: `worker_count`, `max_total_workers`, `stagger_seconds`, `quick_retire_seconds`, `workspace_mode`, `verify_cmd`, `reviewer_on_landing`, `referee_enabled`, `referee_interval_seconds`, `plateau_threshold`, `worker_home_isolation`).
+   - **`relay_climb`**: Call `ka_delphi(..., action="open", mode="relay_climb", goal=..., request_id=..., input_path=...)` (required: `keep_files`, `eval_cmd`, `direction`; optional: `unit`, `worker_count`, `max_total_workers`, `swarm_mode`, `hint_first_leg`, `targets`, `eval_timeout_seconds`, `nelson_taper`, `taper_after_waves`, `taper_width`, `diversity_top_m`, `stagger_seconds`, `referee_enabled`, `referee_interval_seconds`, `plateau_threshold`). Deterministically stages `base/` and verifies the baseline score.
+2. **Top-level launch requirement**: For both `hard` and `relay_climb`, call `run_workflow(ScriptPath=opened["workflow_script_path"], Args=opened["workflow_args"], WaitMsBeforeAsync=0)` **strictly from the top-level host conversation** — Antigravity rejects `agent(type_name="self")` when `run_workflow` is invoked from inside a swarm worker. Immediately end your turn so the main chat stays free.
 3. **Live main-session controls while the fleet runs**:
-   - **Check progress**: `ka_delphi(action="status", run_id=...)` (returns `phase`, `generation_stats`, `open_suggestions`, `stale_claims`, `git_progress`) + `delphi/cli.py ... gestalt-work git-status`
-   - **Steer / inject directive**: `ka_delphi(action="update", ...)` with `op="directive"` (`priority`: `normal` | `urgent`; surfaced automatically in every worker's piggyback `alerts`)
-   - **Trigger graceful landing**: `ka_delphi(action="update", ...)` with `op="set_phase"`, `phase="landing"` (stops spawning new generations so in-flight slices finish and merge)
-   - **Emergency stop**: `ka_delphi(action="update", ...)` with `op="set_phase"`, `phase="stopping"`
-4. **Isolation, evidence & convergence**: The background deterministic workflow (`hard_workflow.wf` / `hard_workflow.py`) spawns each generation with `workspace="inherit"` inside its own isolated clone (`.work/gestalt-work/<run_id>/worktrees/<agent_id>`) created via `gestalt-work worktree create` and cleaned up on exit (archiving uncommitted diffs to `archives/<agent_id>.patch`). Workers obey `hard-policy.md`, deterministic placeholder-evidence gating (`SUGGESTION`, `done`, `BLOCKED` vs `FAIL`), locked fast-forward `gestalt-work merge`, and clean `retire` before slot refill (with quick-retire auto-shrinking and `release_abandoned` orphan recovery). When all slots finish, the workflow writes `hard_final.md` and wakes the main conversation.
-5. **Pi parity**: Pi runs the exact same SQLite ledger, deterministic verifier, `git_integration.py`, `cli.py`, and `hard-policy.md`, substituting `subagent-pi` (`pi_spawn_agent` + `pi_wait_agent_background`) for AGY's `run_workflow`.
+   - **Check progress**: `ka_delphi(action="status", run_id=...)` (`git_progress` in `hard`, `relay_progress` in `relay_climb`) + `delphi/cli.py ... gestalt-work git-status` (`hard`) or `relay-status` (`relay_climb`)
+   - **Steer / inject directive**: `ka_delphi(action="update", ...)` with `op="directive"` (`priority`: `normal` | `urgent`; surfaced automatically in worker `alerts` or next-leg prompts)
+   - **Trigger graceful landing**: `ka_delphi(action="update", ...)` with `op="set_phase"`, `phase="landing"` (stops spawning new generations/legs so in-flight work finishes cleanly)
+   - **Pause / Emergency stop**: `ka_delphi(action="update", ...)` with `op="set_phase"`, `phase="paused"` | `"stopping"`
+4. **Isolation, plateau referee & convergence**:
+   - **`hard`** (`hard_workflow.wf` / `hard_workflow.py`): Spawns each generation with `workspace="inherit"` inside its own isolated clone (`.work/gestalt-work/<run_id>/worktrees/<agent_id>`) plus disposable ephemeral home/TMPDIR (`worker_home_isolation=true`, OAuth `refreshToken` stripped, `0444` credentials, memory excluded). A concurrent budget-redacted Two-Gate plateau referee (`referee.py`, `decision=="RESET"` AND `plateau_score >= plateau_threshold`, with mechanical stall headroom) cleanly resets stuck generations, releases abandoned claims, and archives dirty diffs (`archives/<agent_id>.patch`). Writes `hard_final.md` on convergence.
+   - **`relay_climb`** (`relay_workflow.wf` / `relay_workflow.py`): Stages each leg into ephemeral `.work/gestalt-work/<run_id>/relay/legs/<agent_id>/{work,home}` with code-only batons (zero peer chat / narrative handovers). Workers run host-isolated `relay-eval` (clean base + `keep_files` overlay) with immediate mid-leg global promotion to `relay/best/`, stateless multi-tier numeric stretch targets, Top-M structural diversity pool during plastic waves, Nelson Tapering, and the Two-Gate plateau referee. `relay-harvest` wipes leg sandboxes completely; writes `relay_final.md` with safe manual copy-back `cp` commands without touching `<project>`.
+5. **Pi parity**: Pi runs the exact same SQLite ledger, verifier, `git_integration.py`, `relay_eval.py`, `cli.py`, `hard-policy.md`, and `relay-policy.md`, substituting `subagent-pi` (`pi_spawn_agent` + `pi_wait_agent_background`) for AGY's `run_workflow`.
 
-## 5. CLI Fallback and Maintenance
+## 5. `ka_research_cycle` Clean-Artifact Reset (`clean_reset`)
 
-When `ka_delphi` is unavailable (for example, inside a worker running shell commands directly) or when running Gestalt-Work local Git operations, use the upstream Kvasir CLI with the explicit project state directory:
+During bounded sequential cycles (`ka_research_cycle` on `kvasir-agent_core`), when `stagnation_warning` or `meta_review_notice` flags exploration collapse, call `prepare_round(cycle_id=..., clean_reset=True, stretch_target=...)` (optional pure-numeric `stretch_target <= 160` chars, zero algorithmic prose). It stages a clean incumbent snapshot at `rounds/NNNN/clean-work` stripped of `.git`, sweep scripts, logs, and workspace context dirs, and writes a stripped `rounds/NNNN/clean-brief.md` omitting prior narrative handovers while preserving compact `negative_result` tombstones. Launch `[EXEC]` strictly inside the returned `clean_work_dir` using `clean_brief_path`, and mirror `clean_reset=True` / `stretch_target` on `record_round`.
+
+## 6. CLI Fallback and Maintenance
+
+When `ka_delphi` is unavailable (for example, inside a worker running shell commands directly) or when running Gestalt-Work Git or Relay-Climb operations, use the upstream Kvasir CLI with the explicit project state directory:
 
 ```bash
 python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi idea-spark call OPERATION --json-file payload.json
@@ -63,6 +71,10 @@ python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvas
 python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work git-status --project /absolute/project --run-id RUN_ID
 python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work worktree create --project /absolute/project --run-id RUN_ID --agent-id s1-g1
 python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work worktree cleanup --project /absolute/project --run-id RUN_ID --agent-id s1-g1
+python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work relay-eval --project /absolute/project --run-id RUN_ID --agent-id s1-g1
+python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work relay-status --project /absolute/project --run-id RUN_ID
+python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work relay-stage --project /absolute/project --run-id RUN_ID --agent-id s1-g1
+python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work relay-harvest --project /absolute/project --run-id RUN_ID --agent-id s1-g1
 python3 {{KVASIR_SOURCE_ROOT}}/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi call --json-file full-tool-arguments.json
 ```
 

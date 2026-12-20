@@ -41,12 +41,14 @@ Autonomous, short-lived peer workers collaborate through the shared SQLite board
   4. If `merge` returns `needs_rebase: true`: run `git fetch origin && git rebase origin/gestalt/<run_id>` inside `repo_dir`, resolve any conflicts, re-run verification tests, and call `merge` again.
   5. Pass the merged `commit` SHA as `merge_commit` when calling `op="done"`.
 - **`files` mode**: Write deliverables strictly inside your assigned private `workspace` and snapshot only stable, finished files via `paths` in `op="note"` / `op="done"`.
+- **Per-generation ephemeral home**: When home isolation is enabled, your generation runs with a disposable `TMPDIR` / `CLAUDE_CONFIG_DIR` / `NANOCODE_HOME` wiped on exit — do not rely on host-global memory or scratch files outside `repo_dir` and your assigned `scratch`.
 
 ## 5. Honest Completion & Retirement Protocol
 
 - Known unfinished behavior in your claimed task remains your responsibility; **publishing a limitation does NOT complete a claimed task**.
 - **NEVER call `op="retire"` while still holding a `claimed` task** (rejected by the store). Close every claim via `op="done"` (with concrete evidence) or release it via `op="release"` with its exact `claim_version`.
 - Call `op="retire"` with `outcome` in `completed_slice | no_work | blocked | handoff` and a concise `summary` (use `no_work` only when no ready tasks and no open suggestions remain).
+- **Automatic plateau reset**: Long-running stalled generations may be reset automatically by the Two-Gate plateau referee (`release_abandoned` frees orphaned claims and uncommitted `git` worktree diffs are archived) so the next generation resumes with clean context.
 - Write a brief contribution note to your assigned `file_path` when useful for archival, then return the host's structured completion output (on AGY, call `finish` matching the required JSON schema).
 
 ## 6. Heavy-Input & File Hygiene

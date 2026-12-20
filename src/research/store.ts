@@ -40,6 +40,8 @@ export interface CycleLedgerEntry {
   intent?: string;
   decision?: CycleDecision;
   scopeStatus?: CycleScopeStatus;
+  cleanReset?: boolean;
+  stretchTarget?: string;
   outcome: string;
   summary: string;
   metric?: string;
@@ -223,11 +225,11 @@ export function stagnationNotice(ledger: CycleLedgerEntry[] | undefined): string
     else sameOpen = false;
   }
   if (sameDirStreak >= 2) {
-    return `Stagnation notice: ${sameDirStreak} consecutive rounds stayed in direction "${lastDir}" without updating the incumbent; prefer a discriminating experiment, structural pivot, or calibrated stopping.`;
+    return `Stagnation notice: ${sameDirStreak} consecutive rounds stayed in direction "${lastDir}" without updating the incumbent; prefer a discriminating experiment, structural pivot, clean-artifact reset (clean_reset: true with an optional pure-numeric stretch_target, zero algorithmic prose, so the next Executor runs in a clean incumbent workspace stripped of prior sweep scripts and narrative handovers), or calibrated stopping.`;
   }
   if (unimprovedStreak >= 2) {
     const label = lastDir || "unspecified";
-    return `Stagnation notice: ${unimprovedStreak} consecutive rounds made no original-target incumbent progress (latest direction "${label}", without a counted pivot); avoid relabeling or scope narrowing — run a decisive comparison, pivot within budget, or stop honestly.`;
+    return `Stagnation notice: ${unimprovedStreak} consecutive rounds made no original-target incumbent progress (latest direction "${label}", without a counted pivot); avoid relabeling or scope narrowing — run a decisive comparison, pivot within budget, trigger clean_reset: true (with an optional pure-numeric stretch_target, zero algorithmic prose, so the next Executor runs in a clean incumbent workspace stripped of prior sweep scripts and narrative handovers), or stop honestly.`;
   }
   return "";
 }
@@ -265,7 +267,7 @@ export function metaReviewNotice(state: CycleState): string {
     reasons.push(`budget >=50% used (${budgetHits.join(", ")})`);
   }
   if (!reasons.length) return "";
-  return `Meta-review notice (${reasons.join("; ")}): audit whether recent moves are Tier-2 tweaks masking exploration collapse, whether any failed run left an unacted-on insight or untested Tier-1 structural hypothesis, and whether revisiting literature or calibrated stopping beats another local iteration.`;
+  return `Meta-review notice (${reasons.join("; ")}): audit whether recent moves are Tier-2 tweaks masking exploration collapse, whether any failed run left an unacted-on insight or untested Tier-1 structural hypothesis, and whether triggering clean_reset: true (with an optional pure-numeric stretch_target, zero algorithmic prose, so the next Executor runs in a clean incumbent workspace stripped of prior sweep scripts and narrative handovers), revisiting literature, or calibrated stopping beats another local iteration.`;
 }
 
 function cell(value: string | undefined, max = 90): string {
@@ -314,9 +316,15 @@ export function renderLedger(state: CycleState): string {
     "",
     "| Round | Direction | Intent | Decision | Scope | Outcome | Metric | Incumbent | Git | Summary |",
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-    ...entries.map(e =>
-      `| ${e.round} | ${cell(e.direction, 32)} | ${cell(e.intent, 20)} | ${cell(e.decision, 18)} | ${cell(e.scopeStatus, 20)} | ${cell(e.outcome, 16)} | ${cell(e.metric, 28)} | ${e.incumbent ? "yes" : "-"} | ${cell(e.gitRef, 12)} | ${cell(e.summary, 90)} |`
-    ),
+    ...entries.map(e => {
+      const intentCell = e.cleanReset
+        ? (e.intent ? `${e.intent} [clean_reset]` : "[clean_reset]")
+        : e.intent;
+      const summaryCell = e.stretchTarget
+        ? `target=${cell(e.stretchTarget, 160)}; ${cell(e.summary, 90)}`
+        : cell(e.summary, 90);
+      return `| ${e.round} | ${cell(e.direction, 32)} | ${cell(intentCell, 36)} | ${cell(e.decision, 18)} | ${cell(e.scopeStatus, 20)} | ${cell(e.outcome, 16)} | ${cell(e.metric, 28)} | ${e.incumbent ? "yes" : "-"} | ${cell(e.gitRef, 12)} | ${summaryCell} |`;
+    }),
   );
   return lines.join("\n") + "\n";
 }

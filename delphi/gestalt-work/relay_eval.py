@@ -1,0 +1,832 @@
+"""Host-isolated clean-overlay evaluation, mid-leg promotion, and leg staging for relay_climb."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+from typing import Any
+import uuid
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from kvasir_agent.services.clean_overlay import (  # noqa: E402
+    copy_clean_tree,
+    force_rmtree,
+    hash_keep_files,
+    overlay_keep_files,
+    stage_base_snapshot,
+    validate_relative_keep_path,
+    verify_regular_keep_files,
+)
+from .isolation import cleanup_isolated_home, stage_isolated_agent_home  # noqa: E402
+from .relay_engine import MIN_ABSOLUTE_SCORE_DELTA, is_better  # noqa: E402
+from .store import GestaltStore  # noqa: E402
+
+
+__all__ = [
+    "MIN_ABSOLUTE_SCORE_DELTA",
+    "is_better",
+    "parse_score",
+    "evaluate_clean_overlay",
+    "init_relay_run",
+    "stage_relay_leg",
+    "evaluate_relay_candidate",
+    "harvest_and_cleanup_relay_leg",
+    "relay_progress_summary",
+]
+
+_OUTPUT_TAIL_CHARS_MAX: int = 1_200
+_KILL_GRACE_SECONDS: float = 1.5
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
+_SLOT_AGENT_RE = re.compile(r"^s(\d+)-g(\d+)$")
+_STRIPPED_GIT_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_SUPER_PREFIX",
+)
+_TAGGED_PREFIXES: tuple[str, ...] = (
+    "kvasir_score=",
+    "kvasir_score:",
+    "nanoclimb_score=",
+    "nanoclimb_score:",
+    "nc_climb_score=",
+    "nc_climb_score:",
+    "nc_research_score=",
+    "nc_research_score:",
+    "score=",
+    "score:",
+)
+
+
+def _validate_identifier(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _IDENTIFIER_RE.fullmatch(value):
+        raise ValueError(f"{label} must match [A-Za-z0-9_][A-Za-z0-9_-]{{0,63}}")
+    return value
+
+
+def _resolve_project(project: str | Path) -> Path:
+    path = Path(project).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"Project directory does not exist: {project}")
+    return path
+
+
+def _make_store(project: Path, state_dir: str | Path | None = None) -> GestaltStore:
+    store = GestaltStore(str(project))
+    if state_dir is not None:
+        store.root = Path(state_dir).expanduser().resolve() / "gestalt-work"
+        store.db_path = store.root / "state.sqlite3"
+    return store
+
+
+def _relay_root(project_path: Path, run_id: str) -> Path:
+    _validate_identifier(run_id, "run_id")
+    work_root = project_path / ".work" / "gestalt-work"
+    candidate = work_root / run_id / "relay"
+    if not candidate.resolve().is_relative_to(work_root.resolve()):
+        raise ValueError("Invalid run_id path")
+    return candidate
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(line)
+
+
+@contextmanager
+def _file_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _parse_finite_float(token: str) -> float | None:
+    try:
+        val = float(token.strip())
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _parse_tagged_score(line: str) -> float | None:
+    lower = line.lower()
+    for prefix in _TAGGED_PREFIXES:
+        search_end = len(lower)
+        while True:
+            idx = lower.rfind(prefix, 0, search_end)
+            if idx == -1:
+                break
+            # Avoid matching compound keys like `baseline_score=` for bare `score=`/`score:`.
+            if prefix in {"score=", "score:"} and idx > 0:
+                prev_ch = lower[idx - 1]
+                if prev_ch.isalnum() or prev_ch == "_":
+                    search_end = idx
+                    continue
+            after = line[idx + len(prefix) :].strip()
+            token = after.split()[0] if after.split() else after
+            cleaned = token.rstrip(",;")
+            val = _parse_finite_float(cleaned)
+            if val is not None:
+                return val
+            search_end = idx
+    return None
+
+
+def _parse_json_score(line: str) -> float | None:
+    if not line.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict) or "score" not in parsed:
+        return None
+    raw = parsed["score"]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) else None
+
+
+def parse_score(stdout: str) -> float | None:
+    """Parse finite numeric score from evaluator stdout (matching nanoclimb/src/eval.rs)."""
+    if not isinstance(stdout, str) or not stdout.strip():
+        return None
+    lines = [raw.strip() for raw in stdout.splitlines()]
+    non_empty = [line for line in lines if line]
+    if not non_empty:
+        return None
+    for line in reversed(non_empty):
+        tagged = _parse_tagged_score(line)
+        if tagged is not None:
+            return tagged
+        js = _parse_json_score(line)
+        if js is not None:
+            return js
+    return _parse_finite_float(non_empty[-1])
+
+
+def _combine_output_tail(stdout: str, stderr: str) -> str:
+    s_out = (stdout or "").strip()
+    s_err = (stderr or "").strip()
+    if s_out and s_err:
+        combined = f"{s_err}\n{s_out}"
+    else:
+        combined = s_out or s_err
+    if len(combined) <= _OUTPUT_TAIL_CHARS_MAX:
+        return combined
+    return combined[-_OUTPUT_TAIL_CHARS_MAX:]
+
+
+def _reap_process_group(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        return proc.communicate(timeout=_KILL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return proc.communicate()
+
+
+def evaluate_clean_overlay(
+    base_dir: Path | str,
+    candidate_source: Path | str,
+    keep_files: list[str],
+    eval_cmd: str,
+    scratch_parent: Path | str,
+    timeout_seconds: int,
+) -> dict[str, Any]:
+    """Evaluate `candidate_source`'s `keep_files` overlaid onto a fresh throwaway copy of `base_dir`."""
+    if not keep_files:
+        raise ValueError("keep_files must not be empty")
+    if isinstance(timeout_seconds, bool) or int(timeout_seconds) < 1:
+        raise ValueError("timeout_seconds must be >= 1")
+    timeout_val = int(timeout_seconds)
+
+    base_path = Path(base_dir).expanduser().resolve()
+    cand_path = Path(candidate_source).expanduser().resolve()
+    scratch_path = Path(scratch_parent).expanduser().resolve()
+    scratch_path.mkdir(parents=True, exist_ok=True)
+
+    tag = f"{os.getpid()}-{uuid.uuid4().hex[:10]}"
+    verify_dir = scratch_path / f"verify-{tag}"
+    eval_tmp_dir = scratch_path / f"eval-tmp-{tag}"
+
+    try:
+        force_rmtree(verify_dir)
+        force_rmtree(eval_tmp_dir)
+        eval_tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        copy_clean_tree(base_path, verify_dir)
+        overlay_keep_files(cand_path, verify_dir, keep_files)
+        keep_hash = hash_keep_files(verify_dir, keep_files)
+
+        verify_resolved = verify_dir.resolve()
+        tmp_resolved = eval_tmp_dir.resolve()
+        env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV}
+        env["KVASIR_RELAY_VERIFY"] = "1"
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_CEILING_DIRECTORIES"] = f"{verify_resolved}{os.pathsep}{verify_resolved.parent}"
+        env["TMPDIR"] = str(tmp_resolved)
+        env["TMP"] = str(tmp_resolved)
+        env["TEMP"] = str(tmp_resolved)
+
+        started = time.monotonic()
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", eval_cmd],
+            cwd=str(verify_resolved),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            out_bytes, err_bytes = proc.communicate(timeout=timeout_val)
+        except subprocess.TimeoutExpired:
+            out_bytes, err_bytes = _reap_process_group(proc)
+            tail = _combine_output_tail(
+                out_bytes.decode("utf-8", errors="replace"),
+                err_bytes.decode("utf-8", errors="replace"),
+            )
+            raise RuntimeError(f"Evaluator timed out after {timeout_val}s\n{tail}".strip())
+
+        duration_ms = int(round((time.monotonic() - started) * 1000.0))
+        stdout = out_bytes.decode("utf-8", errors="replace")
+        stderr = err_bytes.decode("utf-8", errors="replace")
+        tail = _combine_output_tail(stdout, stderr)
+
+        if proc.returncode != 0:
+            raise RuntimeError(f"Evaluator failed (exit {proc.returncode})\n{tail}".strip())
+
+        score = parse_score(stdout)
+        if score is None:
+            raise RuntimeError(
+                f"Evaluator exited 0 but printed no finite numeric score\n{tail}".strip()
+            )
+
+        return {
+            "score": float(score),
+            "duration_ms": duration_ms,
+            "output_tail": tail,
+            "keep_hash": keep_hash,
+        }
+    finally:
+        force_rmtree(verify_dir)
+        force_rmtree(eval_tmp_dir)
+
+
+def init_relay_run(project: str | Path, run_id: str, config: dict[str, Any]) -> dict[str, Any]:
+    """Bootstrap immutable clean `base/`, verify baseline score, and seed `best/` & `candidates/`."""
+    project_path = _resolve_project(project)
+    _validate_identifier(run_id, "run_id")
+    keep_files = verify_regular_keep_files(project_path, list(config["keep_files"]))
+    eval_cmd = str(config["eval_cmd"])
+    timeout_seconds = int(config.get("eval_timeout_seconds", 300))
+
+    relay_dir = _relay_root(project_path, run_id)
+    base_dir = relay_dir / "base"
+    best_dir = relay_dir / "best"
+    candidates_dir = relay_dir / "candidates"
+    scratch_dir = relay_dir / "scratch"
+    host_legs_dir = relay_dir / "host-legs"
+    legs_dir = relay_dir / "legs"
+
+    try:
+        for directory in (relay_dir, best_dir, candidates_dir, scratch_dir, host_legs_dir, legs_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        snap_info = stage_base_snapshot(project_path, base_dir)
+        verify_regular_keep_files(base_dir, keep_files)
+        eval_res = evaluate_clean_overlay(
+            base_dir,
+            base_dir,
+            keep_files,
+            eval_cmd,
+            scratch_dir,
+            timeout_seconds,
+        )
+        baseline_hash = str(eval_res["keep_hash"])
+        overlay_keep_files(base_dir, best_dir, keep_files)
+        cand_dir = candidates_dir / baseline_hash
+        cand_dir.mkdir(parents=True, exist_ok=True)
+        overlay_keep_files(base_dir, cand_dir, keep_files)
+    except BaseException:
+        force_rmtree(relay_dir)
+        raise
+
+    return {
+        "baseline_score": float(eval_res["score"]),
+        "baseline_hash": baseline_hash,
+        "best_dir": str(best_dir),
+        "relay_dir": str(relay_dir),
+        "base_dir": str(base_dir),
+        "snapshot_method": str(snap_info["method"]),
+    }
+
+
+def _load_relay_run_config(
+    project_path: Path,
+    run_id: str,
+    *,
+    state_dir: str | Path | None = None,
+) -> tuple[GestaltStore, dict[str, Any], dict[str, Any]]:
+    store = _make_store(project_path, state_dir=state_dir)
+    run = store.run(run_id)
+    if run.get("mode") != "relay_climb":
+        raise ValueError(f"Run {run_id} is mode={run.get('mode')!r}; expected mode='relay_climb'")
+    config = json.loads(run.get("config_json") or "{}")
+    if not isinstance(config, dict):
+        raise ValueError(f"Corrupt config_json for run {run_id}")
+    return store, run, config
+
+
+def stage_relay_leg(
+    project: str | Path,
+    run_id: str,
+    agent_id: str,
+    keep_files: list[str] | None = None,
+    seed_dir: str | Path | None = None,
+    *,
+    seed_score: float | None = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Wipe and stage a clean ephemeral worker sandbox (`legs/<agent_id>/{work,home}`) + host leg dir."""
+    project_path = _resolve_project(project)
+    _validate_identifier(run_id, "run_id")
+    _validate_identifier(agent_id, "agent_id")
+
+    store: GestaltStore | None = None
+    config: dict[str, Any] = {}
+    if keep_files is None or seed_dir is None or seed_score is None:
+        store, _run, config = _load_relay_run_config(project_path, run_id, state_dir=state_dir)
+    else:
+        try:
+            store, _run, config = _load_relay_run_config(project_path, run_id, state_dir=state_dir)
+        except ValueError:
+            store = None
+
+    relay_dir = Path(config.get("relay_dir") or _relay_root(project_path, run_id))
+    base_dir = Path(config.get("base_dir") or (relay_dir / "base"))
+    if not base_dir.is_dir():
+        raise ValueError(f"Relay base snapshot does not exist: {base_dir}")
+
+    eff_keep = list(keep_files) if keep_files is not None else list(config.get("keep_files") or [])
+    if not eff_keep:
+        raise ValueError("keep_files must not be empty")
+
+    eff_seed = Path(seed_dir).expanduser().resolve() if seed_dir is not None else Path(config.get("best_dir") or (relay_dir / "best")).resolve()
+    if not eff_seed.is_dir():
+        raise ValueError(f"Seed directory does not exist: {eff_seed}")
+
+    leg_root = relay_dir / "legs" / agent_id
+    work_dir = leg_root / "work"
+    home_root = leg_root / "home"
+    host_leg_dir = relay_dir / "host-legs" / agent_id
+
+    force_rmtree(leg_root)
+    host_leg_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any stale per-leg checkpoint if an agent_id is ever re-staged.
+    force_rmtree(host_leg_dir / "best_candidate")
+    (host_leg_dir / "best_score.json").unlink(missing_ok=True)
+
+    with _file_lock(relay_dir / "relay.lock"):
+        copy_clean_tree(base_dir, work_dir)
+        overlay_keep_files(eff_seed, work_dir, eff_keep)
+        seed_hash = hash_keep_files(work_dir, eff_keep)
+
+    isolated = stage_isolated_agent_home(home_root)
+    eff_seed_score = seed_score
+    if eff_seed_score is None:
+        eff_seed_score = config.get("incumbent_score", config.get("baseline_score"))
+
+    _atomic_write_json(
+        host_leg_dir / "leg_meta.json",
+        {
+            "agent_id": agent_id,
+            "started_ns": time.time_ns(),
+            "seed_hash": seed_hash,
+            "seed_score": float(eff_seed_score) if eff_seed_score is not None else None,
+            "seed_dir": str(eff_seed),
+        },
+    )
+
+    if store is not None:
+        try:
+            store.update_worker_metadata(
+                run_id,
+                agent_id,
+                {
+                    "seed_hash": seed_hash,
+                    "seed_score": float(eff_seed_score) if eff_seed_score is not None else None,
+                    "seed_dir": str(eff_seed),
+                },
+            )
+        except ValueError:
+            pass
+
+    return {
+        "work_dir": str(work_dir),
+        "leg_root": str(leg_root),
+        "host_leg_dir": str(host_leg_dir),
+        "home_root": str(home_root),
+        "tmp_dir": str(isolated.tmp_dir),
+        "claude_config_dir": str(isolated.claude_config_dir),
+        "nanocode_home": str(isolated.nanocode_home),
+        "seed_hash": seed_hash,
+    }
+
+
+def _stage_candidate_override(
+    candidate_path: Path,
+    work_dir: Path,
+    scratch_dir: Path,
+    keep_files: list[str],
+) -> Path:
+    resolved = candidate_path if candidate_path.is_absolute() else (work_dir / candidate_path)
+    if not resolved.exists() and not candidate_path.is_absolute():
+        resolved = Path.cwd() / candidate_path
+    resolved = resolved.expanduser().resolve()
+    if not resolved.exists():
+        raise ValueError(f"Candidate path does not exist: {candidate_path}")
+
+    stage_dir = scratch_dir / f"cand-override-{os.getpid()}-{uuid.uuid4().hex[:10]}"
+    force_rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if resolved.is_dir():
+            overlay_keep_files(resolved, stage_dir, keep_files)
+            return stage_dir
+        if not resolved.is_file():
+            raise ValueError(f"Candidate path must be a regular file or directory: {resolved}")
+        if len(keep_files) == 1:
+            rel = validate_relative_keep_path(keep_files[0])
+            dst = stage_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(resolved.read_bytes())
+            return stage_dir
+        overlay_keep_files(work_dir, stage_dir, keep_files)
+        matches = [
+            validate_relative_keep_path(k)
+            for k in keep_files
+            if validate_relative_keep_path(k).name == resolved.name
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"Multi-file submission ({', '.join(keep_files)}) requires a candidate directory "
+                f"or a file uniquely matching one keep basename; got {resolved.name!r}"
+            )
+        dst = stage_dir / matches[0]
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(resolved.read_bytes())
+        return stage_dir
+    except BaseException:
+        force_rmtree(stage_dir)
+        raise
+
+
+def _slot_and_wave(agent_id: str, worker: dict[str, Any]) -> tuple[int, int]:
+    ordinal = worker.get("ordinal")
+    generation = worker.get("generation")
+    if isinstance(ordinal, int) and ordinal >= 1 and isinstance(generation, int) and generation >= 1:
+        return ordinal, generation
+    match = _SLOT_AGENT_RE.fullmatch(agent_id)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    return 1, 1
+
+
+def _read_json_file(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def evaluate_relay_candidate(
+    project: str | Path,
+    run_id: str,
+    agent_id: str,
+    *,
+    candidate_path: str | Path | None = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate a worker candidate in a clean host overlay, checkpoint leg best, and promote global breakthroughs."""
+    project_path = _resolve_project(project)
+    _validate_identifier(run_id, "run_id")
+    _validate_identifier(agent_id, "agent_id")
+
+    store, _run, config = _load_relay_run_config(project_path, run_id, state_dir=state_dir)
+    worker = store.worker(run_id, agent_id)
+    slot_idx, wave = _slot_and_wave(agent_id, worker)
+
+    keep_files = list(config["keep_files"])
+    eval_cmd = str(config["eval_cmd"])
+    direction = str(config["direction"])
+    timeout_seconds = int(config.get("eval_timeout_seconds", 300))
+    diversity_top_m = int(config.get("diversity_top_m", 2))
+
+    relay_dir = Path(config.get("relay_dir") or _relay_root(project_path, run_id))
+    base_dir = Path(config.get("base_dir") or (relay_dir / "base"))
+    best_dir = Path(config.get("best_dir") or (relay_dir / "best"))
+    work_dir = relay_dir / "legs" / agent_id / "work"
+    host_leg_dir = relay_dir / "host-legs" / agent_id
+    verify_scratch = host_leg_dir / "verify_tmp"
+    host_leg_dir.mkdir(parents=True, exist_ok=True)
+    verify_scratch.mkdir(parents=True, exist_ok=True)
+
+    temp_override_dir: Path | None = None
+    try:
+        if candidate_path is not None:
+            temp_override_dir = _stage_candidate_override(
+                Path(candidate_path),
+                work_dir,
+                verify_scratch,
+                keep_files,
+            )
+            cand_source = temp_override_dir
+        else:
+            if not work_dir.is_dir():
+                raise ValueError(f"Worker sandbox does not exist for {agent_id}: {work_dir}")
+            cand_source = work_dir
+
+        eval_res = evaluate_clean_overlay(
+            base_dir,
+            cand_source,
+            keep_files,
+            eval_cmd,
+            verify_scratch,
+            timeout_seconds,
+        )
+        score = float(eval_res["score"])
+        keep_hash = str(eval_res["keep_hash"])
+        duration_ms = int(eval_res["duration_ms"])
+
+        # Host-only per-leg checkpoint & eval event log.
+        checkpoint_dir = host_leg_dir / "best_candidate"
+        score_path = host_leg_dir / "best_score.json"
+        leg_meta = _read_json_file(host_leg_dir / "leg_meta.json")
+        started_ns = leg_meta.get("started_ns")
+        elapsed_secs = (
+            max(0.0, (time.time_ns() - int(started_ns)) / 1_000_000_000.0)
+            if isinstance(started_ns, int) and started_ns > 0
+            else None
+        )
+
+        checkpointed_leg_best = False
+        with _file_lock(host_leg_dir / "eval.lock"):
+            prev_saved = _read_json_file(score_path)
+            prev_score = prev_saved.get("score")
+            beats_leg_checkpoint = prev_score is None or is_better(score, float(prev_score), direction)
+            if beats_leg_checkpoint:
+                checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                overlay_keep_files(cand_source, checkpoint_dir, keep_files)
+                _atomic_write_json(score_path, {"score": score, "keep_hash": keep_hash})
+                checkpointed_leg_best = True
+            _append_jsonl(
+                host_leg_dir / "eval_events.jsonl",
+                {
+                    "score": score,
+                    "keep_hash": keep_hash,
+                    "improved": checkpointed_leg_best,
+                    "duration_ms": duration_ms,
+                    "elapsed_secs": round(elapsed_secs, 3) if elapsed_secs is not None else None,
+                    "ts_ns": time.time_ns(),
+                },
+            )
+
+        # Atomic candidate snapshot + SQLite upsert + immediate mid-leg global promotion.
+        snapshot_dir = relay_dir / "candidates" / keep_hash
+        with _file_lock(relay_dir / "relay.lock"):
+            snapshot_dir.mkdir(parents=True, exist_ok=True)
+            overlay_keep_files(cand_source, snapshot_dir, keep_files)
+            rec = store.record_relay_eval(
+                run_id,
+                agent_id=agent_id,
+                slot_idx=slot_idx,
+                wave=wave,
+                score=score,
+                keep_hash=keep_hash,
+                duration_ms=duration_ms,
+                candidate_dir=str(checkpoint_dir) if checkpointed_leg_best else None,
+                snapshot_dir=str(snapshot_dir),
+                direction=direction,
+                diversity_top_m=diversity_top_m,
+            )
+            if rec["improved_global"]:
+                best_dir.mkdir(parents=True, exist_ok=True)
+                overlay_keep_files(cand_source, best_dir, keep_files)
+
+            protected_dirs = {
+                base_dir.resolve(),
+                best_dir.resolve(),
+                snapshot_dir.resolve(),
+            }
+            for old_dir_str in rec.get("pruned_snapshot_dirs") or []:
+                old_dir = Path(old_dir_str).expanduser().resolve()
+                if old_dir not in protected_dirs and old_dir.is_relative_to((relay_dir / "candidates").resolve()):
+                    force_rmtree(old_dir)
+
+        store.refresh_index(run_id)
+        return {
+            "ok": True,
+            "eval_id": rec["eval_id"],
+            "score": rec["score"],
+            "keep_hash": rec["keep_hash"],
+            "improved_leg": rec["improved_leg"],
+            "improved_global": rec["improved_global"],
+            "incumbent_score": rec["incumbent_score"],
+            "incumbent_hash": rec["incumbent_hash"],
+            "incumbent_agent_id": rec["incumbent_agent_id"],
+            "duration_ms": duration_ms,
+            "output_tail": eval_res["output_tail"],
+        }
+    finally:
+        if temp_override_dir is not None:
+            force_rmtree(temp_override_dir)
+
+
+def _query_leg_eval_stats(
+    store: GestaltStore,
+    run_id: str,
+    agent_id: str,
+    direction: str,
+) -> tuple[float | None, int, bool, set[str]]:
+    with store.connect() as conn:
+        rows = conn.execute(
+            "select score, improved_global, keep_hash from relay_evals where run_id=? and agent_id=?",
+            (run_id, agent_id),
+        ).fetchall()
+    if not rows:
+        return None, 0, False, set()
+    scores = [float(r[0]) for r in rows]
+    best = min(scores) if direction == "minimize" else max(scores)
+    any_global = any(int(r[1]) == 1 for r in rows)
+    hashes = {str(r[2]) for r in rows}
+    return best, len(rows), any_global, hashes
+
+
+def harvest_and_cleanup_relay_leg(
+    project: str | Path,
+    run_id: str,
+    agent_id: str,
+    *,
+    seed_hash: str | None = None,
+    starting_score: float | None = None,
+    stop_reason: str = "completed",
+    metadata_patch: dict[str, Any] | None = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify any unverified final edits, record leg completion, and wipe `legs/<agent_id>` completely."""
+    project_path = _resolve_project(project)
+    _validate_identifier(run_id, "run_id")
+    _validate_identifier(agent_id, "agent_id")
+
+    store, _run, config = _load_relay_run_config(project_path, run_id, state_dir=state_dir)
+    keep_files = list(config["keep_files"])
+    direction = str(config["direction"])
+    relay_dir = Path(config.get("relay_dir") or _relay_root(project_path, run_id))
+    leg_root = relay_dir / "legs" / agent_id
+    work_dir = leg_root / "work"
+    home_root = leg_root / "home"
+    host_leg_dir = relay_dir / "host-legs" / agent_id
+    checkpoint_dir = host_leg_dir / "best_candidate"
+
+    leg_meta = _read_json_file(host_leg_dir / "leg_meta.json")
+    eff_seed_hash = seed_hash or leg_meta.get("seed_hash")
+    eff_starting = (
+        float(starting_score)
+        if starting_score is not None
+        else float(
+            leg_meta.get("seed_score")
+            if leg_meta.get("seed_score") is not None
+            else config.get("baseline_score", 0.0)
+        )
+    )
+
+    harvest_eval_error: str | None = None
+    try:
+        _best_pre, _cnt_pre, _imp_pre, recorded_hashes = _query_leg_eval_stats(
+            store, run_id, agent_id, direction
+        )
+
+        def _try_eval_unrecorded(cand_dir: Path, *, skip_hashes: set[str]) -> str | None:
+            nonlocal harvest_eval_error
+            if not cand_dir.is_dir():
+                return None
+            try:
+                cand_hash = hash_keep_files(cand_dir, keep_files)
+            except (OSError, ValueError):
+                return None
+            if cand_hash not in skip_hashes:
+                try:
+                    evaluate_relay_candidate(
+                        project_path,
+                        run_id,
+                        agent_id,
+                        candidate_path=cand_dir,
+                        state_dir=state_dir,
+                    )
+                    recorded_hashes.add(cand_hash)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    harvest_eval_error = str(exc)[:300]
+            return cand_hash
+
+        cp_hash = _try_eval_unrecorded(checkpoint_dir, skip_hashes=recorded_hashes)
+        work_skip = set(recorded_hashes)
+        if eff_seed_hash:
+            work_skip.add(eff_seed_hash)
+        if cp_hash:
+            work_skip.add(cp_hash)
+        _try_eval_unrecorded(work_dir, skip_hashes=work_skip)
+
+        leg_best_score, leg_eval_count, leg_improved_global, _ = _query_leg_eval_stats(
+            store, run_id, agent_id, direction
+        )
+
+        patch = {
+            **(metadata_patch or {}),
+            "leg_best_score": leg_best_score,
+            "leg_eval_count": leg_eval_count,
+        }
+        if harvest_eval_error is not None:
+            patch["harvest_eval_error"] = harvest_eval_error
+
+        completion = store.record_relay_leg_complete(
+            run_id,
+            agent_id=agent_id,
+            improved_global=leg_improved_global,
+            starting_score=eff_starting,
+            stop_reason=stop_reason,
+            metadata_patch=patch,
+        )
+    finally:
+        cleanup_isolated_home(home_root)
+        force_rmtree(leg_root)
+        force_rmtree(host_leg_dir / "verify_tmp")
+
+    return {
+        "ok": True,
+        "agent_id": agent_id,
+        "stop_reason": stop_reason,
+        "leg_best_score": leg_best_score,
+        "leg_eval_count": leg_eval_count,
+        "improved_global": leg_improved_global,
+        "incumbent_score": completion["incumbent_score"],
+        "pool_consecutive_stalls": completion["pool_consecutive_stalls"],
+        "wiped_leg_dir": not leg_root.exists(),
+    }
+
+
+def relay_progress_summary(
+    project: str | Path,
+    run_id: str,
+    *,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Read-only relay progress summary backed by SQLite."""
+    project_path = _resolve_project(project)
+    _validate_identifier(run_id, "run_id")
+    store = _make_store(project_path, state_dir=state_dir)
+    return store.relay_summary(run_id)

@@ -1,22 +1,24 @@
 # Gestalt-Work
 
-Asynchronous peer cooperation for research investigation, reproduction, prototypes, and engineering builds via `ka_delphi`. Supports two explicit modes:
+Asynchronous peer cooperation and autonomous clean-code optimization swarms via `ka_delphi`. Supports three explicit modes:
 
 - **`mode="async_collaboration"`** *(default)*: DeLM v3-style cooperation (`worker_count=2` or `4`) where peers dynamically claim tasks and publish immutable snapshots while the parent integrates one final deliverable.
-- **`mode="hard"`**: Zero-LLM-parent autonomous multi-generation relay (`worker_count=2..8`, default `4`) with deterministic evidence verification, cross-boundary `SUGGESTION` governance, live parent `directive`/`set_phase` steering, and local locked Git rolling integration (`integration.git`).
+- **`mode="hard"`**: Zero-LLM-parent autonomous multi-generation relay (`worker_count=2..8`, default `4`) with deterministic evidence verification, cross-boundary `SUGGESTION` governance, live parent `directive`/`set_phase` steering, local locked Git rolling integration (`integration.git`), a concurrent Two-Gate plateau referee watchdog, and per-generation ephemeral home isolation.
+- **`mode="relay_climb"`**: Zero-LLM-parent, zero-peer-chat clean-code relay swarm (`worker_count=1..8`, default `4`) for scalar objective numeric optimization and autoresearch climbs, with host-isolated `relay-eval` & mid-leg promotion, stateless multi-tier numeric stretch targets, a Top-M structural diversity pool, Nelson Tapering, and the Two-Gate plateau referee.
 
-Design references: [DeLM v3](https://arxiv.org/abs/2606.10662v3) ([implementation](https://github.com/yuzhenmao/DeLM)) for atomic claims/partial publications, and decentralized multi-generation peer governance (short-slice retirement, deterministic evidence gating, quick-retire auto-shrinking, and locked fast-forward rolling merges) for `mode="hard"`.
+Design references: [DeLM v3](https://arxiv.org/abs/2606.10662v3) ([implementation](https://github.com/yuzhenmao/DeLM)) for atomic claims/partial publications, decentralized multi-generation peer governance for `mode="hard"`, and Paradigm *Swarm Scaling Laws* / `nanoclimb` for `mode="relay_climb"`, Two-Gate plateau resets, and ephemeral credential isolation.
 
 ## 1. Mode Selection, Suitability & Configuration
 
-### Choosing `async_collaboration` vs. `hard`
+### Choosing `async_collaboration` vs. `hard` vs. `relay_climb`
 
 | Mode | Best Fit | Orchestration & Delivery |
 | --- | --- | --- |
 | **`async_collaboration`** *(default)* | Lightweight or mid-size parallelizable investigation, reproduction, prototype, or coupled build (`worker_count=2` default; `4` ONLY for 4+ loosely coupled modules/tracks). | Parent prepares/records/collects workers and integrates one final deliverable (`policy.md`). |
-| **`hard`** | Larger verifiable coding, reproduction, or engineering builds where work decomposes into compact verifiable slices across multiple short-lived worker generations (`worker_count=2..8`, default `4`). | **No LLM parent.** Deterministic background relay manages slots/generations (`hard-policy.md`); workers merge verified commits directly into `gestalt/<run_id>` on local `integration.git` and retire cleanly. |
+| **`hard`** | Larger verifiable coding, reproduction, or engineering builds where work decomposes into compact verifiable slices across multiple short-lived worker generations (`worker_count=2..8`, default `4`). | **No LLM parent.** Deterministic background relay manages slots/generations (`hard-policy.md`), Two-Gate plateau referee watchdog, and ephemeral home isolation; workers merge verified commits into `gestalt/<run_id>` on local `integration.git` and retire cleanly. |
+| **`relay_climb`** | Scalar objective numeric optimization or autoresearch climbs with a deterministic evaluation command (`eval_cmd`) and explicit submission file(s) (`keep_files`) (`worker_count=1..8`, default `4`). | **No LLM parent, zero peer chat.** Clean code-only baton (`relay-policy.md`), host-isolated `relay-eval` with immediate mid-leg global promotion to `.work/gestalt-work/<run_id>/relay/best/`, Top-M diversity pool, Nelson Tapering, Two-Gate referee, and `relay_final.md`. |
 
-- **Suitability boundary**: `mode="hard"` excels on tasks with **strong objective verification** (unit/integration tests, build/type checks, reproducible metrics). For weak-verification or subjective open tasks, enable `"reviewer_on_landing": true` (optional read-only landing reviewer after all worker slots exit) or use `delphi-ponder-forge`.
+- **Suitability boundary**: `mode="hard"` excels on tasks with **strong objective verification** (unit/integration tests, build/type checks, reproducible metrics); for weak-verification or subjective open tasks, enable `"reviewer_on_landing": true` or use `delphi-ponder-forge`. Choose `mode="relay_climb"` whenever progress is governed by one scalar numeric metric (`minimize` | `maximize`) over explicit self-contained `keep_files`.
 - **Do NOT choose `gestalt_work` when**: You need blind independent ideation/review (`delphi-idea-spark`) or adversarial multi-axis verification without peer draft exchange (`delphi-ponder-forge`).
 
 ### `open(mode="hard")` Configuration (`input_path` JSON, all fields optional)
@@ -29,28 +31,77 @@ Design references: [DeLM v3](https://arxiv.org/abs/2606.10662v3) ([implementatio
   "quick_retire_seconds": 300,
   "workspace_mode": "git",
   "verify_cmd": "pytest -q",
-  "reviewer_on_landing": false
+  "reviewer_on_landing": false,
+  "referee_enabled": true,
+  "referee_interval_seconds": 720,
+  "plateau_threshold": 80,
+  "worker_home_isolation": true
 }
 ```
 
 - `worker_count`: integer `2..8` (default `4`) — maximum concurrent active slots.
 - `max_total_workers`: integer `worker_count..32` (default `min(32, worker_count * 4)`) — total multi-generation worker budget across the run.
 - `stagger_seconds`: integer `0..120` (default `20`) — cold-start slot stagger ramp (`slot_idx > 1` delays `(slot_idx - 1) * stagger_seconds`).
-- `quick_retire_seconds`: integer `0..1800` (default `300`) — auto-shrinks a slot (stops spawning new generations) when a generation retires `no_work` with 0 completed tasks faster than this threshold and no ready tasks or open suggestions remain.
+- `quick_retire_seconds`: integer `0..1800` (default `300`) — auto-shrinks a slot when a generation retires `no_work` with 0 completed tasks faster than this threshold and no ready tasks or open suggestions remain (premature 0-task exits while work remains do NOT quick-retire and instead increment stall headroom).
 - `workspace_mode`: `"git"` or `"files"` (default auto-detect: `"git"` if `<project>` is a Git repository with a resolvable `HEAD` commit, else `"files"`; explicit `"git"` fails closed with zero filesystem side effects if `<project>` is not a valid Git repo with `HEAD`).
 - `verify_cmd`: optional shell command string (`<= 500` chars), run via `bash -lc` inside each worker worktree before locked merges (and re-run under lock if `origin/gestalt/<run_id>` advanced).
 - `reviewer_on_landing`: boolean (default `false`) — run an optional read-only independent reviewer after all worker slots close.
+- `referee_enabled`: boolean (default `true`) — enable the concurrent Two-Gate qualitative plateau referee watchdog (`referee.py`).
+- `referee_interval_seconds`: integer `0..3600` (default `720`; `0` disables watchdog checks) — base wall-clock interval between plateau referee evaluations.
+- `plateau_threshold`: integer `0..100` (default `80`) — minimum `plateau_score` required together with `decision == "RESET"` to trigger a clean generation reset.
+- `worker_home_isolation`: boolean (default `true`) — stage a disposable per-generation ephemeral home/TMPDIR with OAuth-safe read-only credentials (`isolation.py`).
 
 `open(mode="hard")` returns `run_id`, `mode`, `phase` (`"exploring"`), `worker_count`, `config`, `instruction_path` (`hard-policy.md`), `workflow_script_path` (`delphi/gestalt-work/hard_workflow.wf`, which loads the standard `compileall`-clean `delphi/gestalt-work/hard_workflow.py` module via `importlib`), `workflow_args` (`kvasir_root`, `project`, `run_id`), plus `integration_repo`, `integration_branch` (`gestalt/<run_id>`), and `base_commit` when `workspace_mode="git"`.
+
+#### `mode="hard"` Two-Gate Plateau Referee & Ephemeral Home Isolation
+
+- **Two-Gate Plateau Referee Watchdog (`referee.py`)**: Runs concurrently alongside each active worker generation when `referee_enabled=true` and `referee_interval_seconds > 0`. All activity/progress snippets passed to the referee are budget-redacted (USD amounts like `$12.50` and `cost_usd`/`remaining_usd`/`budget.reached` tokens are stripped). The referee evaluates two strict gates with a strong `CONTINUE` bias: **Gate 1** (past initial codebase inspection and build/test calibration) and **Gate 2** (locked into repetitive failed retries, tiny speculative edits on a frozen broken approach, or idle spinning without merged commits or completed tasks). A reset fires **strictly** when `decision == "RESET"` AND `plateau_score >= plateau_threshold` (malformed outputs fail closed to `CONTINUE`).
+- **Mechanical Stall Headroom**: Rather than inflating the qualitative `80` score bar after stalls, consecutive stalled generations per slot scale the first referee check wall-clock floor monotonically by `base_interval * (1.0 + 0.5 * min(consecutive_stalls, 4))` (`1.0x..3.0x`, tracking `+10%` headroom steps up to `0.40`). When a reset triggers, the workflow cancels the stuck generation cleanly, releases abandoned claims (`release_abandoned`), archives uncommitted worktree diffs (`archives/<agent_id>.patch`), logs checks to `runs/<run_id>/workers/<agent_id>/referee_events.jsonl` (summarized as `referee_resets` in `hard_final.md`), and rotates to a fresh next generation.
+- **Per-Generation Ephemeral Home & OAuth-Safe Isolation (`isolation.py`)**: When `worker_home_isolation=true`, each generation stages a disposable `.work/gestalt-work/<run_id>/homes/<agent_id>/{tmp,claude_config,nanocode_home}` (`TMPDIR`/`TMP`/`TEMP`, `CLAUDE_CONFIG_DIR`, `NANOCODE_HOME`, `GIT_CEILING_DIRECTORIES`). Only safe credential files are copied as independent `0444` regular files (never symlinks); single-use OAuth `refreshToken`/`refresh_token` fields are stripped whenever an `accessToken`/`access_token` is present to prevent concurrent rotation races, while `gates.sqlite`, `memory`, `AGENTS.md`, `CLAUDE.md`, `history`, and `session` files are excluded. The ephemeral home is forcibly removed on generation exit.
+
+### `open(mode="relay_climb")` Configuration & Architecture (`input_path` JSON)
+
+`open(mode="relay_climb")` stages an immutable clean `base/` snapshot of `<project>` (via `git archive` or clean tree copy), verifies the baseline score deterministically by running `eval_cmd` inside a clean overlay, seeds `best/` and `candidates/<baseline_hash>/`, and returns `run_id`, `mode`, `phase`, `worker_count`, `config`, `instruction_path` (`relay-policy.md`), `workflow_script_path` (`delphi/gestalt-work/relay_workflow.wf`, which loads stdlib-only `delphi/gestalt-work/relay_workflow.py`), `workflow_args`, `baseline_score`, `relay_dir`, and `best_dir`.
+
+| Field | Required | Type / Range | Default | Purpose |
+| --- | --- | --- | --- | --- |
+| `keep_files` | Yes | `1..50` distinct relative file paths | — | Self-contained submission files (regular non-symlink files inside `<project>`, outside excluded dirs). |
+| `eval_cmd` | Yes | non-empty string (`<= 1000` chars) | — | Deterministic evaluator command executed inside a clean overlay; prints numeric score to stdout (`kvasir_score=`, `score=`, JSON `{"score":...}`, or final finite number). |
+| `direction` | Yes | `"minimize"` \| `"maximize"` | — | Objective optimization direction (strict improvement requires delta `> 1e-9`). |
+| `unit` | No | string (`<= 40` chars) | `""` | Optional metric display unit (e.g. `"ms"`, `"val_bpb"`). |
+| `worker_count` | No | int `1..8` | `4` | Initial concurrent swarm slots. |
+| `max_total_workers` | No | int `worker_count..64` | `min(32, worker_count * 4)` | Total worker legs across all slots and waves. |
+| `swarm_mode` | No | `"greedy"` \| `"isolated"` | `"greedy"` | `"greedy"` shares global breakthroughs & Top-M diversity pool across slots; `"isolated"` runs independent per-slot islands. |
+| `hint_first_leg` | No | boolean | `false` | When `false`, leg 0 starts unhinted; when `true`, applies target/stretch hints from leg 0. |
+| `targets` | No | list of `<= 20` finite numbers | `[]` | Optional strictly monotone milestone rungs in `direction`. |
+| `eval_timeout_seconds` | No | int `1..3600` | `300` | Per-evaluation wall-clock timeout (process group reaped on timeout). |
+| `referee_enabled` | No | boolean | `true` | Enable concurrent Two-Gate qualitative plateau referee watchdog. |
+| `referee_interval_seconds` | No | int `0..3600` | `720` | Base interval between referee checks (`0` disables). |
+| `plateau_threshold` | No | int `0..100` | `80` | Minimum `plateau_score` with `decision == "RESET"` to reset a leg. |
+| `nelson_taper` | No | boolean | `true` | Enable Nelson Tapering (wide early waves → narrow late polishing) in `"greedy"` mode. |
+| `taper_after_waves` | No | int `1..10` | `2` | Early plastic wave count before tapering and global incumbent convergence. |
+| `taper_width` | No | int `1..worker_count` | `1` | Remaining active slot count after tapering (`slot_idx > taper_width` retire cleanly as `nelson_tapered`). |
+| `diversity_top_m` | No | int `1..4` | `2` | Number of top structurally distinct candidates (`keep_hash`) rotated across slots during early plastic waves (`wave <= taper_after_waves`). |
+| `stagger_seconds` | No | int `0..120` | `5` | Cold-start stagger delay per slot (`(slot_idx - 1) * stagger_seconds`). |
+
+#### `mode="relay_climb"` Core Invariants & Mechanisms
+
+- **Clean-Code Baton Invariants**: Zero peer chat and zero narrative handover prose pass between legs — only verified `keep_files` survive. Each leg stages into ephemeral `.work/gestalt-work/<run_id>/relay/legs/<agent_id>/{work,home}` (base snapshot + seed `keep_files` + isolated `TMPDIR`/`CLAUDE_CONFIG_DIR`/`NANOCODE_HOME`), and `relay-harvest` always verifies any final edited candidate and completely wipes `legs/<agent_id>` in `finally`.
+- **Host-Isolated `relay-eval` & Mid-Leg Promotion**: Workers invoke `relay-eval` early and after every promising candidate. The host copies ONLY `keep_files` from the leg's `work/` (or optional `--candidate`) onto a throwaway clean copy of `base/` with isolated `TMPDIR` and stripped `GIT_*` env vars, executes `eval_cmd`, checkpoints leg improvements under `host-legs/<agent_id>/best_candidate`, atomically upserts into SQLite (`relay_evals`, `relay_candidates`) under `relay.lock`, and immediately promotes global breakthroughs into `.work/gestalt-work/<run_id>/relay/best/`.
+- **Multi-Tier Pure-Numeric Stretch Targets**: Unhinted on leg 0 (unless `hint_first_leg=true`), milestone rungs from `targets`, or stateless dynamic stretch hints cycling `medium` / `bold` / `tight` across slots/waves (stepping down on consecutive stalls, with zero algorithmic prose and deterministic `2%`/`5%`/`9%` fallback).
+- **Top-M Anti-Crowding-Out Diversity Pool**: Candidates are deduplicated by whitespace-collapsed 16-hex SHA-256 `keep_hash`. During early plastic waves (`wave <= taper_after_waves`) in `"greedy"` mode with `diversity_top_m > 1`, slots rotate across `top_candidates[:diversity_top_m]` so an early local optimum cannot crowd out structurally distinct approaches; after `taper_after_waves`, slots converge onto the global incumbent.
+- **Nelson Tapering**: In `"greedy"` mode when `nelson_taper=true`, once `wave > taper_after_waves` and the incumbent has improved over baseline, excess slots (`slot_idx > taper_width`) retire cleanly (`nelson_tapered`), focusing remaining budget on polishing the strongest lineage.
+- **Safe Manual Copy-Back (Non-Destructive)**: `<project>` is NEVER modified during a run. When all slots exit, the workflow writes `.kvasir/delphi/gestalt-work/runs/<run_id>/relay_final.md` with score trajectory, Top-M table, per-leg telemetry, referee audit, and exact `cp` commands from `.work/gestalt-work/<run_id>/relay/best/<rel>` to `<project>/<rel>`.
 
 ### Layout, Idempotency & Legacy Compatibility
 
 - **Tool invocation**: `/skill:delphi-gestalt-work` (Pi) / `delphi-gestalt-work` (AGY) via `ka_delphi` (`workflow: "gestalt_work"`).
-- **State directory**: `<project>/.kvasir/delphi/gestalt-work/` (`state.sqlite3`, `runs/<run_id>/index.json`, `runs/<run_id>/hard_final.md`, `runs/<run_id>/workers/<agent_id>/...`). Existing pre-hard SQLite databases auto-migrate idempotently on write (and normalize safely on read-only `status`).
-- **Ephemeral work & Git directory**: `<project>/.work/gestalt-work/<run_id>/`:
-  - `integration.git/` — local bare integration repo (`refs/heads/gestalt/<run_id>`, `refs/gestalt/base`, `merge.lock`)
-  - `worktrees/<agent_id>/` — per-generation isolated clone (created by `worktree create`, archived/removed by `worktree cleanup`)
-  - `archives/<agent_id>.patch` — uncommitted diff automatically rescued on cleanup
+- **State directory**: `<project>/.kvasir/delphi/gestalt-work/` (`state.sqlite3`, `runs/<run_id>/index.json`, `runs/<run_id>/hard_final.md` or `relay_final.md`, `runs/<run_id>/workers/<agent_id>/...`). Legacy SQLite databases auto-migrate idempotently (`relay_evals`, `relay_candidates`, `workers.metadata_json`) on write and normalize safely on read-only `status`.
+- **Ephemeral work, Git & Relay directory**: `<project>/.work/gestalt-work/<run_id>/`:
+  - `integration.git/` — local bare integration repo (`refs/heads/gestalt/<run_id>`, `refs/gestalt/base`, `merge.lock`) (`hard` + `git`)
+  - `worktrees/<agent_id>/` & `archives/<agent_id>.patch` — per-generation isolated clones and rescued uncommitted diffs (`hard` + `git`)
+  - `homes/<agent_id>/` — ephemeral per-generation `TMPDIR`/credential home wiped on exit (`hard` with `worker_home_isolation=true`)
+  - `relay/{base,best,candidates,legs,host-legs,relay.lock}` — clean base snapshot, global best `keep_files`, Top-M snapshots, ephemeral leg sandboxes (wiped on harvest), and host leg checkpoints/audit logs (`relay_climb`)
   - `<agent_id>/{workspace,notes}` — per-worker private workspace and scratch notes
 - **Read-only project invariant**: Workers NEVER modify `<project>` directly during a run; `apply` always copies into a fresh private imports directory.
 - **Idempotency**: ALL mutating actions (`open`, `prepare`, `record`, `update`, `collect`, `finish`) require `request_id` (fresh for new intent; exact reuse for uncertain retries; retries preserve the first saved file version).
@@ -66,20 +117,20 @@ Design references: [DeLM v3](https://arxiv.org/abs/2606.10662v3) ([implementatio
 5. `[FILE]` On write failure, save the full native reply to `file_path` before collecting → `[TOOL: ka_delphi]` `action="collect"` (`receipt_paths`; retry same list + `request_id` for previously missing files).
 6. `[GATE]` Confirm every prepared worker is terminal or `not_started` → integrate shared-source changes and write one UTF-8 final report → `[TOOL: ka_delphi]` `action="finish"` (`completed` | `partial` | `stopped`; `partial`/`stopped` require `{"reason":"..."}`).
 
-### B. `mode="hard"` (Zero-LLM-Parent Hands-Off Fleet)
+### B. `mode="hard"` & `mode="relay_climb"` (Zero-LLM-Parent Hands-Off Fleets)
 
 - **Antigravity (AGY)**:
-  1. Call `ka_delphi(action="open", workflow="gestalt_work", mode="hard", goal=..., request_id=..., input_path=...)`.
+  1. Call `ka_delphi(action="open", workflow="gestalt_work", mode="hard"|"relay_climb", goal=..., request_id=..., input_path=...)`.
   2. From the **top-level host conversation** (**NEVER** from inside a swarm worker, where `run_workflow` with `agent(type_name="self")` is disallowed), call:
      `run_workflow(ScriptPath=opened["workflow_script_path"], Args=opened["workflow_args"], WaitMsBeforeAsync=0)`
-     (`opened["workflow_script_path"]` points to `delphi/gestalt-work/hard_workflow.wf`, which loads `delphi/gestalt-work/hard_workflow.py` and runs all slots via `asyncio.gather(..., return_exceptions=True)` with `workspace="inherit"` + isolated per-generation worktrees).
-  3. **End your turn immediately** — the main conversation stays completely free to chat with the user while the deterministic fleet runs in the background. When all slots converge, the workflow writes `hard_final.md` and notifies the main conversation with branch/merge instructions.
-- **Main-session live controls during a `hard` run**:
-  - **Check progress**: `ka_delphi(action="status", run_id=...)` + `delphi/cli.py --state-dir <project>/.kvasir/delphi gestalt-work git-status --project <project> --run-id <run_id>`
-  - **Steer / inject human directive**: `ka_delphi(action="update", run_id=..., request_id=..., input_path=...)` with `{"op": "directive", "body": "...", "priority": "urgent"}` (pinned to every worker's next `status`/`update` `alerts`)
-  - **Trigger graceful landing** *(stops spawning new generations; lets in-flight work finish & merge)*: `ka_delphi(action="update", ...)` with `{"op": "set_phase", "phase": "landing", "reason": "..."}`
-  - **Emergency stop**: `ka_delphi(action="update", ...)` with `{"op": "set_phase", "phase": "stopping", "reason": "..."}`
-- **Pi host parity**: Pi shares 100% of the same SQLite ledger (`store.py`, `api.py`, `verifier.py`), local Git engine (`git_integration.py`, `cli.py`), and `hard-policy.md`. Because Pi has no AGY `run_workflow` primitive, Pi drives the same `open(mode="hard")` + `worktree create`/`merge`/`worktree cleanup` lifecycle via `subagent-pi` (`pi_spawn_agent` targeting each generation's worktree + `pi_wait_agent_background` reactive slot refill).
+     (`opened["workflow_script_path"]` points to `hard_workflow.wf` or `relay_workflow.wf`, which load the stdlib-only `hard_workflow.py` / `relay_workflow.py` supervisors and run all slots via `asyncio.gather(..., return_exceptions=True)`).
+  3. **End your turn immediately** — the main conversation stays completely free to chat with the user while the deterministic fleet runs in the background. On completion, the workflow writes `hard_final.md` (with merge instructions) or `relay_final.md` (with safe copy-back commands from `relay/best/`) and wakes the main conversation.
+- **Main-session live controls during `hard` or `relay_climb` runs**:
+  - **Check progress**: `ka_delphi(action="status", run_id=...)` (returns `git_progress` in `hard` or `relay_progress` in `relay_climb`) + `delphi/cli.py --state-dir <project>/.kvasir/delphi gestalt-work git-status` (`hard`) or `relay-status` (`relay_climb`)
+  - **Steer / inject human directive**: `ka_delphi(action="update", run_id=..., request_id=..., input_path=...)` with `{"op": "directive", "body": "...", "priority": "urgent"}` (pinned to every worker's `alerts` in `hard` and next-leg prompt in `relay_climb`)
+  - **Trigger graceful landing** *(stops spawning new generations/legs; lets in-flight work finish)*: `ka_delphi(action="update", ...)` with `{"op": "set_phase", "phase": "landing", "reason": "..."}`
+  - **Pause / Emergency stop**: `ka_delphi(action="update", ...)` with `{"op": "set_phase", "phase": "paused"|"stopping", "reason": "..."}`
+- **Pi host parity**: Pi shares 100% of the same SQLite ledger (`store.py`, `api.py`, `verifier.py`), local Git engine (`git_integration.py`), relay engine (`relay_eval.py`, `relay_engine.py`), and CLI subcommands (`cli.py`), substituting `subagent-pi` (`pi_spawn_agent` + `pi_wait_agent_background`) for AGY's `run_workflow`.
 
 ## 3. Typed Update Operations (`action="update"`, `input_path` JSON)
 
@@ -97,7 +148,7 @@ Design references: [DeLM v3](https://arxiv.org/abs/2606.10662v3) ([implementatio
 | `done` | `op`, `agent_id`, `task_id`, `claim_version`, `summary` | `details`, `paths`, `limitations`, `merge_commit` | Publishes `DONE`, completes owned task, records optional `merge_commit`, and increments `workers.tasks_completed`. In `mode="hard"`, checked by deterministic evidence verifier. |
 | `apply` | `op`, `agent_id`, `publication_id` | `paths` | Copy selected snapshot files into a fresh private imports directory. |
 | `retire` | `op`, `agent_id`, `outcome`, `summary` | — | `outcome` ∈ `completed_slice`\|`no_work`\|`blocked`\|`handoff`. Rejected if worker still holds any `claimed` task (must `done` or `release` first). |
-| `directive` | `op` + (`body` or `directive_id`+update) | `agent_id` (`"parent"`), `priority` (`normal`\|`urgent`), `directive_id`, `status` (`active`\|`resolved`) | Parent-only pinned human guidance surfaced in `status` and every worker's piggyback `alerts`. |
+| `directive` | `op` + (`body` or `directive_id`+update) | `agent_id` (`"parent"`), `priority` (`normal`\|`urgent`), `directive_id`, `status` (`active`\|`resolved`) | Parent-only pinned human guidance surfaced in `status` and every worker's piggyback `alerts` (`hard`) or leg prompt (`relay_climb`). |
 | `set_phase` | `op`, `phase` | `agent_id` (`"parent"`), `reason` | Parent-only lifecycle control: `phase` ∈ `exploring`\|`landing`\|`paused`\|`stopping`. |
 
 **Field limits**: `title <= 200`, `description <= 8,000`, `summary <= 1,600`, `details <= 100,000`, `limitations <= 2,000`, `evidence <= 2,000`, `note <= 1,600`, `body <= 2,000`, `reason <= 1,600` chars; `paths`/`output_scope`/`depends_on` <= 20 distinct nonempty strings.
@@ -117,7 +168,7 @@ Batch dependency example:
 
 ## 4. Status, Cursors, Piggyback `alerts` & Publication Expansion (`action="status"`)
 
-- **Default bounded view** *(omit `input_path`; pass `run_id` and `limit` default 20, max 50)*: Recent events, active-first worker list (`worker_history_count` / `workers_has_more`), task views (`depends_on`, `ready`, `missing_inputs`, `ready_task_ids`), `mode`, `phase`, `config`, `active_directives`, `open_suggestions`, `stale_claims` (`claimed` > 20 min without newer actor activity), `generation_stats` (`worker_count`, `active_slots`, `total_prepared`, `max_total_workers`, `completed_tasks`, `open_tasks`, `merged_commits`), `git_progress` (when `workspace_mode="git"`), plus full derived history at `index_path`.
+- **Default bounded view** *(omit `input_path`; pass `run_id` and `limit` default 20, max 50)*: Recent events, active-first worker list (`worker_history_count` / `workers_has_more`), task views (`depends_on`, `ready`, `missing_inputs`, `ready_task_ids`), `mode`, `phase`, `config`, `active_directives`, `open_suggestions`, `stale_claims` (`claimed` > 20 min without newer actor activity), `generation_stats` (`worker_count`, `active_slots`, `total_prepared`, `max_total_workers`, `completed_tasks`, `open_tasks`, `merged_commits`), `git_progress` (when `hard` + `workspace_mode="git"`), `relay_progress` (when `relay_climb`: `baseline_score`, `incumbent_score`, `incumbent_agent_id`, `incumbent_hash`, `eval_count`, `top_candidates`, `pool_consecutive_stalls`, `best_dir`), plus full derived history at `index_path`.
 - **Incremental read cursor + worker `alerts`** *(never sleeps; repeating cursor is non-destructive; paginate while `events_has_more` or `tasks_has_more` is `true`)*:
   ```json
   {"after_seq": 0, "task_offset": 0, "agent_id": "s1-g1"}
@@ -128,7 +179,7 @@ Batch dependency example:
   {"publication_id": "PUBLICATION_ID", "paths": ["@details"], "offset": 0, "max_bytes": 8192}
   ```
 
-## 5. Local Locked Git Integration, Shared Coordination & CLI Subcommands
+## 5. Local Locked Git, Relay-Climb & Shared Coordination CLI Subcommands
 
 - Optional batch worker prep, saved-role follow-ups (new worker identity in a freed slot), targeted native messages, and missing-file recovery: [../COORDINATION.md](../COORDINATION.md). *(Shared `{"coordination":true,"after_seq":0}` cursor is separate from Gestalt's `{"after_seq","task_offset"}` cursor.)*
 - **CLI subcommands** (`delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work ...`, exit `0` on `ok: true`, `1` on failure):
@@ -137,15 +188,25 @@ Batch dependency example:
 # 1. Dispatch any ka_delphi gestalt_work JSON call (fallback when MCP is unavailable)
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work call --json-file /absolute/project/call.json
 
-# 2. Create or archive/clean an isolated per-generation worker clone
+# 2. Hard mode Git: create or archive/clean an isolated per-generation worker clone
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work worktree create --project /absolute/project --run-id RUN_ID --agent-id s1-g1
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work worktree cleanup --project /absolute/project --run-id RUN_ID --agent-id s1-g1
 
-# 3. Verify and fast-forward merge worker commits into integration.git under fcntl.flock(LOCK_EX)
+# 3. Hard mode Git: verify and fast-forward merge worker commits into integration.git under fcntl.flock(LOCK_EX)
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work merge --project /absolute/project --run-id RUN_ID --agent-id s1-g1 --repo-dir /absolute/project/.work/gestalt-work/RUN_ID/worktrees/s1-g1 --task-id TASK_ID
 
-# 4. Read-only integration branch progress summary (commit count, recent commits, diff --stat)
+# 4. Hard mode Git: read-only integration branch progress summary
 python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work git-status --project /absolute/project --run-id RUN_ID
+
+# 5. Relay-Climb: host-isolated clean-overlay candidate evaluation & mid-leg promotion
+python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work relay-eval --project /absolute/project --run-id RUN_ID --agent-id s1-g1 [--candidate /path/to/candidate]
+
+# 6. Relay-Climb: read-only score progression & Top-M candidate summary
+python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work relay-status --project /absolute/project --run-id RUN_ID
+
+# 7. Relay-Climb (supervisor/Pi): stage an isolated leg sandbox or harvest final edits and wipe leg dir
+python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work relay-stage --project /absolute/project --run-id RUN_ID --agent-id s1-g1 [--seed-dir /path/to/seed --seed-score 1.23]
+python3 /absolute/plugin/root/delphi/cli.py --state-dir /absolute/project/.kvasir/delphi gestalt-work relay-harvest --project /absolute/project --run-id RUN_ID --agent-id s1-g1 [--seed-hash HASH --starting-score 1.23 --stop-reason completed]
 ```
 
 `merge` enforces a clean worktree, commits ahead of `origin/gestalt/<run_id>`, optional pre-lock `verify_cmd` execution (`--verify-cmd` / run config, `--verify-timeout` default 300s), exclusive `integration.git/merge.lock` locking, strict `merge-base --is-ancestor` fast-forward checks (returning `needs_rebase: true` with an exact `git fetch && git rebase` retry hint when behind), under-lock re-verification if remote head moved, non-force push (`receive.denyNonFastForwards=true`, hooks bypassed via `core.hooksPath=/dev/null`), and best-effort SQLite `code_merged` event logging — with zero mutations to `<project>`.

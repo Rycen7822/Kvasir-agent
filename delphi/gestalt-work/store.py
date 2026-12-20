@@ -4,21 +4,26 @@ from __future__ import annotations
 from contextlib import contextmanager
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import time
 import uuid
 
 from delphi.api import write_json
+from kvasir_agent.services.clean_overlay import validate_relative_keep_path
+from .relay_engine import MIN_ABSOLUTE_SCORE_DELTA as _RELAY_SCORE_EPS, is_better as _is_better_score
 from .verifier import verify_publication
 
 
 TERMINAL_WORKERS = {"ended", "failed", "cancelled", "not_started"}
-VALID_MODES = {"async_collaboration", "hard"}
+VALID_MODES = {"async_collaboration", "hard", "relay_climb"}
 VALID_PHASES = {"exploring", "landing", "paused", "stopping"}
 STALE_CLAIM_NS = 20 * 60 * 1_000_000_000
+_SLOT_GEN_RE = re.compile(r"^s(\d+)-g(\d+)$")
 
 _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "runs": [
@@ -33,6 +38,7 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("ended_ns", "INTEGER"),
         ("last_seen_seq", "INTEGER NOT NULL DEFAULT 0"),
         ("tasks_completed", "INTEGER NOT NULL DEFAULT 0"),
+        ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
     ],
     "tasks": [
         ("claimed_at_ns", "INTEGER"),
@@ -58,6 +64,7 @@ _ROW_DEFAULTS: dict[str, dict] = {
         "ended_ns": None,
         "last_seen_seq": 0,
         "tasks_completed": 0,
+        "metadata_json": "{}",
     },
     "tasks": {"claimed_at_ns": None, "merge_commit": None},
     "publications": {
@@ -83,6 +90,14 @@ def canonical(value) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
+def _load_json_dict(raw: str | None) -> dict:
+    try:
+        parsed = json.loads(raw or "{}")
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 class GestaltStore:
     def __init__(self, project: str):
         self.project = Path(project).resolve()
@@ -103,6 +118,25 @@ class GestaltStore:
             "status text not null, created_ns integer not null)"
         )
         conn.execute("create index if not exists run_directives on directives(run_id, sequence)")
+        conn.execute(
+            "create table if not exists relay_evals ("
+            "eval_id text primary key, run_id text not null, "
+            "agent_id text not null, slot_idx integer not null, "
+            "wave integer not null, score real not null, "
+            "keep_hash text not null, improved_leg integer not null, "
+            "improved_global integer not null, duration_ms integer not null, "
+            "candidate_dir text, created_ns integer not null)"
+        )
+        conn.execute("create index if not exists run_relay_evals on relay_evals(run_id, created_ns)")
+        conn.execute(
+            "create table if not exists relay_candidates ("
+            "run_id text not null, keep_hash text not null, "
+            "score real not null, agent_id text not null, "
+            "slot_idx integer not null, wave integer not null, "
+            "snapshot_dir text not null, created_ns integer not null, "
+            "primary key(run_id, keep_hash))"
+        )
+        conn.execute("create index if not exists run_relay_candidates on relay_candidates(run_id, score)")
         for table, columns in _MIGRATIONS.items():
             existing = {row[1] for row in conn.execute(f"pragma table_info({table})")}
             if not existing:
@@ -135,6 +169,7 @@ class GestaltStore:
                     retired_reason text, started_ns integer, ended_ns integer,
                     last_seen_seq integer not null default 0,
                     tasks_completed integer not null default 0,
+                    metadata_json text not null default '{}',
                     primary key(run_id, agent_id))
             """)
             conn.execute("""
@@ -358,7 +393,15 @@ class GestaltStore:
         reviewer = raw.get("reviewer_on_landing", False)
         if type(reviewer) is not bool:
             raise ValueError("reviewer_on_landing must be a boolean")
-        return {
+        referee_enabled = raw.get("referee_enabled", True)
+        if type(referee_enabled) is not bool:
+            raise ValueError("referee_enabled must be a boolean")
+        referee_interval = _int_in(raw.get("referee_interval_seconds", 720), "referee_interval_seconds", 0, 3600)
+        plateau_threshold = _int_in(raw.get("plateau_threshold", 80), "plateau_threshold", 0, 100)
+        worker_home_isolation = raw.get("worker_home_isolation", True)
+        if type(worker_home_isolation) is not bool:
+            raise ValueError("worker_home_isolation must be a boolean")
+        normalized = {
             "worker_count": worker_count,
             "max_total_workers": max_total,
             "stagger_seconds": stagger,
@@ -366,6 +409,112 @@ class GestaltStore:
             "workspace_mode": ws_mode,
             "verify_cmd": verify_cmd,
             "reviewer_on_landing": reviewer,
+        }
+        # Persist non-default optional hard-mode overrides without breaking legacy 7-key default config snapshots.
+        if referee_enabled is not True:
+            normalized["referee_enabled"] = referee_enabled
+        if referee_interval != 720:
+            normalized["referee_interval_seconds"] = referee_interval
+        if plateau_threshold != 80:
+            normalized["plateau_threshold"] = plateau_threshold
+        if worker_home_isolation is not True:
+            normalized["worker_home_isolation"] = worker_home_isolation
+        return normalized
+
+    def _normalize_relay_config(self, worker_count: int, config: dict | None) -> dict:
+        def _int_in(val, label: str, low: int, high: int) -> int:
+            if type(val) is not int or not low <= val <= high:
+                raise ValueError(f"{label} must be an integer from {low} to {high}")
+            return val
+
+        def _bool_val(val, label: str) -> bool:
+            if type(val) is not bool:
+                raise ValueError(f"{label} must be a boolean")
+            return val
+
+        worker_count = _int_in(worker_count, "worker_count", 1, 8)
+        raw = dict(config or {})
+        raw_keep = raw.get("keep_files")
+        if not isinstance(raw_keep, list) or not 1 <= len(raw_keep) <= 50:
+            raise ValueError("keep_files must list 1 to 50 relative file paths")
+        keep_files: list[str] = []
+        seen_keep: set[str] = set()
+        for item in raw_keep:
+            rel = validate_relative_keep_path(item).as_posix()
+            if rel in seen_keep:
+                raise ValueError(f"Duplicate entry in keep_files: {item!r}")
+            seen_keep.add(rel)
+            keep_files.append(rel)
+
+        eval_cmd = raw.get("eval_cmd")
+        if not isinstance(eval_cmd, str) or not eval_cmd.strip() or len(eval_cmd) > 1000:
+            raise ValueError("eval_cmd must be nonempty text of at most 1000 characters")
+        eval_cmd = eval_cmd.strip()
+
+        direction = raw.get("direction")
+        if direction not in {"minimize", "maximize"}:
+            raise ValueError("direction must be minimize or maximize")
+
+        unit = raw.get("unit", "")
+        if not isinstance(unit, str) or len(unit) > 40:
+            raise ValueError("unit must be text of at most 40 characters")
+        unit = unit.strip()
+
+        max_total = _int_in(
+            raw.get("max_total_workers", min(32, worker_count * 4)),
+            "max_total_workers",
+            worker_count,
+            64,
+        )
+        swarm_mode = raw.get("swarm_mode", "greedy")
+        if swarm_mode not in {"greedy", "isolated"}:
+            raise ValueError("swarm_mode must be greedy or isolated")
+
+        hint_first_leg = _bool_val(raw.get("hint_first_leg", False), "hint_first_leg")
+
+        raw_targets = raw.get("targets", [])
+        if raw_targets is None:
+            raw_targets = []
+        if not isinstance(raw_targets, list) or len(raw_targets) > 20:
+            raise ValueError("targets must be a list of at most 20 finite numbers")
+        targets: list[float] = []
+        for idx, val in enumerate(raw_targets):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError("targets must contain only finite numbers")
+            num = float(val)
+            if idx > 0 and not _is_better_score(num, targets[-1], direction):
+                raise ValueError(f"targets must be strictly monotone in direction={direction}")
+            targets.append(num)
+
+        eval_timeout = _int_in(raw.get("eval_timeout_seconds", 300), "eval_timeout_seconds", 1, 3600)
+        referee_enabled = _bool_val(raw.get("referee_enabled", True), "referee_enabled")
+        referee_interval = _int_in(raw.get("referee_interval_seconds", 720), "referee_interval_seconds", 0, 3600)
+        plateau_threshold = _int_in(raw.get("plateau_threshold", 80), "plateau_threshold", 0, 100)
+        nelson_taper = _bool_val(raw.get("nelson_taper", True), "nelson_taper")
+        taper_after_waves = _int_in(raw.get("taper_after_waves", 2), "taper_after_waves", 1, 10)
+        taper_width = _int_in(raw.get("taper_width", 1), "taper_width", 1, worker_count)
+        diversity_top_m = _int_in(raw.get("diversity_top_m", 2), "diversity_top_m", 1, 4)
+        stagger = _int_in(raw.get("stagger_seconds", 5), "stagger_seconds", 0, 120)
+
+        return {
+            "keep_files": keep_files,
+            "eval_cmd": eval_cmd,
+            "direction": direction,
+            "unit": unit,
+            "worker_count": worker_count,
+            "max_total_workers": max_total,
+            "swarm_mode": swarm_mode,
+            "hint_first_leg": hint_first_leg,
+            "targets": targets,
+            "eval_timeout_seconds": eval_timeout,
+            "referee_enabled": referee_enabled,
+            "referee_interval_seconds": referee_interval,
+            "plateau_threshold": plateau_threshold,
+            "nelson_taper": nelson_taper,
+            "taper_after_waves": taper_after_waves,
+            "taper_width": taper_width,
+            "diversity_top_m": diversity_top_m,
+            "stagger_seconds": stagger,
         }
 
     def open(
@@ -381,14 +530,23 @@ class GestaltStore:
         if not isinstance(goal, str) or not goal.strip():
             raise ValueError("goal must be nonempty text")
         if mode not in VALID_MODES:
-            raise ValueError("Gestalt-Work supports mode=async_collaboration or mode=hard")
+            raise ValueError("Gestalt-Work supports mode=async_collaboration, mode=hard or mode=relay_climb")
         if mode == "async_collaboration":
             if type(worker_count) is not int or worker_count not in {2, 4}:
                 raise ValueError("worker_count must be 2 or 4")
             input_config = dict(config or {})
             sig_payload = {"project": str(self.project), "goal": goal, "worker_count": worker_count}
-        else:
+        elif mode == "hard":
             input_config = self._normalize_hard_config(worker_count, config)
+            sig_payload = {
+                "project": str(self.project),
+                "goal": goal,
+                "worker_count": worker_count,
+                "mode": mode,
+                "config": input_config,
+            }
+        else:
+            input_config = self._normalize_relay_config(worker_count, config)
             sig_payload = {
                 "project": str(self.project),
                 "goal": goal,
@@ -408,6 +566,12 @@ class GestaltStore:
                 if created:
                     stored_config.update(created)
                     extra.update(created)
+            now_ns = time.time_ns()
+            if mode == "relay_climb" and "baseline_score" in stored_config:
+                stored_config.setdefault("incumbent_score", stored_config["baseline_score"])
+                stored_config.setdefault("incumbent_hash", stored_config.get("baseline_hash"))
+                stored_config.setdefault("incumbent_agent_id", None)
+                stored_config.setdefault("pool_consecutive_stalls", 0)
             conn.execute(
                 "insert into runs(run_id,project,goal,worker_count,status,final_path,reason,"
                 "created_ns,mode,phase,config_json) values(?,?,?,?,?,NULL,NULL,?,?,?,?)",
@@ -417,14 +581,36 @@ class GestaltStore:
                     goal,
                     worker_count,
                     "active",
-                    time.time_ns(),
+                    now_ns,
                     mode,
                     "exploring",
                     canonical(stored_config),
                 ),
             )
+            if mode == "relay_climb" and stored_config.get("baseline_hash") and stored_config.get("baseline_score") is not None:
+                relay_dir = stored_config.get("relay_dir")
+                snap_dir = (
+                    str(Path(relay_dir) / "candidates" / str(stored_config["baseline_hash"]))
+                    if relay_dir
+                    else str(stored_config.get("best_dir") or "")
+                )
+                conn.execute(
+                    "insert or replace into relay_candidates("
+                    "run_id,keep_hash,score,agent_id,slot_idx,wave,snapshot_dir,created_ns"
+                    ") values(?,?,?,?,?,?,?,?)",
+                    (
+                        run_id,
+                        str(stored_config["baseline_hash"]),
+                        float(stored_config["baseline_score"]),
+                        "baseline",
+                        0,
+                        0,
+                        snap_dir,
+                        now_ns,
+                    ),
+                )
             self._event(conn, run_id, "parent", "run_opened", {"worker_count": worker_count, "mode": mode})
-            if mode == "hard":
+            if mode in {"hard", "relay_climb"}:
                 return {
                     "run_id": run_id,
                     "worker_count": worker_count,
@@ -457,19 +643,25 @@ class GestaltStore:
                 previous = self._worker(conn, run_id, followup_of)
                 if previous["status"] not in TERMINAL_WORKERS - {"not_started"}:
                     raise ValueError("Observe the previous worker's terminal outcome before follow-up")
-            if mode == "hard":
+            if mode in {"hard", "relay_climb"}:
                 config = json.loads(run.get("config_json") or "{}")
                 max_total = config.get("max_total_workers", min(32, run["worker_count"] * 4))
                 if len(workers) >= max_total:
                     raise ValueError("Configured max_total_workers budget is exhausted")
                 if len(occupied) >= run["worker_count"]:
                     raise ValueError("All configured worker slots are occupied")
+                slot_match = _SLOT_GEN_RE.fullmatch(agent_id) if mode == "relay_climb" else None
                 if previous is not None:
                     if previous["ordinal"] not in occupied:
                         ordinal = previous["ordinal"]
                     else:
                         ordinal = next(slot for slot in range(1, run["worker_count"] + 1) if slot not in occupied)
                     generation = (previous.get("generation") or 1) + 1
+                elif slot_match is not None and 1 <= int(slot_match.group(1)) <= run["worker_count"] and int(slot_match.group(1)) not in occupied:
+                    ordinal = int(slot_match.group(1))
+                    req_gen = int(slot_match.group(2))
+                    prev_max_gen = max(((w["generation"] or 1) for w in workers if w["ordinal"] == ordinal), default=0)
+                    generation = max(req_gen, prev_max_gen + 1)
                 else:
                     used_ever = {worker["ordinal"] for worker in workers}
                     unused = [slot for slot in range(1, run["worker_count"] + 1) if slot not in used_ever]
@@ -505,14 +697,15 @@ class GestaltStore:
                 "ended_ns": None,
                 "last_seen_seq": 0,
                 "tasks_completed": 0,
+                "metadata_json": "{}",
             }
             conn.execute(
                 "insert into workers(run_id,agent_id,ordinal,status,host_agent_id,file_path,"
                 "receipt_path,workspace,scratch,collected_publication,generation,retired_reason,"
-                "started_ns,ended_ns,last_seen_seq,tasks_completed) "
+                "started_ns,ended_ns,last_seen_seq,tasks_completed,metadata_json) "
                 "values(:run_id,:agent_id,:ordinal,:status,:host_agent_id,:file_path,"
                 ":receipt_path,:workspace,:scratch,:collected_publication,:generation,:retired_reason,"
-                ":started_ns,:ended_ns,:last_seen_seq,:tasks_completed)",
+                ":started_ns,:ended_ns,:last_seen_seq,:tasks_completed,:metadata_json)",
                 worker,
             )
             ev = {"agent_id": agent_id, "ordinal": ordinal, "generation": generation}
@@ -1545,6 +1738,312 @@ class GestaltStore:
                     "has_more": offset + len(data) < path.stat().st_size,
                 })
         return {**publication, "available_names": list(files), "texts": texts}
+
+    def update_worker_metadata(self, run_id: str, agent_id: str, patch: dict) -> dict:
+        if not isinstance(patch, dict):
+            raise ValueError("metadata patch must be a JSON object")
+        with self.connect(write=True) as conn:
+            self._run(conn, run_id)
+            worker = self._worker(conn, run_id, agent_id)
+            merged = {**_load_json_dict(worker.get("metadata_json")), **patch}
+            conn.execute(
+                "update workers set metadata_json=? where run_id=? and agent_id=?",
+                (canonical(merged), run_id, agent_id),
+            )
+            return merged
+
+    def record_relay_eval(
+        self,
+        run_id: str,
+        *,
+        agent_id: str,
+        slot_idx: int,
+        wave: int,
+        score: float,
+        keep_hash: str,
+        duration_ms: int,
+        candidate_dir: str | None,
+        snapshot_dir: str,
+        direction: str,
+        diversity_top_m: int,
+    ) -> dict:
+        if isinstance(score, bool) or not math.isfinite(float(score)):
+            raise ValueError("Relay evaluation score must be finite")
+        score_f = float(score)
+        keep_hash_s = str(keep_hash)
+        eval_id = identity("eval")
+        now_ns = time.time_ns()
+        pruned_dirs: list[str] = []
+
+        with self.connect(write=True) as conn:
+            run = self._run(conn, run_id)
+            self._worker(conn, run_id, agent_id)
+            config = json.loads(run.get("config_json") or "{}")
+            eff_dir = direction or str(config.get("direction", "minimize"))
+            eff_top_m = max(1, int(diversity_top_m or config.get("diversity_top_m", 2)))
+
+            prev_leg_rows = conn.execute(
+                "select score from relay_evals where run_id=? and agent_id=?",
+                (run_id, agent_id),
+            ).fetchall()
+            if not prev_leg_rows:
+                improved_leg = True
+            else:
+                prev_scores = [float(row[0]) for row in prev_leg_rows]
+                leg_best = min(prev_scores) if eff_dir == "minimize" else max(prev_scores)
+                improved_leg = _is_better_score(score_f, leg_best, eff_dir)
+
+            incumbent_raw = config.get("incumbent_score", config.get("baseline_score"))
+            improved_global = incumbent_raw is None or _is_better_score(score_f, float(incumbent_raw), eff_dir)
+
+            conn.execute(
+                "insert into relay_evals("
+                "eval_id,run_id,agent_id,slot_idx,wave,score,keep_hash,"
+                "improved_leg,improved_global,duration_ms,candidate_dir,created_ns"
+                ") values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    eval_id,
+                    run_id,
+                    agent_id,
+                    int(slot_idx),
+                    int(wave),
+                    score_f,
+                    keep_hash_s,
+                    1 if improved_leg else 0,
+                    1 if improved_global else 0,
+                    int(duration_ms),
+                    candidate_dir,
+                    now_ns,
+                ),
+            )
+
+            existing_cand = conn.execute(
+                "select score from relay_candidates where run_id=? and keep_hash=?",
+                (run_id, keep_hash_s),
+            ).fetchone()
+            if existing_cand is None or _is_better_score(score_f, float(existing_cand[0]), eff_dir):
+                conn.execute(
+                    "insert or replace into relay_candidates("
+                    "run_id,keep_hash,score,agent_id,slot_idx,wave,snapshot_dir,created_ns"
+                    ") values(?,?,?,?,?,?,?,?)",
+                    (
+                        run_id,
+                        keep_hash_s,
+                        score_f,
+                        agent_id,
+                        int(slot_idx),
+                        int(wave),
+                        str(snapshot_dir),
+                        now_ns,
+                    ),
+                )
+
+            if improved_global:
+                config["incumbent_score"] = score_f
+                config["incumbent_agent_id"] = agent_id
+                config["incumbent_hash"] = keep_hash_s
+                config["pool_consecutive_stalls"] = 0
+                conn.execute(
+                    "update runs set config_json=? where run_id=?",
+                    (canonical(config), run_id),
+                )
+                self._event(
+                    conn,
+                    run_id,
+                    agent_id,
+                    "relay_incumbent",
+                    {
+                        "eval_id": eval_id,
+                        "agent_id": agent_id,
+                        "score": score_f,
+                        "keep_hash": keep_hash_s,
+                    },
+                )
+
+            incumbent_hash = config.get("incumbent_hash")
+            keep_limit = max(eff_top_m * 3, 12)
+            order = "asc" if eff_dir == "minimize" else "desc"
+            all_cands = conn.execute(
+                f"select keep_hash, snapshot_dir from relay_candidates "
+                f"where run_id=? order by score {order}, created_ns asc",
+                (run_id,),
+            ).fetchall()
+            if len(all_cands) > keep_limit:
+                protected = {row[0] for row in all_cands[:keep_limit]}
+                protected.update(row[0] for row in all_cands[:eff_top_m])
+                if incumbent_hash:
+                    protected.add(str(incumbent_hash))
+                for row in all_cands[keep_limit:]:
+                    cand_hash, cand_snap = row[0], row[1]
+                    if cand_hash in protected:
+                        continue
+                    conn.execute(
+                        "delete from relay_candidates where run_id=? and keep_hash=?",
+                        (run_id, cand_hash),
+                    )
+                    if cand_snap:
+                        pruned_dirs.append(str(cand_snap))
+
+            return {
+                "eval_id": eval_id,
+                "score": score_f,
+                "keep_hash": keep_hash_s,
+                "improved_leg": bool(improved_leg),
+                "improved_global": bool(improved_global),
+                "incumbent_score": config.get("incumbent_score"),
+                "incumbent_hash": config.get("incumbent_hash"),
+                "incumbent_agent_id": config.get("incumbent_agent_id"),
+                "pruned_snapshot_dirs": pruned_dirs,
+            }
+
+    def record_relay_leg_complete(
+        self,
+        run_id: str,
+        *,
+        agent_id: str,
+        improved_global: bool,
+        starting_score: float,
+        stop_reason: str,
+        metadata_patch: dict | None = None,
+    ) -> dict:
+        with self.connect(write=True) as conn:
+            run = self._run(conn, run_id)
+            worker = self._worker(conn, run_id, agent_id)
+            config = json.loads(run.get("config_json") or "{}")
+            direction = str(config.get("direction", "minimize"))
+            incumbent_raw = config.get("incumbent_score", config.get("baseline_score"))
+
+            if improved_global:
+                config["pool_consecutive_stalls"] = 0
+            else:
+                inc_improved_past_start = (
+                    incumbent_raw is not None
+                    and starting_score is not None
+                    and not isinstance(starting_score, bool)
+                    and math.isfinite(float(starting_score))
+                    and _is_better_score(float(incumbent_raw), float(starting_score), direction)
+                )
+                if not inc_improved_past_start:
+                    config["pool_consecutive_stalls"] = int(config.get("pool_consecutive_stalls", 0)) + 1
+
+            conn.execute(
+                "update runs set config_json=? where run_id=?",
+                (canonical(config), run_id),
+            )
+
+            merged_meta = {
+                **_load_json_dict(worker.get("metadata_json")),
+                **(metadata_patch or {}),
+                "stop_reason": stop_reason,
+                "improved_global": bool(improved_global),
+            }
+            conn.execute(
+                "update workers set metadata_json=?, retired_reason=coalesce(retired_reason, ?) "
+                "where run_id=? and agent_id=?",
+                (canonical(merged_meta), stop_reason, run_id, agent_id),
+            )
+            self._event(
+                conn,
+                run_id,
+                agent_id,
+                "relay_leg_completed",
+                {
+                    "agent_id": agent_id,
+                    "stop_reason": stop_reason,
+                    "improved_global": bool(improved_global),
+                    "incumbent_score": incumbent_raw,
+                    "pool_consecutive_stalls": int(config.get("pool_consecutive_stalls", 0)),
+                },
+            )
+            result = {
+                "agent_id": agent_id,
+                "stop_reason": stop_reason,
+                "improved_global": bool(improved_global),
+                "incumbent_score": incumbent_raw,
+                "pool_consecutive_stalls": int(config.get("pool_consecutive_stalls", 0)),
+                "metadata": merged_meta,
+            }
+        self.refresh_index(run_id)
+        return result
+
+    def relay_summary(self, run_id: str) -> dict:
+        with self.connect() as conn:
+            run = self._run(conn, run_id)
+            config = json.loads(run.get("config_json") or "{}")
+            direction = str(config.get("direction", "minimize"))
+            order = "asc" if direction == "minimize" else "desc"
+
+            has_evals = self._table_exists(conn, "relay_evals")
+            has_cands = self._table_exists(conn, "relay_candidates")
+
+            eval_count = (
+                int(conn.execute("select count(*) from relay_evals where run_id=?", (run_id,)).fetchone()[0])
+                if has_evals
+                else 0
+            )
+            top_candidates = (
+                [
+                    dict(row)
+                    for row in conn.execute(
+                        f"select keep_hash, score, agent_id, slot_idx, wave, snapshot_dir, created_ns "
+                        f"from relay_candidates where run_id=? order by score {order}, created_ns asc limit 20",
+                        (run_id,),
+                    ).fetchall()
+                ]
+                if has_cands
+                else []
+            )
+            recent_evals = (
+                [
+                    dict(row)
+                    for row in conn.execute(
+                        "select eval_id, agent_id, slot_idx, wave, score, keep_hash, "
+                        "improved_leg, improved_global, duration_ms, candidate_dir, created_ns "
+                        "from relay_evals where run_id=? order by created_ns desc limit 30",
+                        (run_id,),
+                    ).fetchall()
+                ][::-1]
+                if has_evals
+                else []
+            )
+
+            score_history: list[float] = []
+            baseline = config.get("baseline_score")
+            if baseline is not None and not isinstance(baseline, bool) and math.isfinite(float(baseline)):
+                score_history.append(float(baseline))
+            if has_evals:
+                inc_rows = conn.execute(
+                    "select score from relay_evals where run_id=? and improved_global=1 order by created_ns asc",
+                    (run_id,),
+                ).fetchall()
+                for row in inc_rows:
+                    val = float(row[0])
+                    if not score_history or abs(score_history[-1] - val) > _RELAY_SCORE_EPS:
+                        score_history.append(val)
+            incumbent = config.get("incumbent_score", baseline)
+            if incumbent is not None and not isinstance(incumbent, bool) and math.isfinite(float(incumbent)):
+                inc_f = float(incumbent)
+                if not score_history or abs(score_history[-1] - inc_f) > _RELAY_SCORE_EPS:
+                    score_history.append(inc_f)
+
+            return {
+                "run_id": run_id,
+                "direction": direction,
+                "unit": str(config.get("unit", "")),
+                "baseline_score": baseline,
+                "baseline_hash": config.get("baseline_hash"),
+                "incumbent_score": incumbent,
+                "incumbent_agent_id": config.get("incumbent_agent_id"),
+                "incumbent_hash": config.get("incumbent_hash", config.get("baseline_hash")),
+                "eval_count": eval_count,
+                "pool_consecutive_stalls": int(config.get("pool_consecutive_stalls", 0)),
+                "top_candidates": top_candidates,
+                "recent_evals": recent_evals,
+                "best_dir": config.get("best_dir"),
+                "relay_dir": config.get("relay_dir"),
+                "base_dir": config.get("base_dir"),
+                "score_history": score_history,
+            }
 
     def refresh_index(self, run_id: str) -> None:
         directory = self.directory(run_id)

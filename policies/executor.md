@@ -8,4 +8,6 @@ Save notes and artifacts under the work order's output directory, then write the
 
 For an explanation task, analyze the selected code/checkpoint/logs without quietly improving that object. A change or retraining is a new investigation. For confirmation or robustness checks, use the requested limited repeats, boundary/OOD checks, or minimal control, not an unlimited validation pipeline.
 
+When launched under a **Clean-Artifact Structural Reset**, your working directory is a fresh incumbent copy stripped of `.git`, prior sweep scripts, ledgers, workspace memory files, and narrative handovers while preserving clean incumbent code, the goal, any pure-numeric stretch target (zero prescribed method), and structured `negative_result` tombstones. Do not read prior round handovers/logs or rely on leftover scratch scripts in the main project tree; keep all code edits inside the clean workspace (pass the main project path to `ka_experiment` with `cwd` inside the clean workspace); and list all winning changed files in `artifact.md` so the parent can adopt them cleanly.
+
 Return the complete handover and all important file paths. No separate submission tool or approval is required. If writing fails, return the complete content so the parent can save it. No improvement and an unresolved hypothesis are valid outcomes; do not retry indefinitely or invent success.

@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
-import { access, readFile, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { execFile, spawn } from "node:child_process";
+import { access, copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, TurnEndEvent, BoundaryResult } from "@earendil-works/pi-coding-agent";
 import { Backend, type Payload, type RunTracker } from "../backend.ts";
@@ -34,6 +34,182 @@ export interface DecisionOptions {
   prevOutcome?: string;
   incumbent?: Omit<CycleIncumbent, "round">;
   diagnosticLead?: Omit<CycleDiagnosticLead, "round">;
+  cleanReset?: boolean;
+  stretchTarget?: string;
+}
+
+const CLEAN_RESET_EXCLUDES = new Set([
+  ".git",
+  "Kvasir-agent",
+  ".kvasir",
+  ".work",
+  ".claude",
+  ".agents",
+  ".nanocode",
+  ".nanoclimb",
+  ".nanoclimb_drain",
+  ".nc-climb",
+  ".nc-research",
+  "nohup.out",
+  "runner.exit",
+  "results.tsv",
+  "node_modules",
+  ".venv",
+  "__pycache__",
+]);
+const SAFE_GIT_REF = /^[A-Za-z0-9._/~^-]{1,64}$/;
+
+function isSafeGitRef(ref: string): boolean {
+  return SAFE_GIT_REF.test(ref) && !ref.startsWith("-");
+}
+
+async function gitArchiveToDir(project: string, resolvedRef: string, targetDir: string): Promise<boolean> {
+  if (!isSafeGitRef(resolvedRef)) return false;
+  await mkdir(targetDir, { recursive: true });
+  return new Promise<boolean>(resolvePromise => {
+    const git = spawn("git", ["archive", "--format=tar", resolvedRef], {
+      cwd: project,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const tar = spawn("tar", ["-xf", "-", "-C", targetDir], {
+      stdio: ["pipe", "ignore", "pipe"],
+    });
+    let settled = false;
+    let gitCode: number | null = null;
+    let tarCode: number | null = null;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(ok);
+    };
+    const timer = setTimeout(() => {
+      git.kill("SIGTERM");
+      tar.kill("SIGTERM");
+      finish(false);
+    }, 60_000);
+    timer.unref();
+    const maybeDone = () => {
+      if (gitCode !== null && tarCode !== null) finish(gitCode === 0 && tarCode === 0);
+    };
+    git.on("error", () => { tar.kill("SIGTERM"); finish(false); });
+    tar.on("error", () => { git.kill("SIGTERM"); finish(false); });
+    tar.stdin.on("error", () => {});
+    git.stdout.pipe(tar.stdin);
+    git.on("close", code => { gitCode = code ?? 1; maybeDone(); });
+    tar.on("close", code => { tarCode = code ?? 1; maybeDone(); });
+  });
+}
+
+async function stripExcludedEntries(dir: string): Promise<void> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (CLEAN_RESET_EXCLUDES.has(entry.name)) {
+      await rm(full, { recursive: true, force: true });
+    } else if (entry.isDirectory()) {
+      await stripExcludedEntries(full);
+    }
+  }
+}
+
+async function copyCleanTree(srcRoot: string, dstRoot: string, maxDepth = 64, maxEntries = 200_000): Promise<void> {
+  const canonicalRoot = await realpath(srcRoot);
+  const visited = new Set<string>([canonicalRoot]);
+  let count = 0;
+  async function walk(curSrc: string, curDst: string, depth: number): Promise<void> {
+    if (depth > maxDepth) return;
+    const entries = await readdir(curSrc, { withFileTypes: true });
+    for (const entry of entries) {
+      if (CLEAN_RESET_EXCLUDES.has(entry.name)) continue;
+      if (++count > maxEntries) throw new Error("Clean-reset workspace exceeds entry limit");
+      const srcPath = join(curSrc, entry.name);
+      const dstPath = join(curDst, entry.name);
+      if (entry.isSymbolicLink()) {
+        const real = await realpath(srcPath).catch(() => null);
+        if (!real) continue;
+        if (real !== canonicalRoot && !real.startsWith(canonicalRoot + sep)) continue;
+        const st = await stat(real).catch(() => null);
+        if (!st) continue;
+        if (st.isFile()) {
+          await copyFile(real, dstPath);
+        } else if (st.isDirectory()) {
+          if (visited.has(real)) continue;
+          visited.add(real);
+          await mkdir(dstPath, { recursive: true });
+          await walk(real, dstPath, depth + 1);
+          visited.delete(real);
+        }
+      } else if (entry.isDirectory()) {
+        const real = await realpath(srcPath).catch(() => null);
+        if (!real || visited.has(real)) continue;
+        visited.add(real);
+        await mkdir(dstPath, { recursive: true });
+        await walk(real, dstPath, depth + 1);
+        visited.delete(real);
+      } else if (entry.isFile()) {
+        await copyFile(srcPath, dstPath);
+      }
+    }
+  }
+  await mkdir(dstRoot, { recursive: true });
+  await walk(canonicalRoot, dstRoot, 0);
+}
+
+export async function stageCleanResetWorkspace(
+  project: string,
+  targetDir: string,
+  incumbent?: CycleIncumbent,
+): Promise<{ method: "git_archive" | "clean_copy"; resolvedRef?: string }> {
+  const canonicalProject = await realpath(project);
+  if (resolve(targetDir) === canonicalProject) {
+    throw new Error("Clean-reset target directory cannot equal project root");
+  }
+  const requestedRef = incumbent?.gitRef?.trim();
+  if (requestedRef && !isSafeGitRef(requestedRef)) {
+    throw new Error(`Invalid incumbent gitRef for clean reset: ${requestedRef}`);
+  }
+  await rm(targetDir, { recursive: true, force: true });
+  await mkdir(targetDir, { recursive: true });
+
+  let method: "git_archive" | "clean_copy" = "clean_copy";
+  let resolvedRef: string | undefined;
+  const candidateRef = requestedRef || "HEAD";
+  const resolvedSha =
+    (await gitRead(canonicalProject, ["rev-parse", "--verify", "--quiet", `${candidateRef}^{commit}`])) ||
+    (await gitRead(canonicalProject, ["rev-parse", "--verify", "--quiet", `${candidateRef}^{tree}`]));
+  if (resolvedSha && /^[0-9a-f]{40}$/i.test(resolvedSha)) {
+    const ok = await gitArchiveToDir(canonicalProject, resolvedSha, targetDir);
+    if (ok) {
+      await stripExcludedEntries(targetDir);
+      method = "git_archive";
+      resolvedRef = resolvedSha;
+    } else {
+      await rm(targetDir, { recursive: true, force: true });
+      await mkdir(targetDir, { recursive: true });
+    }
+  }
+  if (method !== "git_archive") {
+    await copyCleanTree(canonicalProject, targetDir);
+  }
+  if (incumbent?.candidatePath) {
+    try {
+      const srcCandidate = await safePath(canonicalProject, incumbent.candidatePath);
+      const st = await lstat(srcCandidate);
+      if (st.isFile()) {
+        const rel = relative(canonicalProject, srcCandidate);
+        if (!rel.split(sep).some(part => CLEAN_RESET_EXCLUDES.has(part))) {
+          const canonicalTarget = await realpath(targetDir);
+          const dstCandidate = await safePath(canonicalTarget, rel);
+          await mkdir(dirname(dstCandidate), { recursive: true });
+          await copyFile(srcCandidate, dstCandidate);
+        }
+      }
+    } catch {
+      // Ignore missing, escaping, symlink, or non-regular candidatePath
+    }
+  }
+  return { method, resolvedRef };
 }
 
 async function gitRead(project: string, args: string[]): Promise<string | undefined> {
@@ -303,6 +479,19 @@ export class ResearchCycle {
     const store = this.store;
     if (!store || !this.active || store.state.phase !== "deciding" || this.busy) throw new Error("No research decision is currently open");
     if (!text.trim()) throw new Error("Provide a complete work order or final summary");
+    let normalizedStretchTarget: string | undefined;
+    if (options?.stretchTarget !== undefined) {
+      if (typeof options.stretchTarget !== "string") throw new Error("stretch_target must be a string");
+      const trimmed = options.stretchTarget.trim();
+      if (!trimmed || trimmed.length > 160) throw new Error("stretch_target must be 1..160 non-whitespace characters");
+      normalizedStretchTarget = trimmed;
+    }
+    if (action === "execute" && options?.cleanReset) {
+      const candidateGitRef = options.incumbent?.gitRef?.trim() || store.state.incumbent?.gitRef?.trim();
+      if (candidateGitRef && !isSafeGitRef(candidateGitRef)) {
+        throw new Error(`Invalid incumbent gitRef for clean reset: ${candidateGitRef}`);
+      }
+    }
     validateDirectionGate(store.state, {
       direction: options?.direction,
       decision: action === "execute" ? options?.decision : undefined,
@@ -363,31 +552,73 @@ export class ResearchCycle {
     store.state.round += 1; store.state.phase = "executing";
     const operationSignal = AbortSignal.any([this.signal(ctx), ...(signal ? [signal] : [])]);
     let result = "", outcome = "completed", rawReply = "";
+    let cleanWorkDir: string | undefined;
     try {
       const workOrder = await store.file(store.roundPath("work-order.md"), text);
       await store.save();
-      const incumbentLine = store.state.incumbent
-        ? `Protected incumbent (do not silently overwrite without restore path): ${JSON.stringify(store.state.incumbent)}`
-        : "Protected incumbent: none recorded yet.";
-      const directionLine = [
-        options?.direction ? `Direction: ${options.direction}` : "",
-        options?.intent ? `Intent: ${options.intent}` : "",
-        options?.decision ? `Decision: ${options.decision}` : "",
-        options?.scopeStatus ? `Scope: ${options.scopeStatus}` : "",
-      ].filter(Boolean).join(" | ");
       const contractLines = renderContractLines(store.state.contract);
-      const worker = await this.worker("executor", [
-        `Project: ${store.state.project}`, `Cycle: ${store.state.id}; round: ${store.state.round}`,
-        ...(directionLine ? [directionLine] : []),
-        ...(contractLines.length ? [contractLines.join("\n")] : []),
-        incumbentLine,
-        `Request keys MUST begin with ${store.state.id}-`,
-        `Goal and hard constraints:\n${store.state.goal}`,
-        `Output directory: ${join(store.directory, store.roundPath("."))}`,
-        `Main artifact: ${join(store.directory, store.roundPath("artifact.md"))}`,
-        `Work order file: ${workOrder}\n\n${text}`,
-      ].join("\n\n"), { ctx, project: store.state.project, deadline: store.state.deadline,
-        signal: operationSignal, tracker: this.tracker(), sessionDir: join(store.directory, store.roundPath("session")) });
+      let prompt: string;
+      if (options?.cleanReset) {
+        cleanWorkDir = await safePath(store.directory, store.roundPath("clean-work"));
+        await stageCleanResetWorkspace(store.state.project, cleanWorkDir, store.state.incumbent);
+        const negatives = await recallNegativeResults(store.state.project);
+        const negBlock = negatives.length
+          ? "## Known Refuted Mechanisms (Negative Results — do not repeat)\n" +
+            negatives.map(item => `- \`${item.record_id}\` (${item.title}; runs=${JSON.stringify(item.run_ids)}): ${item.summary}`).join("\n")
+          : "";
+        prompt = [
+          [
+            "## Clean-Artifact Structural Reset",
+            `Your clean workspace (${cleanWorkDir}) is a fresh incumbent copy stripped of .git, prior sweep scripts, ledgers, workspace memory files, and narrative handovers.`,
+            "Do NOT read prior round handovers, logs, or sessions, and do NOT rely on leftover scratch scripts from the main project directory.",
+            "Keep code edits inside this clean workspace (pass the main Project path to `ka_experiment` with `cwd` inside this clean workspace) and clearly list winning changed files in `artifact.md` for adoption.",
+          ].join("\n"),
+          [
+            `Project: ${store.state.project}`,
+            `Clean workspace (cwd): ${cleanWorkDir}`,
+            `Cycle: ${store.state.id}; round: ${store.state.round}`,
+            `Request keys MUST begin with ${store.state.id}-`,
+          ].join("\n"),
+          `Goal and hard constraints:\n${store.state.goal}`,
+          ...(contractLines.length ? [contractLines.join("\n")] : []),
+          ...(normalizedStretchTarget
+            ? [`Stretch target (pure quantitative target — zero prescribed method): ${normalizedStretchTarget}`]
+            : []),
+          ...(negBlock ? [negBlock] : []),
+          `Output directory: ${join(store.directory, store.roundPath("."))}`,
+          `Main artifact: ${join(store.directory, store.roundPath("artifact.md"))}`,
+          `Work order file: ${workOrder}\n\n${text}`,
+        ].join("\n\n");
+      } else {
+        const incumbentLine = store.state.incumbent
+          ? `Protected incumbent (do not silently overwrite without restore path): ${JSON.stringify(store.state.incumbent)}`
+          : "Protected incumbent: none recorded yet.";
+        const directionLine = [
+          options?.direction ? `Direction: ${options.direction}` : "",
+          options?.intent ? `Intent: ${options.intent}` : "",
+          options?.decision ? `Decision: ${options.decision}` : "",
+          options?.scopeStatus ? `Scope: ${options.scopeStatus}` : "",
+        ].filter(Boolean).join(" | ");
+        prompt = [
+          `Project: ${store.state.project}`, `Cycle: ${store.state.id}; round: ${store.state.round}`,
+          ...(directionLine ? [directionLine] : []),
+          ...(contractLines.length ? [contractLines.join("\n")] : []),
+          incumbentLine,
+          ...(normalizedStretchTarget
+            ? [`Stretch target (pure quantitative target — zero prescribed method): ${normalizedStretchTarget}`]
+            : []),
+          `Request keys MUST begin with ${store.state.id}-`,
+          `Goal and hard constraints:\n${store.state.goal}`,
+          `Output directory: ${join(store.directory, store.roundPath("."))}`,
+          `Main artifact: ${join(store.directory, store.roundPath("artifact.md"))}`,
+          `Work order file: ${workOrder}\n\n${text}`,
+        ].join("\n\n");
+      }
+      const worker = await this.worker("executor", prompt, {
+        ctx, project: store.state.project, deadline: store.state.deadline,
+        signal: operationSignal, tracker: this.tracker(), sessionDir: join(store.directory, store.roundPath("session")),
+        ...(cleanWorkDir ? { workDir: cleanWorkDir, cleanReset: true } : {}),
+      });
       rawReply = worker.text;
       result = worker.text + `\n\nPi session: ${worker.sessionFile || "in-memory"}\nReported model usage: ${JSON.stringify(worker.usage)}\n`;
       await this.waitRuns(operationSignal);
@@ -406,8 +637,10 @@ export class ResearchCycle {
         const artifact = join(store.directory, store.roundPath("artifact.md"));
         const hasArtifact = await access(artifact).then(() => true, () => false);
         const artifactSummary = hasArtifact ? summarizeHandover(await readFile(artifact, "utf8").catch(() => rawReply)) : summarizeHandover(rawReply);
+        const cleanWorkLine = cleanWorkDir ? `Clean-reset workspace: ${cleanWorkDir}\n` : "";
         store.state.result = await store.file(store.roundPath("result.md"), result +
           `\n\nPrimary artifact: ${hasArtifact ? artifact : "Unavailable; complete reply retained above."}\n` +
+          cleanWorkLine +
           `\n\n## Actual run receipts\n\n${JSON.stringify(receipts, null, 2)}\n`);
         store.state.ledger = store.state.ledger || [];
         store.state.ledger.push({
@@ -416,6 +649,8 @@ export class ResearchCycle {
           intent: options?.intent,
           decision: options?.decision,
           scopeStatus: options?.scopeStatus,
+          ...(options?.cleanReset ? { cleanReset: true } : {}),
+          ...(normalizedStretchTarget ? { stretchTarget: normalizedStretchTarget } : {}),
           outcome,
           summary: artifactSummary,
           gitRef: postGitRef,
