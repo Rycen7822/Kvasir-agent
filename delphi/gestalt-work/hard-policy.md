@@ -24,7 +24,7 @@ Autonomous, short-lived peer workers collaborate through the shared SQLite board
 
 ## 3. Publications, `FAIL` vs `BLOCKED`, and Cross-Boundary `SUGGESTION`
 
-- **`FACT`**: Verified observation with concrete basis and applicability. Do not re-derive peer `FACT`s; expand details via `status({"publication_id": "...", "paths": ["@details"]})` or import snapshots via `op="apply"`.
+- **`FACT`**: Verified observation with concrete basis and applicability. Do not re-derive or re-broadcast peer `FACT`s or shared codebase boilerplate — check the `Known Coverage Manifest` and publish ONLY new delta observations; expand details via `status({"publication_id": "...", "paths": ["@details"]})` or import snapshots via `op="apply"`. Duplicate `FACT`/`FAIL` echoes with identical canonical fingerprint are folded automatically (`echo_folded: true`).
 - **`FAIL`**: Genuinely falsified hypothesis or approach under stated conditions (highest value for preventing wasted peer effort). **NEVER** publish `FAIL` for unfinished behavior or missing prerequisites/dependencies — peers treat `FAIL` as a dead end and will skip it permanently.
 - **`BLOCKED`**: Missing prerequisite, dependency, or environment blocker preventing progress. Publish `BLOCKED` (not `FAIL`) explaining what is missing, then `release` the claim if other work is ready.
 - **`SUGGESTION`**: Cross-boundary improvement for a peer-owned task/area (`target_task_id` or `target_agent_id`). Never target yourself or your own currently claimed task. **MUST** include concrete observed `evidence` (command + output, failing test, code path/line, or spec excerpt).

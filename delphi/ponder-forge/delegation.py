@@ -4,11 +4,11 @@ import json
 import re
 
 try:
-    from .claims import sha256_text
+    from .claims import _is_verifier_role, held_sources_manifest, sha256_text
     from .planner import plan_run, require_active_run, task_board
     from .strategy import worker_prompt
 except ImportError:
-    from claims import sha256_text
+    from claims import _is_verifier_role, held_sources_manifest, sha256_text
     from planner import plan_run, require_active_run, task_board
     from strategy import worker_prompt
 
@@ -50,6 +50,21 @@ def _attach_reports(store, run_id: str, prompt: str) -> tuple[str, list[dict]]:
     return ATTACH.sub(replace, prompt), frozen
 
 
+def _format_held_sources_manifest(held: list[dict]) -> str:
+    lines = [
+        "\n\n# Already-Held Sources Manifest (Back-Channel — Delta-Only Disclosure)",
+        "The coordinator already holds evidence from the following canonical primary origins:",
+    ]
+    for item in held:
+        lines.append(f"- [{item['fingerprint']}] {item['origin']} (held by {item['report_count']} report(s))")
+    lines.append(
+        "Rule: Do NOT repeat or re-summarize findings already established by these held origins. "
+        "Report ONLY missing/unheld primary origins, independent derivations/computations, "
+        "or direct counterexamples / finer-grained atoms that contradict or extend a held origin."
+    )
+    return "\n".join(lines) + "\n"
+
+
 def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allocation_ids: list[str] | None = None) -> dict:
     run = require_active_run(store, run_id)
     # Old runs may retain retired topology settings; only the batch size is relevant now.
@@ -64,6 +79,7 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
         if allocation_ids is not None and (len(allocation_ids) != len(items) or len(set(allocation_ids)) != len(items)):
             raise ValueError("allocation identities must match the assignment batch")
         board = {x["id"]: x for x in task_board(store, run_id)}
+        held_manifest = held_sources_manifest(store, run_id)
         normalized, names = [], set()
         for item in items:
             if not isinstance(item, dict):
@@ -84,9 +100,12 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
             frozen_inputs = item.get("frozen_inputs")
             if frozen_inputs is not None and not isinstance(frozen_inputs, dict):
                 raise ValueError("frozen_inputs must be a JSON object")
-            normalized.append((name, prompt, role, list(dict.fromkeys(ids)), frozen_attachments, frozen_inputs))
+            task_held = held_manifest if (held_manifest and not _is_verifier_role(name)) else []
+            if task_held:
+                prompt += _format_held_sources_manifest(task_held)
+            normalized.append((name, prompt, role, list(dict.fromkeys(ids)), frozen_attachments, frozen_inputs, task_held))
         selected = []
-        for index, (name, prompt, role, ids, frozen_attachments, frozen_inputs) in enumerate(normalized):
+        for index, (name, prompt, role, ids, frozen_attachments, frozen_inputs, task_held) in enumerate(normalized):
             task_id = allocation_ids[index] if allocation_ids else None
             task = store.get_task(task_id) if task_id else None
             raw = {"agent": name, "system_prompt": role, "task_ids": ids}
@@ -94,15 +113,23 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
                 raw["frozen_attachments"] = frozen_attachments
             if frozen_inputs:
                 raw["frozen_inputs"] = frozen_inputs
-            if task and (task["run_id"] != run_id or json.loads(task["raw_json"] or "{}") != raw):
-                raise ValueError("allocation identity belongs to a different assignment")
-            task = task or store.create_task(run_id, name, prompt, context=worker_prompt(name, role)
-                    + f"\n# Current assignment\nOriginal question: {run['user_goal']}\n"
-                    + f"Constraints: {json.loads(run.get('config_json') or '{}').get('constraints', '')}\n",
-                raw=raw, task_id=task_id)
+            if task:
+                existing_raw = {k: v for k, v in json.loads(task["raw_json"] or "{}").items() if k != "held_sources_manifest"}
+                if task["run_id"] != run_id or existing_raw != raw:
+                    raise ValueError("allocation identity belongs to a different assignment")
+            else:
+                if task_held:
+                    raw["held_sources_manifest"] = [
+                        {"origin": x["origin"], "fingerprint": x["fingerprint"], "report_count": x["report_count"]}
+                        for x in task_held
+                    ]
+                task = store.create_task(run_id, name, prompt, context=worker_prompt(name, role)
+                        + f"\n# Current assignment\nOriginal question: {run['user_goal']}\n"
+                        + f"Constraints: {json.loads(run.get('config_json') or '{}').get('constraints', '')}\n",
+                    raw=raw, task_id=task_id)
             selected.append(task)
         # Bind logical owners; this does not claim execution or resolve a research question.
-        updates = [{"id": tid, "owners": [name]} for name, _, _, ids, _, _ in normalized for tid in ids]
+        updates = [{"id": tid, "owners": [name]} for name, _, _, ids, _, _, _ in normalized for tid in ids]
         if updates:
             plan_run(store, run_id, {"tasks": updates})
     # Old lane/child records stay in history; do not dispatch their retired nested prompts.
@@ -121,6 +148,8 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
             entry["frozen_attachments"] = raw["frozen_attachments"]
         if raw.get("frozen_inputs"):
             entry["frozen_inputs"] = raw["frozen_inputs"]
+        if raw.get("held_sources_manifest"):
+            entry["held_sources_manifest"] = raw["held_sources_manifest"]
         assignments.append(entry)
     return {"run_id": run_id, "assignments": assignments,
             "execution_owner": "native_host",

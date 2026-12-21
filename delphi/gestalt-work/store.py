@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -96,6 +97,27 @@ def _load_json_dict(raw: str | None) -> dict:
     except ValueError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _norm_note_text(text: str | None) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower()).strip(" .;,:")
+
+
+def _note_echo_fingerprint(
+    kind: str,
+    summary: str,
+    file_names: list[str],
+    evidence: str | None = None,
+    details: str | None = None,
+) -> str:
+    payload = {
+        "kind": kind,
+        "summary": _norm_note_text(summary),
+        "files": sorted(file_names),
+        "evidence": _norm_note_text(evidence),
+        "details": _norm_note_text(details),
+    }
+    return hashlib.sha256(canonical(payload).encode("utf-8")).hexdigest()[:16]
 
 
 class GestaltStore:
@@ -1070,6 +1092,90 @@ class GestaltStore:
             "detail_path": frozen["detail_path"],
         }
 
+    def _fold_hard_note_echo(self, conn, run_id: str, kind: str, payload: dict, frozen: dict) -> dict | None:
+        fp = _note_echo_fingerprint(
+            kind,
+            payload["summary"],
+            [f["name"] for f in frozen["files"]],
+            payload.get("evidence"),
+            payload.get("details"),
+        )
+        prior_rows = conn.execute(
+            "select * from publications where run_id=? and kind=? order by sequence asc",
+            (run_id, kind),
+        ).fetchall()
+        for row in prior_rows:
+            existing_pub = _normalize(row, "publications")
+            existing_files = json.loads(existing_pub["files_json"])
+            existing_details = None
+            if existing_pub["detail_path"] and Path(existing_pub["detail_path"]).is_file():
+                try:
+                    existing_details = Path(existing_pub["detail_path"]).read_text(encoding="utf-8")
+                except OSError:
+                    existing_details = None
+            existing_fp = _note_echo_fingerprint(
+                kind,
+                existing_pub["summary"],
+                [f["name"] for f in existing_files],
+                existing_pub.get("evidence"),
+                existing_details,
+            )
+            if existing_fp == fp:
+                sequence = self._event(
+                    conn,
+                    run_id,
+                    payload["agent_id"],
+                    "publication_echo_folded",
+                    {
+                        "duplicate_of": existing_pub["publication_id"],
+                        "kind": kind,
+                        "fingerprint": fp,
+                        "summary": payload["summary"][:300],
+                    },
+                )
+                return {
+                    "publication_id": existing_pub["publication_id"],
+                    "duplicate_of": existing_pub["publication_id"],
+                    "echo_folded": True,
+                    "fingerprint": fp,
+                    "sequence": sequence,
+                    "files": existing_files,
+                    "detail_path": existing_pub["detail_path"],
+                }
+        return None
+
+    def _known_coverage(self, conn, run_id: str) -> dict:
+        done_rows = conn.execute(
+            "select task_id, title, merge_commit from tasks where run_id=? and state='done' "
+            "order by created_ns desc limit 15",
+            (run_id,),
+        ).fetchall()
+        fail_rows = conn.execute(
+            "select publication_id, summary from publications where run_id=? and kind='FAIL' "
+            "order by sequence desc limit 10",
+            (run_id,),
+        ).fetchall()
+        fact_count = conn.execute(
+            "select count(*) from publications where run_id=? and kind='FACT'",
+            (run_id,),
+        ).fetchone()[0]
+        folded_echo_count = conn.execute(
+            "select count(*) from events where run_id=? and kind='publication_echo_folded'",
+            (run_id,),
+        ).fetchone()[0]
+        return {
+            "completed_tasks": [
+                {"task_id": r["task_id"], "title": r["title"][:160], "merge_commit": r["merge_commit"]}
+                for r in done_rows
+            ],
+            "falsified_fails": [
+                {"publication_id": r["publication_id"], "summary": r["summary"][:180]}
+                for r in fail_rows
+            ],
+            "fact_count": fact_count,
+            "folded_echo_count": folded_echo_count,
+        }
+
     def publish(self, run_id: str, request_id: str, payload: dict) -> dict:
         cached = self.cached(run_id, request_id, "update", payload)
         if cached:
@@ -1118,6 +1224,10 @@ class GestaltStore:
                         payload["claim_version"],
                     ):
                         raise ValueError("Stale claim or another owner; completion was not saved")
+                if current_run.get("mode") == "hard" and payload["op"] == "note" and kind in {"FACT", "FAIL"}:
+                    folded = self._fold_hard_note_echo(conn, run_id, kind, payload, frozen)
+                    if folded is not None:
+                        return folded
                 result = self._insert_publication(conn, run_id, publication_id, payload, frozen)
                 if payload["op"] == "done":
                     conn.execute(
@@ -1703,6 +1813,8 @@ class GestaltStore:
             }
             if worker_alerts is not None:
                 result["alerts"] = worker_alerts
+            if run.get("mode") == "hard":
+                result["known_coverage"] = self._known_coverage(conn, run_id)
             return result
 
     def expand(self, run_id: str, publication_id: str, *, paths: list[str] | None = None,

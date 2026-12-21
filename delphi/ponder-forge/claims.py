@@ -6,6 +6,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 try:
     from .planner import require_active_run, task_board
@@ -22,14 +23,191 @@ VERDICTS = frozenset({"pass", "revise", "inconclusive"})
 CHALLENGE_OUTCOMES = frozenset({"dismiss", "sustain"})
 FORBIDDEN_CALLER_TRUST_FIELDS = frozenset({
     "current_trust", "satisfaction", "derived_status", "blocked_by", "laundered_from",
+    "distinct_origin_count", "supporter_report_count", "single_origin_echo_risk",
 })
 _NON_CORE_WS = re.compile(r"\s+")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _VERIFIER_ROLES = ("final_verifier", "local_verifier", "report_checker", "verifier")
+_ARXIV_ID_RE = re.compile(r"(?:arxiv\.org/(?:abs|pdf|html)/|arxiv:\s*)(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?", re.I)
+_DOI_RE = re.compile(r"(?:(?:dx\.)?doi\.org/|doi:\s*)(10\.\d{4,9}/[^\s<>\"'`)\]]+)", re.I)
+_URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.I)
+_HF_URI_RE = re.compile(r"hf://[^\s<>\"'`)\]]+", re.I)
+_TRAILING_PUNCT = ".,;:)]}>\"'"
 
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def canonicalize_origin(raw: str) -> str:
+    """Normalize a source/origin reference so copies of the same primary source share one key."""
+    cleaned = raw.strip().rstrip(_TRAILING_PUNCT)
+    if not cleaned:
+        return ""
+    arxiv_match = _ARXIV_ID_RE.search(cleaned)
+    if arxiv_match:
+        return f"arxiv:{arxiv_match.group(1)}"
+    doi_match = _DOI_RE.search(cleaned)
+    if doi_match:
+        return f"doi:{doi_match.group(1).rstrip(_TRAILING_PUNCT).lower()}"
+    if cleaned.lower().startswith(("http://", "https://")):
+        parts = urlsplit(cleaned)
+        host = parts.netloc.lower()
+        path = parts.path.rstrip("/") or ""
+        return urlunsplit(("https", host, path, parts.query, ""))
+    if cleaned.lower().startswith("hf://"):
+        return cleaned.rstrip("/")
+    return _NON_CORE_WS.sub(" ", cleaned)
+
+
+def origin_fingerprint(origin: str) -> str:
+    """8-byte (16-hex-char) AgentEcho-style SHA-256 fingerprint of a canonical origin."""
+    return sha256_text(canonicalize_origin(origin))[:16]
+
+
+def unique_canonical_origins(items) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, str):
+            canon = canonicalize_origin(item)
+            if canon and canon not in seen:
+                seen.add(canon)
+                out.append(canon)
+    return out
+
+
+def extract_origins_from_text(text: str) -> list[str]:
+    """Extract and canonicalize unique primary-source origins (URLs, arXiv IDs, DOIs, hf://) from text."""
+    if not isinstance(text, str) or not text:
+        return []
+    matches = (m.group(0) for pattern in (_URL_RE, _ARXIV_ID_RE, _DOI_RE, _HF_URI_RE) for m in pattern.finditer(text))
+    return unique_canonical_origins(matches)
+
+
+def report_origins(report: dict[str, Any]) -> list[str]:
+    """Return deduplicated canonical origins associated with a report row."""
+    raw = json.loads(report.get("raw_json") or "{}")
+    combined: list[str] = []
+    for key in ("extracted_origins", "origins", "sources"):
+        vals = raw.get(key)
+        if isinstance(vals, list):
+            combined.extend(vals)
+    if not combined:
+        return extract_origins_from_text(raw.get("content") or report.get("summary") or "")
+    return unique_canonical_origins(combined)
+
+
+def partition_report_origins(
+    reports: list[dict[str, Any]],
+) -> tuple[dict[str, list[str]], int, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Group canonical origins across reports into shared (>=2 reports) and unique (1 report) buckets."""
+    report_origin_map: dict[str, list[str]] = {}
+    origin_to_reports: dict[str, list[str]] = {}
+    total_mentions = 0
+    for row in reports:
+        rid = row["report_id"]
+        origins = report_origins(row)
+        report_origin_map[rid] = origins
+        total_mentions += len(origins)
+        for origin in origins:
+            origin_to_reports.setdefault(origin, []).append(rid)
+
+    shared_origins = [
+        {
+            "origin": origin,
+            "fingerprint": origin_fingerprint(origin),
+            "report_count": len(rids),
+            "report_ids": rids,
+        }
+        for origin, rids in sorted(origin_to_reports.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        if len(rids) >= 2
+    ]
+    unique_origins = [
+        {
+            "origin": origin,
+            "fingerprint": origin_fingerprint(origin),
+            "report_id": rids[0],
+        }
+        for origin, rids in sorted(origin_to_reports.items())
+        if len(rids) == 1
+    ]
+    return report_origin_map, total_mentions, shared_origins, unique_origins
+
+
+def held_sources_manifest(store, run_id: str, *, max_items: int = 30) -> list[dict[str, Any]]:
+    """Build a bounded canonical source-holding manifest from collected non-verifier reports and claims."""
+    by_origin: dict[str, dict[str, Any]] = {}
+    for row in store.list_rows("reports", run_id):
+        if _is_verifier_role(row.get("role")):
+            continue
+        rid = row["report_id"]
+        for origin in report_origins(row):
+            entry = by_origin.setdefault(origin, {
+                "origin": origin,
+                "fingerprint": origin_fingerprint(origin),
+                "report_ids": [],
+            })
+            if rid not in entry["report_ids"]:
+                entry["report_ids"].append(rid)
+    for claim in _load_claims_raw(store, run_id).values():
+        for origin in unique_canonical_origins(claim.get("evidence_origins") or []):
+            by_origin.setdefault(origin, {
+                "origin": origin,
+                "fingerprint": origin_fingerprint(origin),
+                "report_ids": [claim["report_id"]] if claim.get("report_id") else [],
+            })
+    items = [{**entry, "report_count": len(entry["report_ids"])} for entry in by_origin.values()]
+    items.sort(key=lambda x: (-x["report_count"], x["origin"]))
+    return items[:max_items]
+
+
+def compute_echo_metrics(
+    store,
+    run_id: str,
+    claims: dict[str, dict[str, Any]] | None = None,
+    reports: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute P2 source-echo ratio, duplicate/unique origins, and per-claim single-origin echo risk."""
+    claims = claims if claims is not None else _load_claims_raw(store, run_id)
+    reports = reports if reports is not None else store.list_rows("reports", run_id)
+    research_reports = [row for row in reports if not _is_verifier_role(row.get("role"))]
+    report_origin_map, total_mentions, duplicate_origins, unique_origins = partition_report_origins(research_reports)
+    unique_count = len(duplicate_origins) + len(unique_origins)
+    source_echo_ratio = round(1.0 - (unique_count / total_mentions), 4) if total_mentions > 0 else 0.0
+
+    per_claim: dict[str, dict[str, Any]] = {}
+    single_origin_echo_claims: list[str] = []
+    for cid, claim in claims.items():
+        supporters = list(dict.fromkeys(
+            ([claim["report_id"]] if claim.get("report_id") else [])
+            + list(claim.get("supporting_report_ids") or [])
+        ))
+        explicit = unique_canonical_origins(claim.get("evidence_origins") or [])
+        canon_origins = explicit or list(dict.fromkeys(
+            o for rid in supporters for o in report_origin_map.get(rid, [])
+        ))
+        supporter_count = len(supporters)
+        distinct_origin_count = len(canon_origins)
+        echo_risk = bool(supporter_count >= 2 and distinct_origin_count == 1)
+        if echo_risk:
+            single_origin_echo_claims.append(cid)
+        per_claim[cid] = {
+            "evidence_origins": canon_origins,
+            "distinct_origin_count": distinct_origin_count,
+            "supporter_report_count": supporter_count,
+            "single_origin_echo_risk": echo_risk,
+        }
+
+    return {
+        "total_origin_mentions": total_mentions,
+        "unique_origin_count": unique_count,
+        "source_echo_ratio": source_echo_ratio,
+        "duplicate_origins": duplicate_origins,
+        "unique_origins": unique_origins,
+        "single_origin_echo_claims": sorted(single_origin_echo_claims),
+        "per_claim": per_claim,
+    }
 
 
 def _canonical_text(value: str) -> str:
@@ -104,6 +282,8 @@ def _load_claims_raw(store, run_id: str) -> dict[str, dict[str, Any]]:
             "scope": scope,
             "assumptions": assumptions,
             "report_id": row.get("report_id"),
+            "supporting_report_ids": list(raw.get("supporting_report_ids") or []),
+            "evidence_origins": list(raw.get("evidence_origins") or []),
             "board_task_id": raw.get("board_task_id"),
             "depends_on": list(raw.get("depends_on") or []),
             "support_body_hash": raw.get("support_body_hash") or support_body_hash(
@@ -147,6 +327,14 @@ def register_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, An
         report_id = item.get("report_id")
         if report_id is not None and (not isinstance(report_id, str) or report_id not in report_ids):
             raise ValueError(f"report_id does not belong to this run: {report_id}")
+        supporting_raw = item.get("supporting_report_ids", [])
+        if not isinstance(supporting_raw, list) or any(not isinstance(r, str) or r not in report_ids for r in supporting_raw):
+            raise ValueError("supporting_report_ids must list valid report_ids in this run")
+        supporting_report_ids = list(dict.fromkeys(supporting_raw))
+        origins_raw = item.get("evidence_origins", [])
+        if not isinstance(origins_raw, list) or any(not isinstance(o, str) or not o.strip() for o in origins_raw):
+            raise ValueError("evidence_origins must be a list of nonempty strings")
+        evidence_origins = unique_canonical_origins(origins_raw)
         board_task_id = item.get("board_task_id")
         if board_task_id is not None and (not isinstance(board_task_id, str) or board_task_id not in board_ids):
             raise ValueError(f"board_task_id does not belong to this run: {board_task_id}")
@@ -164,6 +352,8 @@ def register_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, An
             "scope": scope.strip(),
             "assumptions": [a.strip() for a in assumptions],
             "report_id": report_id,
+            "supporting_report_ids": supporting_report_ids,
+            "evidence_origins": evidence_origins,
             "board_task_id": board_task_id,
             "depends_on": deps,
             "support_body_hash": body_hash,
@@ -196,6 +386,8 @@ def register_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, An
                 "evidence_kind": item["evidence_kind"],
                 "scope": item["scope"],
                 "assumptions": item["assumptions"],
+                "supporting_report_ids": item["supporting_report_ids"],
+                "evidence_origins": item["evidence_origins"],
                 "board_task_id": item["board_task_id"],
                 "depends_on": item["depends_on"],
                 "support_body_hash": item["support_body_hash"],
@@ -550,7 +742,8 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
                 "draft_sha256": raw.get("draft_sha256"),
             }
 
-    # 3. Assign direct trust + anti-laundering inheritance.
+    # 3. Assign direct trust, anti-laundering inheritance, and origin-independence telemetry.
+    echo = compute_echo_metrics(store, run_id, claims=claims, reports=reports)
     derived: dict[str, dict[str, Any]] = {}
     for cid, claim in claims.items():
         bhash = claim["support_body_hash"]
@@ -571,6 +764,7 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
             trust = "unverified"
         derived[cid] = {
             **claim,
+            **echo["per_claim"][cid],
             "current_trust": trust,
             "blocked_by": [],
             "laundered_from": laundered_from,
@@ -622,6 +816,7 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
             needs_research_repair = True
             break
 
+    echo_public = {k: v for k, v in echo.items() if k != "per_claim"}
     return {
         "claims": list(derived.values()),
         "claim_counts": {
@@ -633,6 +828,7 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
         "latest_final_verdict": latest_final,
         "latest_confirmation": latest_confirmation,
         "needs_research_repair": needs_research_repair,
+        "echo_metrics": echo_public,
     }
 
 
@@ -702,6 +898,10 @@ def build_claim_map(
             "current_trust": claim["current_trust"],
             "blocked_by": claim["blocked_by"],
             "report_id": claim["report_id"],
+            "evidence_origins": claim.get("evidence_origins", []),
+            "distinct_origin_count": claim.get("distinct_origin_count", 0),
+            "supporter_report_count": claim.get("supporter_report_count", 0),
+            "single_origin_echo_risk": claim.get("single_origin_echo_risk", False),
             "confirmed_verdict_ids": claim["confirmed_verdict_ids"],
             "support_body_hash": claim["support_body_hash"],
         }
@@ -759,6 +959,7 @@ def build_claim_map(
             "open_challenges": trust["open_challenges"],
             "needs_research_repair": trust["needs_research_repair"],
         },
+        "echo_metrics": trust.get("echo_metrics", {}),
         "embedded_receipts": receipts,
         "editorial_gaps": list(dict.fromkeys(gaps)),
     }

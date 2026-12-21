@@ -5,9 +5,29 @@ from datetime import datetime
 import hashlib
 import re
 import shutil
+from urllib.parse import urlsplit, urlunsplit
 
 from .evidence_contracts import EvidenceError, read_json, validate_document
 from .research_state import ResearchState, now, within
+
+_ARXIV_RE = re.compile(r"(?:arxiv\.org/(?:abs|pdf|html)/|arxiv:\s*)(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?", re.I)
+_DOI_RE = re.compile(r"(?:(?:dx\.)?doi\.org/|doi:\s*)(10\.\d{4,9}/[^\s<>\"'`)\]]+)", re.I)
+
+
+def _canonical_origin(raw: str) -> str:
+    cleaned = raw.strip().rstrip(".,;:)]}>\"'")
+    if not cleaned:
+        return ""
+    m = _ARXIV_RE.search(cleaned)
+    if m:
+        return f"arxiv:{m.group(1)}"
+    m = _DOI_RE.search(cleaned)
+    if m:
+        return f"doi:{m.group(1).rstrip('.,;:)]}>\"\'').lower()}"
+    if cleaned.lower().startswith(("http://", "https://")):
+        parts = urlsplit(cleaned)
+        return urlunsplit(("https", parts.netloc.lower(), parts.path.rstrip("/") or "", parts.query, ""))
+    return re.sub(r"\s+", " ", cleaned)
 
 
 def negative_result_summary(meta):
@@ -292,3 +312,73 @@ class ResearchRecords:
                          "status": "stale_or_invalid" if failures else ("checked_with_limits" if limitations else "checked"),
                          "scientific_validity": "not_assessed"})
         return sorted(set(all_issues)), rows
+
+    def echo_diagnostics(self, record_ids):
+        """P2 observability: compute source-echo ratio and single-origin pseudo-corroboration across records."""
+        resolved_cache: dict[tuple[str, str | None], dict | None] = {}
+        origin_memo: dict[tuple[str, str], set[str]] = {}
+
+        def safe_resolve(record_id, revision=None):
+            cache_key = (record_id, revision)
+            if cache_key not in resolved_cache:
+                try:
+                    resolved_cache[cache_key] = self.resolve(record_id, revision)
+                except (EvidenceError, OSError, KeyError, TypeError, ValueError):
+                    resolved_cache[cache_key] = None
+            return resolved_cache[cache_key]
+
+        def collect_origins(record_id, revision=None, stack=()):
+            saved = safe_resolve(record_id, revision)
+            if saved is None:
+                return set()
+            key = (record_id, saved["revision"])
+            if key in stack or len(stack) >= 50:
+                return set()
+            if key in origin_memo:
+                return origin_memo[key]
+            doc = saved["document"]
+            origins: set[str] = set()
+            if doc["kind"] == "source":
+                meta = doc["metadata"]
+                primary = _canonical_origin(str(meta.get("url") or meta.get("source_id") or ""))
+                origins.add(primary or f"source:{record_id}")
+            for rid in self._declared_run_ids(doc):
+                origins.add(f"run:{rid}")
+            for ref in self.references(doc):
+                origins |= collect_origins(ref["record_id"], ref["revision"], (*stack, key))
+            origin_memo[key] = origins
+            return origins
+
+        origin_to_records: dict[str, list[str]] = {}
+        sole_origin_claims: dict[str, list[str]] = {}
+        total_mentions = 0
+        for record_id in dict.fromkeys(record_ids):
+            saved = safe_resolve(record_id)
+            kind = saved["document"]["kind"] if saved else "unknown"
+            origins = sorted(collect_origins(record_id))
+            total_mentions += len(origins)
+            for origin in origins:
+                origin_to_records.setdefault(origin, []).append(record_id)
+            if kind in {"claim", "review"} and len(origins) == 1:
+                sole_origin_claims.setdefault(origins[0], []).append(record_id)
+
+        unique_count = len(origin_to_records)
+        echo_ratio = round(1.0 - (unique_count / total_mentions), 4) if total_mentions > 0 else 0.0
+        duplicate_origins = [
+            {"origin": origin, "record_count": len(rids), "record_ids": rids}
+            for origin, rids in sorted(origin_to_records.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+            if len(rids) >= 2
+        ]
+        single_origin_echo_groups = [
+            {"origin": origin, "record_ids": rids}
+            for origin, rids in sorted(sole_origin_claims.items())
+            if len(rids) >= 2
+        ]
+        return {
+            "total_origin_mentions": total_mentions,
+            "unique_origin_count": unique_count,
+            "source_echo_ratio": echo_ratio,
+            "duplicate_origins": duplicate_origins,
+            "single_origin_echo_groups": single_origin_echo_groups,
+            "single_origin_echo_risk": bool(single_origin_echo_groups),
+        }

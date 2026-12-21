@@ -291,3 +291,105 @@ def test_delphi_api_update_claims_and_frozen_manifest(tmp_path, monkeypatch):
 
     status = dispatch_call({"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id})
     assert status["claims_summary"]["claim_counts"] == {"unverified": 1}
+    assert status["echo_summary"]["total_origin_mentions"] == 0
+
+
+def test_backchannel_held_sources_origin_independence_and_echo_metrics(state, run, tmp_path):
+    from strategy import coordinator_prompt
+
+    rid = run["run_id"]
+    _resolve_board(state, rid)
+
+    # Wave 1: two workers cite the SAME arXiv paper via different URL variants; worker 2 also cites a unique counterexample.
+    w1, w2 = prepare_delegations(state, rid, {"tasks": [
+        {"agent": "search_a", "prompt": "Investigate branch A"},
+        {"agent": "search_b", "prompt": "Investigate branch B"},
+    ]})["assignments"]
+    assert "Already-Held Sources Manifest" not in w1["prompt"]
+    rep1 = ingest_report(state, {
+        "run_id": rid, "task_id": w1["task_id"],
+        "content": "Supported by https://arxiv.org/abs/2612.24280v1 showing echo collapse.",
+        "evidence_kind": "retrieved",
+    })
+    rep2 = ingest_report(state, {
+        "run_id": rid, "task_id": w2["task_id"],
+        "content": "See https://arxiv.org/pdf/2612.24280v2.pdf and counterexample https://example.org/counterexample?id=7.",
+        "evidence_kind": "retrieved",
+    })
+    assert rep1["extracted_origins"] == ["arxiv:2612.24280"]
+    assert rep2["extracted_origins"] == ["arxiv:2612.24280", "https://example.org/counterexample?id=7"]
+
+    # Register one claim supported by two workers repeating the same single origin (echo risk!) and one lone-origin claim.
+    reg = register_claims(state, rid, {"claims": [
+        {
+            "claim_id": "C_echo",
+            "statement": "Shared paper claim repeated by both workers.",
+            "evidence_kind": "retrieved",
+            "report_id": rep1["report_id"],
+            "supporting_report_ids": [rep2["report_id"]],
+            "evidence_origins": ["https://arxiv.org/abs/2612.24280v1"],
+        },
+        {
+            "claim_id": "C_unique",
+            "statement": "Counterexample found only by worker B.",
+            "evidence_kind": "retrieved",
+            "report_id": rep2["report_id"],
+            "evidence_origins": ["https://example.org/counterexample?id=7"],
+        },
+    ]})
+    by_id = {c["claim_id"]: c for c in reg["claims"]}
+    assert by_id["C_echo"]["distinct_origin_count"] == 1
+    assert by_id["C_echo"]["supporter_report_count"] == 2
+    assert by_id["C_echo"]["single_origin_echo_risk"] is True
+    assert by_id["C_unique"]["distinct_origin_count"] == 1
+    assert by_id["C_unique"]["supporter_report_count"] == 1
+    assert by_id["C_unique"]["single_origin_echo_risk"] is False
+    echo = reg["echo_metrics"]
+    assert echo["total_origin_mentions"] == 3
+    assert echo["unique_origin_count"] == 2
+    assert echo["source_echo_ratio"] == round(1 - 2 / 3, 4)
+    assert echo["duplicate_origins"][0]["origin"] == "arxiv:2612.24280"
+    assert echo["duplicate_origins"][0]["report_count"] == 2
+    assert echo["unique_origins"][0]["origin"] == "https://example.org/counterexample?id=7"
+    assert echo["single_origin_echo_claims"] == ["C_echo"]
+
+    # Wave 2 non-verifier worker receives the back-channel Already-Held Sources Manifest; final_verifier does NOT (firewall).
+    w3 = prepare_delegations(state, rid, {"tasks": [{"agent": "search_c", "prompt": "Check remaining blind spots"}]})["assignments"][0]
+    assert "# Already-Held Sources Manifest (Back-Channel — Delta-Only Disclosure)" in w3["prompt"]
+    assert "arxiv:2612.24280" in w3["prompt"]
+    assert len(w3["held_sources_manifest"]) == 2
+    assert len(w3["held_sources_manifest"][0]["fingerprint"]) == 16
+
+    draft = "# Answer\nSynthesized answer preserving counterexample."
+    fv = verify_run(state, rid, {"mode": "final", "draft": draft})["assignments"][0]
+    assert "Already-Held Sources Manifest" not in fv["prompt"]
+    assert "Origin Independence (Anti-Echo)" in fv["system_prompt"]
+
+    # Local conflict arbitration highlights shared vs unique origins.
+    lv = verify_run(state, rid, {
+        "mode": "local",
+        "conflict": "Shared paper vs counterexample",
+        "report_ids": [rep1["report_id"], rep2["report_id"]],
+    })["assignments"][0]
+    assert "# Origin Independence Breakdown (Anti-Echo)" in lv["prompt"]
+    assert "arxiv:2612.24280" in lv["prompt"]
+    assert "https://example.org/counterexample?id=7" in lv["prompt"]
+    assert len(lv["frozen_inputs"]["origin_breakdown"]["shared_origins"]) == 1
+    assert len(lv["frozen_inputs"]["origin_breakdown"]["unique_origins"]) == 1
+
+    # Coordinator prompt enforces origin-independent corroboration while preserving <team_effort> suffix.
+    coord = coordinator_prompt(run)
+    assert "NEVER count multiple sub-agents repeating the same source" in coord
+    assert coord.endswith("<team_effort>max</team_effort>")
+
+    # Finalize writes echo_metrics and per-claim single_origin_echo_risk into claim-map.json.
+    record_verdict(state, rid, {
+        "verifier_mode": "final", "verifier_task_id": fv["task_id"],
+        "verdict": "pass", "repair_kind": "none", "rationale": "Verified.",
+        "confirmed_claim_ids": ["C_echo", "C_unique"],
+    })
+    final = render_final_report(state, rid, draft)
+    cmap = json.loads(Path(final["claim_map_path"]).read_text(encoding="utf-8"))
+    assert cmap["echo_metrics"]["single_origin_echo_claims"] == ["C_echo"]
+    cmap_by_id = {c["claim_id"]: c for c in cmap["claims"]}
+    assert cmap_by_id["C_echo"]["single_origin_echo_risk"] is True

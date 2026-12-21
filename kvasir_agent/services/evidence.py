@@ -432,7 +432,7 @@ class EvidenceService:
     def check(self, spec_path):
         self.ready()
         spec = self.document(spec_path, "check")
-        issues, evidence = [], []
+        issues, evidence, extra_report = [], [], {}
         integrity_check = "not_performed"
         assessment = {"execution": "not_assessed", "integrity": "not_assessed",
                       "comparability": "not_assessed", "statistical_support": "not_assessed", "review": "not_assessed"}
@@ -450,7 +450,9 @@ class EvidenceService:
             assessment["comparability"] = "declared_protocol_satisfied" if not issues else "incomplete"
         elif spec["target"] == "research":
             from .research_records import ResearchRecords
-            issues, evidence = ResearchRecords(str(self.state.project)).inspect(spec["record_ids"])
+            records_svc = ResearchRecords(str(self.state.project))
+            issues, evidence = records_svc.inspect(spec["record_ids"])
+            extra_report["echo_diagnostics"] = records_svc.echo_diagnostics(spec["record_ids"])
             if any(row.get("kind") == "review" for row in evidence):
                 assessment["review"] = "saved_bindings_checked" if not issues else "stale_or_invalid"
         elif spec["target"] == "claim_map":
@@ -496,7 +498,8 @@ class EvidenceService:
         report_id = "c_" + uuid4().hex
         report = {"schema_version": 1, "report_id": report_id, "created_at": now(), "spec": spec,
                   "status": "passed" if not issues else "failed", "issues": issues, "evidence": evidence,
-                  "assessment": assessment, "integrity_check": integrity_check, "scientific_validity": "not_assessed"}
+                  "assessment": assessment, "integrity_check": integrity_check, "scientific_validity": "not_assessed",
+                  **extra_report}
         with self.state.locked():
             self.ready()
             path = self.state.write(f"artifacts/checks/{report_id}.json", report)

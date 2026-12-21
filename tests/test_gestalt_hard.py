@@ -1325,3 +1325,85 @@ def test_hard_workflow_referee_watchdog_resets_stuck_generation_and_rotates(tmp_
     assert "- **Plateau Referee Resets**: 1" in final_md
     assert f"| 1 | {slot1['generations']} | 0 | 1 | {slot1['stop_reason']} |" in final_md
 
+
+def test_hard_mode_folds_duplicate_fact_fail_echoes_and_renders_known_coverage(tmp_path):
+    project = tmp_path / "proj-echo"
+    project.mkdir()
+    io_dir = tmp_path / "io-echo"
+    opened, call = _open_hard_session(project, io_dir, {"worker_count": 2, "workspace_mode": "files"}, goal="Anti-echo hard test")
+    run_id = opened["run_id"]
+
+    w1 = call("prepare", agent_id="s1-g1")
+    w2 = call("prepare", agent_id="s2-g1")
+    assert w1["ok"] and w2["ok"]
+    assert call("record", agent_id="s1-g1", status="started", host_agent_id="h1")["ok"]
+    assert call("record", agent_id="s2-g1", status="started", host_agent_id="h2")["ok"]
+
+    # Create and complete one task so Known Coverage Manifest includes completed tasks.
+    created = call("update", {"op": "reserve", "agent_id": "s1-g1", "title": "Implement core parser"})
+    assert created["ok"], created
+    t = created["task"]
+    done = call("update", {
+        "op": "done", "agent_id": "s1-g1", "task_id": t["task_id"],
+        "claim_version": t["claim_version"], "summary": "Implemented core parser; pytest tests/test_parser.py -> 5 passed.",
+    })
+    assert done["ok"], done
+
+    # First FACT and FAIL publish normally.
+    f1 = call("update", {"op": "note", "agent_id": "s1-g1", "kind": "FACT", "summary": "Config uses UTF-8 encoding."})
+    assert f1["ok"] and not f1.get("echo_folded")
+    fail1 = call("update", {
+        "op": "note", "agent_id": "s1-g1", "kind": "FAIL",
+        "summary": "Regex backtracking OOMs on 10MB logs (observed OOM in bench.py).",
+    })
+    assert fail1["ok"] and not fail1.get("echo_folded")
+
+    # Duplicate FACT and FAIL from peer (whitespace/case/punctuation variant) are folded cleanly.
+    f2 = call("update", {"op": "note", "agent_id": "s2-g1", "kind": "FACT", "summary": "  config uses UTF-8 encoding  "})
+    assert f2["ok"] and f2["echo_folded"] is True
+    assert f2["duplicate_of"] == f1["publication_id"]
+    fail2 = call("update", {
+        "op": "note", "agent_id": "s2-g1", "kind": "FAIL",
+        "summary": "regex backtracking OOMs on 10MB logs (observed OOM in bench.py) ",
+    })
+    assert fail2["ok"] and fail2["echo_folded"] is True
+    assert fail2["duplicate_of"] == fail1["publication_id"]
+
+    # A distinct FACT with new details is NOT folded.
+    f3 = call("update", {
+        "op": "note", "agent_id": "s2-g1", "kind": "FACT",
+        "summary": "Config uses UTF-8 encoding.", "details": "Also handles BOM headers.",
+    })
+    assert f3["ok"] and not f3.get("echo_folded")
+    assert f3["publication_id"] != f1["publication_id"]
+
+    # Retire/end s1-g1 and prepare generation 2 (s1-g2); fresh peer sees only ONE non-duplicate FAIL, and status exposes known_coverage + folded_echo_count.
+    assert call("update", {"op": "retire", "agent_id": "s1-g1", "outcome": "completed_slice", "summary": "Done slice"})["ok"]
+    assert call("record", agent_id="s1-g1", status="ended")["ok"]
+    w3 = call("prepare", {"followup_of": "s1-g1"}, agent_id="s1-g2")
+    assert w3["ok"], w3
+    st = call("status", {"agent_id": "s1-g2"})
+    assert st["ok"], st
+    assert len(st["alerts"]["new_peer_failures"]) == 1
+    assert st["alerts"]["new_peer_failures"][0]["publication_id"] == fail1["publication_id"]
+    kc = st["known_coverage"]
+    assert kc["fact_count"] == 2
+    assert kc["folded_echo_count"] == 2
+    assert any(item["title"] == "Implement core parser" for item in kc["completed_tasks"])
+    assert len(kc["falsified_fails"]) == 1
+
+    # build_worker_prompt embeds the Known Coverage Manifest for the next generation.
+    hard_wf = importlib.import_module("delphi.gestalt-work.hard_workflow")
+    bridge = hard_wf.CliBridge(
+        kvasir_root=ROOT, project=project, run_id=run_id,
+        state_dir=project / ".kvasir" / "delphi", tmp_dir=tmp_path, python_bin=sys.executable,
+    )
+    prompt = hard_wf.build_worker_prompt(
+        w2, st, bridge=bridge, slot_idx=2, gen=2, repo_dir=w2["workspace"],
+        workspace_mode="files", verify_cmd=None, integration_branch=None,
+    )
+    assert "Known Coverage Manifest" in prompt
+    assert "Implement core parser" in prompt
+    assert "Regex backtracking OOMs" in prompt
+    assert "duplicate echoes folded: 2" in prompt
+

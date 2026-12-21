@@ -161,6 +161,31 @@ def _format_directives(directives: list[dict[str, Any]]) -> str:
     )
 
 
+def _format_known_coverage(known_coverage: dict[str, Any] | None) -> str:
+    if not isinstance(known_coverage, dict):
+        return ""
+    completed = known_coverage.get("completed_tasks") or []
+    fails = known_coverage.get("falsified_fails") or []
+    if not completed and not fails:
+        return ""
+    lines = ["\n### Known Coverage Manifest (Back-Channel — Skip Already-Done & Falsified)"]
+    if completed:
+        lines.append("- Completed tasks (do NOT redo):")
+        for item in completed[:10]:
+            commit = f" @ {str(item['merge_commit'])[:10]}" if item.get("merge_commit") else ""
+            lines.append(f"  - `{item.get('task_id', '')}`: {item.get('title', '')}{commit}")
+    if fails:
+        lines.append("- Falsified `FAIL` dead ends (do NOT retry under same conditions):")
+        for item in fails[:8]:
+            lines.append(f"  - `{item.get('publication_id', '')}`: {item.get('summary', '')}")
+    lines.append(
+        f"- Distinct `FACT` notes: {known_coverage.get('fact_count', 0)} "
+        f"(duplicate echoes folded: {known_coverage.get('folded_echo_count', 0)}). "
+        "Publish ONLY new delta `FACT`/`FAIL` observations not already covered."
+    )
+    return "\n".join(lines) + "\n"
+
+
 def build_worker_prompt(
     prep: dict[str, Any],
     status_view: dict[str, Any],
@@ -181,6 +206,7 @@ def build_worker_prompt(
     gen_stats = status_view.get("generation_stats") or {}
     ready_ids = status_view.get("ready_task_ids") or []
     open_sugs = status_view.get("open_suggestions") or []
+    coverage_block = _format_known_coverage(status_view.get("known_coverage"))
 
     cli_cmd = prep.get("cli_command") or []
     cli_cmd_str = " ".join(shlex.quote(str(x)) for x in cli_cmd) if cli_cmd else ""
@@ -238,7 +264,7 @@ def build_worker_prompt(
         f"- Progress: completed={gen_stats.get('completed_tasks', 0)}, open={gen_stats.get('open_tasks', 0)}, "
         f"ready={len(ready_ids)} ({', '.join(ready_ids[:8]) if ready_ids else 'none'}), "
         f"open_suggestions={len(open_sugs)}\n"
-        f"- Pinned active directives:\n{_format_directives(directives)}\n\n"
+        f"- Pinned active directives:\n{_format_directives(directives)}\n{coverage_block}\n"
         f"### Workspace & Integration Binding\n{ws_block}{home_block}\n\n"
         f"### Board Tool Access\n"
         f"- For board `status` / `update`, use `ka_delphi` MCP (`call_mcp_tool(ServerName=\"kvasir-agent_core\", ToolName=\"ka_delphi\", ...)`) "

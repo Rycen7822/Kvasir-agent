@@ -4,11 +4,11 @@ import json
 import math
 
 try:
-    from .claims import EVIDENCE_KINDS
+    from .claims import EVIDENCE_KINDS, extract_origins_from_text, origin_fingerprint, unique_canonical_origins
     from .store import json_dumps, new_id, now_iso
     from .delegation import report_content
 except ImportError:
-    from claims import EVIDENCE_KINDS
+    from claims import EVIDENCE_KINDS, extract_origins_from_text, origin_fingerprint, unique_canonical_origins
     from store import json_dumps, new_id, now_iso
     from delegation import report_content
 
@@ -39,6 +39,13 @@ def ingest_report(store, payload: dict) -> dict:
     outcome = payload.get("outcome")
     if outcome is not None and outcome not in REPORT_OUTCOMES:
         raise ValueError(f"outcome must be one of {', '.join(sorted(REPORT_OUTCOMES))}")
+    raw_origins = payload.get("origins")
+    if raw_origins is not None and (
+        not isinstance(raw_origins, list) or any(not isinstance(o, str) or not o.strip() for o in raw_origins)
+    ):
+        raise ValueError("origins must be a list of nonempty strings")
+    extracted_origins = unique_canonical_origins([*(raw_origins or []), *extract_origins_from_text(content)])
+    origin_fingerprints = {o: origin_fingerprint(o) for o in extracted_origins}
     event = None
     with store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -72,11 +79,15 @@ def ingest_report(store, payload: dict) -> dict:
             report_id = report_id or new_id("report")
             saved_title = title or task["goal"][:120]
             timestamp = now_iso()
+            stored_payload = {**payload, "status": status}
+            if extracted_origins:
+                stored_payload["extracted_origins"] = extracted_origins
+                stored_payload["origin_fingerprints"] = origin_fingerprints
             conn.execute(
                 """insert into reports(report_id, run_id, task_id, role, title, summary,
                    confidence, status, created_at, raw_json) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (report_id, run_id, task_id, task["role"], saved_title, content, confidence,
-                 "submitted", timestamp, json_dumps({**payload, "status": status})),
+                 "submitted", timestamp, json_dumps(stored_payload)),
             )
             event = {"event_id": new_id("event"), "run_id": run_id, "task_id": task_id,
                 "session_id": None, "event_type": "report_created", "actor": "system",
@@ -94,6 +105,8 @@ def ingest_report(store, payload: dict) -> dict:
             result["evidence_kind"] = evidence_kind
         if outcome is not None:
             result["outcome"] = outcome
+        if extracted_origins:
+            result["extracted_origins"] = extracted_origins
     if event:
         try:
             store._append_jsonl(run_id, {**event, "payload": json.loads(event["payload_json"])})

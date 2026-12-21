@@ -89,7 +89,7 @@ def _contracts(run_id: str) -> dict:
         "verify": {"mode": "final", "draft_path": "/absolute/project/draft.md"},
         "local_verify": {"mode": "local", "conflict": "Specific conflict", "report_ids": []},
         "check_report": {"mode": "check_report", "draft_path": "/absolute/project/draft.md", "first_report_id": "report_id"},
-        "register_claims": {"op": "register_claims", "claims": [{"claim_id": "C1", "statement": "Claim text", "evidence_kind": "analytical", "depends_on": []}]},
+        "register_claims": {"op": "register_claims", "claims": [{"claim_id": "C1", "statement": "Claim text", "evidence_kind": "analytical", "depends_on": [], "evidence_origins": []}]},
         "record_verdict": {"op": "record_verdict", "verifier_mode": "final", "verdict": "pass", "repair_kind": "none", "rationale": "Summary", "findings": [], "confirmed_claim_ids": []},
         "challenge_claim": {"op": "challenge_claim", "claim_id": "C1", "reason": "Concrete counterexample or contradiction"},
         "partial_finish": {"reason": "Observed interruption or budget exhaustion"},
@@ -117,7 +117,7 @@ def _assignments(args: dict, result: dict) -> dict:
                  "role_template": item["role_template"],
                  "instructions": instructions, "file_path": str(output), "receipt_path": str(receipt),
                  "scratch_path": str(scratch)}
-        if item.get("frozen_attachments") or item.get("frozen_inputs"):
+        if item.get("frozen_attachments") or item.get("frozen_inputs") or item.get("held_sources_manifest"):
             manifest = directory / "frozen-manifest.json"
             if not manifest.exists():
                 write_json(manifest, {
@@ -125,6 +125,7 @@ def _assignments(args: dict, result: dict) -> dict:
                     "task_id": item["task_id"],
                     "frozen_attachments": item.get("frozen_attachments", []),
                     "frozen_inputs": item.get("frozen_inputs", {}),
+                    "held_sources_manifest": item.get("held_sources_manifest", []),
                 })
             entry["frozen_manifest_path"] = str(manifest)
         assignments.append(entry)
@@ -158,10 +159,19 @@ def _status(args: dict) -> dict:
             item["role"] = item["role"][:160]
     questions = [{"id": x["node_id"], "resolution": x["status"], **json.loads(x["input_json"])} for x in board]
     trust = evaluate_claim_trust(store, args["run_id"])
+    echo = trust.get("echo_metrics", {})
+    echo_summary = {
+        "total_origin_mentions": echo.get("total_origin_mentions", 0),
+        "unique_origin_count": echo.get("unique_origin_count", 0),
+        "source_echo_ratio": echo.get("source_echo_ratio", 0.0),
+        "duplicate_origin_count": len(echo.get("duplicate_origins") or []),
+        "unique_origin_count_single_report": len(echo.get("unique_origins") or []),
+        "single_origin_echo_claims": echo.get("single_origin_echo_claims", []),
+    }
     history = store.run_dir(args["run_id"]) / "history-index.json"
     write_json(history, {"task_board": questions, "assignments": tasks, "reports": reports,
                          "claim_counts": trust["claim_counts"], "open_challenges": trust["open_challenges"],
-                         "needs_research_repair": trust["needs_research_repair"]})
+                         "needs_research_repair": trust["needs_research_repair"], "echo_summary": echo_summary})
     visible_tasks = [x for x in tasks if not args.get("task_id") or x["task_id"] == args["task_id"]]
     counts = {status: sum(x["status"] == status for x in tasks) for status in {x["status"] for x in tasks}}
     return {"run_id": args["run_id"], "status": run["status"], "effort": team_effort(run), "task_counts": counts,
@@ -181,13 +191,14 @@ def _status(args: dict) -> dict:
                     if trust["latest_final_verdict"] else None
                 ),
             },
+            "echo_summary": echo_summary,
             "has_more": max(len(questions), len(visible_tasks), len(reports)) > limit,
             "history_index_path": str(history), "database_path": str(store.db_path),
             "final_file_path": str(store.run_dir(args["run_id"]) / "final.md") if run.get("final_report_md") else None}
 
 
 def _collect(args: dict, payload: dict) -> dict:
-    check_fields(payload, {"status", "title", "confidence", "evidence_kind", "outcome"})
+    check_fields(payload, {"status", "title", "confidence", "evidence_kind", "outcome", "origins"})
     store = _store()
     if args.get("receipt_paths"):
         deliveries = []

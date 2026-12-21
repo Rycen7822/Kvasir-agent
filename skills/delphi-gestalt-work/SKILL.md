@@ -1,6 +1,6 @@
 ---
 name: delphi-gestalt-work
-description: Peer builds & climbs via ka_delphi: async_collaboration (2|4), hard (2..8, locked Git), or relay_climb (1..8, scalar climbs).
+description: "Peer builds & climbs via ka_delphi: async_collaboration (2|4), hard (2..8, locked Git), or relay_climb (1..8, scalar climbs)."
 ---
 
 # Gestalt-Work (`workflow: "gestalt_work"`)
@@ -13,7 +13,7 @@ description: Peer builds & climbs via ka_delphi: async_collaboration (2|4), hard
 
 ## 2. Invariants
 - **Ownership**: `ka_delphi`=ledger/claims/snapshots/directives; **Host**=launch/wait/msg/cancel; **Main**=`open`/steers (`async`:`prepare,record,collect`,integrate,`finish`; `hard`/`relay_climb`:workflow relays); **Workers**=isolated dir only (no project edits/nesting).
-- **Integrity**: `request_id` (fresh=new; reuse=retry); <=1 claim/worker; `release`/`done` need `claim_version`; claim `ready` only; `apply`→fresh dir. `hard` rejects placeholder evidence (`done`/`SUGGESTION`). `relay_climb` verifies ONLY self-contained `keep_files` on clean base & wipes leg scratch.
+- **Integrity**: `request_id` (fresh=new; reuse=retry); <=1 claim/worker; `release`/`done` need `claim_version`; claim `ready` only; `apply`→fresh dir. `hard` rejects placeholder evidence (`done`/`SUGGESTION`), folds duplicate `FACT`/`FAIL` echoes (`echo_folded`), & injects a `Known Coverage Manifest`. `relay_climb` verifies ONLY self-contained `keep_files` on clean base & wipes leg scratch.
 - **Facts**: Record `started|ended|failed|cancelled|not_started` from outcomes (silence!=terminal); all terminal/`not_started` before `finish`; labels/collect!=approval.
 
 ## 3. `ka_delphi` (`project,workflow:"gestalt_work"`; `run_id`!=`open`; mutations need `request_id`)

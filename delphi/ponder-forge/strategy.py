@@ -45,6 +45,7 @@ _VERIFIER_FIREWALL_ADDENDUM = """
   - `[application]`: the cited claim is valid, but misapplied outside its assumptions/quantifiers here → do NOT revoke the valid claim.
   - `[draft]`: presentation, scoping, or formatting defect only.
 - **Epistemic Quarantine**: Empirical/numerical checks CANNOT certify an `analytical` claim; label evidence kinds honestly and return `inconclusive` when evidence is genuinely insufficient.
+- **Origin Independence (Anti-Echo)**: Count corroboration by distinct primary origins or independent derivations — NEVER by how many workers repeat the same URL/arXiv ID/file; inspect lone-origin counterexamples on equal footing with repeated shared facts.
 """
 
 
@@ -119,6 +120,11 @@ use returned input templates and next_call examples. Status returns bounded summ
     # Source prose says 'blocked', but the source task-board code accepts these four states.
     management = re.sub(r"Mark a genuine dead end `blocked` \(reason in\s*notes\)\.",
                         "Mark a genuine dead end `cancelled` and record its reason.", TEAM_MANAGEMENT)
+    management = management.replace(
+        "(how many sub-agents corroborate, source quality, directness)",
+        "(distinct independent primary origins/derivations, source quality, directness — "
+        "NEVER count multiple sub-agents repeating the same source as independent corroboration)",
+    )
     prompt = ENHANCED_PROMPT.format(date=date.today().isoformat(), tools=tools,
                                    team_management=management + ASYNC_SECTION.replace(
                                        "Sub-agents run **asynchronously**.",
@@ -128,6 +134,11 @@ use returned input templates and next_call examples. Status returns bounded summ
     prompt += f"\n# Current run\nOriginal question: {run['user_goal']}\nProfile: {run['profile']}\n"
     if config.get("constraints"):
         prompt += f"Constraints: {config['constraints']}\n"
+    prompt += """\n# Anti-Echo & Origin-Independent Aggregation
+- **Distinct Origins ≠ Agent Headcount**: Multiple workers citing the same URL, arXiv ID, file, or run are ONE primary origin + echoes, NEVER independent corroboration. Check `echo_summary` in `status` for `single_origin_echo_claims`.
+- **Delta-Only Waves (Back-Channel)**: Follow-up worker dispatches automatically carry an `Already-Held Sources Manifest`; prefer 1-round targeted delta gap-filling over multi-round repetitive chatter.
+- **Origin-Deduplicated Synthesis & Lone-Origin Spotlight**: Before drafting or resolving conflicts, collapse repeated shared-origin points to weight 1 and explicitly audit lone-origin counterexamples/unique primary facts so majority repetition never buries a single worker's discovery.
+"""
     prompt += """\n# Host contract
 Use actual host tool signatures and supplied project paths. Upstream /inputs,
 /workspace and /outputs are logical labels; do not create these roots on this host.

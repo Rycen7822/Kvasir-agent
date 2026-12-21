@@ -376,3 +376,74 @@ def test_checkpoint_invalid_completion_preserves_state_and_budget_stop_is_termin
     reopen = _write_json(tmp_path / "reopen.json", {"status": "open"})
     assert cli.main(["workflow", "checkpoint", "--room-id", room_id, "--json-file", str(reopen)]) == 1
     assert _read_stdout_json(capsys)["success"] is False
+
+
+def test_idea_spark_covered_sources_and_already_covered_negative_manifest(tmp_path, monkeypatch):
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from delphi.api import dispatch_call
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.setenv("DELPHI_HOME", str(tmp_path / "delphi_home"))
+
+    opened = dispatch_call({
+        "project": str(project), "workflow": "idea_spark", "action": "open",
+        "mode": "breadth_exploration", "goal": "Explore anti-echo ideation", "request_id": "open-1",
+    })
+    room_id = opened["room_id"]
+
+    # Collect a PriorArtEvidence artifact citing an arXiv paper via PDF URL.
+    prep1_in = _write_json(tmp_path / "prep1.json", {
+        "task": "Read seed paper", "title": "Seed digest", "artifact_type": "PriorArtEvidence",
+    })
+    prep1 = dispatch_call({
+        "project": str(project), "workflow": "idea_spark", "action": "prepare",
+        "room_id": room_id, "agent_id": "reader-1", "role": "Reader",
+        "input_path": str(prep1_in), "request_id": "prep-1",
+    })
+    Path(prep1["file_path"]).write_text(
+        "# Seed Digest\nSource: https://arxiv.org/pdf/2612.24280v2.pdf and https://example.org/ref-a\n",
+        encoding="utf-8",
+    )
+    collected = dispatch_call({
+        "project": str(project), "workflow": "idea_spark", "action": "collect",
+        "room_id": room_id, "receipt_paths": [prep1["receipt_path"]], "request_id": "col-1",
+    })
+    assert collected["ok"] is True
+
+    # Room status exposes canonicalized covered_sources (arxiv PDF normalized to arxiv:2612.24280).
+    st = dispatch_call({"project": str(project), "workflow": "idea_spark", "action": "status", "room_id": room_id})
+    sources = {item["source"] for item in st["covered_sources"]}
+    assert st["covered_sources_count"] == 2
+    assert sources == {"arxiv:2612.24280", "https://example.org/ref-a"}
+
+    # Next worker prepare passes already_covered_sources negative manifest and receives fingerprinted skip block.
+    prep2_in = _write_json(tmp_path / "prep2.json", {
+        "task": "Propose orthogonal direction", "title": "Candidate B", "artifact_type": "IdeaCard",
+        "already_covered_sources": ["https://arxiv.org/abs/2612.24280v1", "https://example.org/ref-a"],
+    })
+    prep2 = dispatch_call({
+        "project": str(project), "workflow": "idea_spark", "action": "prepare",
+        "room_id": room_id, "agent_id": "ideator-1", "role": "Ideator",
+        "input_path": str(prep2_in), "request_id": "prep-2",
+    })
+    assert "# Already-Covered Sources (Negative Manifest" in prep2["instructions"]
+    assert "arxiv:2612.24280" in prep2["instructions"]
+    assert len(prep2["already_covered_sources"]) == 2
+    assert len(prep2["already_covered_sources"][0]["fingerprint"]) == 16
+
+    # Invalid already_covered_sources fails closed.
+    bad_in = _write_json(tmp_path / "bad.json", {
+        "task": "Bad manifest", "title": "Bad", "artifact_type": "IdeaCard",
+        "already_covered_sources": ["   "],
+    })
+    with pytest.raises(ValueError, match="already_covered_sources"):
+        dispatch_call({
+            "project": str(project), "workflow": "idea_spark", "action": "prepare",
+            "room_id": room_id, "agent_id": "ideator-2", "role": "Ideator",
+            "input_path": str(bad_in), "request_id": "prep-bad",
+        })

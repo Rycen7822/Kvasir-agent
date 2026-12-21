@@ -294,3 +294,58 @@ def test_material_hashes_review_repair_kind_and_inconclusive_records(project):
     tamper_issues, tamper_rows = records.inspect(["rev-inconclusive"])
     assert any("material_snapshot_modified:target.md" in item for item in tamper_issues)
     assert tamper_rows[0]["status"] == "stale_or_invalid"
+
+
+def test_research_records_echo_diagnostics_detects_single_origin_echo_vs_distinct_origins(project):
+    root, _state, _ = project
+    records = ResearchRecords(str(root))
+    (root / "p1.txt").write_text("Line 1\nEcho finding.\n", encoding="utf-8")
+    (root / "p2.txt").write_text("Line 1\nDistinct finding.\n", encoding="utf-8")
+
+    # Two source records pointing to different URL variants of the SAME arXiv paper.
+    s1 = register(root, records, document(root, "source", "src-abs", {
+        "source_id": "paper-abs", "version": "v1", "url": "https://arxiv.org/abs/2612.24280v1",
+        "retrieved_at": now(), "submitted_query": "q", "effective_query": "q",
+        "coverage": {"mode": "fulltext", "truncated": False},
+        "locators": [{"kind": "lines", "path": "p1.txt", "start": 2, "end": 2, "excerpt": "Echo finding."}],
+    }))
+    s2 = register(root, records, document(root, "source", "src-pdf", {
+        "source_id": "paper-pdf", "version": "v2", "url": "https://arxiv.org/pdf/2612.24280v2.pdf",
+        "retrieved_at": now(), "submitted_query": "q", "effective_query": "q",
+        "coverage": {"mode": "fulltext", "truncated": False},
+        "locators": [{"kind": "lines", "path": "p1.txt", "start": 2, "end": 2, "excerpt": "Echo finding."}],
+    }))
+    s3 = register(root, records, document(root, "source", "src-other", {
+        "source_id": "paper-other", "version": "v1", "url": "https://example.org/distinct-study",
+        "retrieved_at": now(), "submitted_query": "q", "effective_query": "q",
+        "coverage": {"mode": "fulltext", "truncated": False},
+        "locators": [{"kind": "lines", "path": "p2.txt", "start": 2, "end": 2, "excerpt": "Distinct finding."}],
+    }))
+
+    register(root, records, document(root, "claim", "claim-a", {
+        "statement": "Claim A from abs URL.", "limitations": "None.", "status": "supported",
+    }, [reference(s1)]))
+    register(root, records, document(root, "claim", "claim-b", {
+        "statement": "Claim B from pdf URL.", "limitations": "None.", "status": "supported",
+    }, [reference(s2)]))
+    register(root, records, document(root, "claim", "claim-c", {
+        "statement": "Claim C from distinct origin.", "limitations": "None.", "status": "supported",
+    }, [reference(s3)]))
+
+    # Claims A and B echo the same canonical arXiv origin -> single_origin_echo_risk=True, echo_ratio=0.5.
+    write(root / "check-echo.json", {"schema_version": 2, "target": "research", "record_ids": ["claim-a", "claim-b"]})
+    checked = EvidenceService(str(root)).check("check-echo.json")
+    assert checked["ok"] and checked["status"] == "passed"
+    report = json.loads(Path(checked["report_path"]).read_text(encoding="utf-8"))
+    diag = report["echo_diagnostics"]
+    assert diag["total_origin_mentions"] == 2
+    assert diag["unique_origin_count"] == 1
+    assert diag["source_echo_ratio"] == 0.5
+    assert diag["single_origin_echo_risk"] is True
+    assert diag["single_origin_echo_groups"] == [{"origin": "arxiv:2612.24280", "record_ids": ["claim-a", "claim-b"]}]
+
+    # Claims A and C have distinct canonical origins -> zero echo, no single-origin echo risk.
+    diag_distinct = records.echo_diagnostics(["claim-a", "claim-c"])
+    assert diag_distinct["unique_origin_count"] == 2
+    assert diag_distinct["source_echo_ratio"] == 0.0
+    assert diag_distinct["single_origin_echo_risk"] is False

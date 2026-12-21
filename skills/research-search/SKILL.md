@@ -26,14 +26,13 @@ description: >-
   - *De-risking*: prefer gated sources for negative/boundary findings; tag early preprints `[Pre-gate / Unverified]`.
 - **Anti-anchoring**: Survey new problems / stagnation **before reading baseline code**.
 - **Triage → Full Read**: Filter with metadata/search first (batch `hf_fs` `operations`: `hf://papers/<id>/paper.md`, `hf://models/trending`, `hf://datasets/<org>/<repo>/README.md`). For every shortlisted item, **read the complete paper & relevant code** — NEVER conclude from abstracts/snippets alone (use `docling` for local formula/figure-heavy PDFs).
-- **Provenance**: Cite titles, arXiv IDs, repo/model/dataset IDs, URLs, and gate evidence. NEVER treat literature metrics as local evidence.
+- **Provenance & Anti-Echo**: Cite canonical IDs (arXiv/DOI/repo/HF/URL) & gate evidence. Count corroboration by **distinct primary origins** — never treat repeated blog/mirror copies as independent confirmation; keep lone-origin counterexamples prominent. NEVER treat literature metrics as local evidence.
 
 ## 3. Execution Flow (`[ROUTE]` → `[SURVEY]` → `[READ & NOTE]` → `[DRAFT & AUDIT]` → `[REPORT]`)
 1. **`[ROUTE]`**: Match question to table; for broad surveys, fan out in parallel and cross-link via arXiv IDs.
-2. **`[SURVEY]` 2×2 orthogonal survey & de-risking** *(Deep survey)*: Fan out parallel queries across `1A` domain data & structural representations, `1B` domain objectives/constraints/evaluation, `2A` cross-field AI/ML architectures & foundation models, `2B` cross-field training/inference/transfer paradigms. Apply the 5-gate filter, collect conflicting/negative boundary findings, and tag `Tier 1` (structural mechanism) vs `Tier 2` (engineering tweak).
-3. **`[READ & NOTE]` Full read + anti-compaction notes**: Read each shortlisted paper and core code file in full, continuously logging key mechanisms, math/code details, caveats, and gate evidence to `.work/research-search/<topic>/notes.md` to survive compaction.
-4. **`[DRAFT & AUDIT]` Segmented draft + full re-read** *(Deep survey)*:
-   - Edit `.work/research-search/<topic>/draft.md` in **segments** (section by section), re-checking `notes.md` and source papers/code per segment instead of one-shot output.
-   - Re-read the **entire `draft.md`** when finished, cross-check original docs/code if anything looks thin/inconsistent, and apply final edits.
-   - *(Read-only agent/critic fallback: keep structured per-source notes inline before segmented synthesis and self-audit.)*
-5. **`[REPORT]` Direct inline delivery**: Treat `.work/` strictly as internal scratch — NEVER return a file path as the deliverable. Output the **complete finalized report directly in your reply** (unless user explicitly requests a file), with provenance, gate tags, negative findings, and external-vs-local attribution.
+2. **`[SURVEY]` 2×2 orthogonal survey, negative manifest & de-risking** *(Deep survey)*: Fan out parallel queries across `1A` domain data/representations, `1B` objectives/constraints/eval, `2A` cross-field architectures/FMs, `2B` training/inference/transfer. When fanning out follow-ups/subagents, pass an `already_covered_sources` negative manifest (canonical arXiv/DOI/URL list) so workers skip covered papers & return 1-round delta blind spots/counterexamples. Apply 5-gate filter & tag `Tier 1` (structural) vs `Tier 2` (engineering).
+3. **`[READ & NOTE]` Full read + anti-compaction notes**: Read each shortlisted paper & core code in full, logging mechanisms, math/code details, caveats, & gate evidence to `.work/research-search/<topic>/notes.md`.
+4. **`[DRAFT & AUDIT]` Segmented draft + re-read** *(Deep survey)*:
+   - Edit `.work/research-search/<topic>/draft.md` in **segments**, re-checking `notes.md` & primary sources per segment.
+   - Re-read the entire `draft.md`, cross-check thin/inconsistent spots against sources, then finalize. *(Read-only fallback: keep structured per-source notes inline before segmented synthesis.)*
+5. **`[REPORT]` Direct inline delivery**: Treat `.work/` as internal scratch — NEVER return a path as the deliverable. Output the **complete finalized report inline** (unless user asks for a file), with provenance, gate tags, negative findings, & external-vs-local attribution.

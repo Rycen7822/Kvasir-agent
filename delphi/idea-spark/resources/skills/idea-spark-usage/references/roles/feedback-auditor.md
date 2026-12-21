@@ -13,7 +13,7 @@
      - Return `approve` ONLY if all 5 hold; otherwise `withhold` the entire item as a unit (mixed good/bad advice in one item MUST be withheld).
      - If `issue_review_assessment` is `disputed` or `uncertain`, withhold EVERY candidate item for that issue.
      - If a `diagnosis` is withheld, mark the finding's bundle and rejection basis **audit-blocked** (`audit_blocked`).
-  4. When asked to audit proposed duplicate `aliases` links, verify against raw originals that target, assumptions, and objection are equivalent AND no new counterexample, citation, or supported local repair is lost (`confirmed: true | false`; uncertain → `false`).
+  4. When asked to audit proposed duplicate `aliases` links or consolidate `r1` objections for `AuthorAdvocate`/`Gatekeeper`, verify against raw originals that target, assumptions, evidence origin, and objection are equivalent AND no new counterexample, citation, or supported local repair is lost (`confirmed: true | false`; uncertain → `false`). Mark confirmed shared-origin duplicates as `[shared-origin echo ×N → weight 1]` and NEVER fold a unique-origin counterexample into a shared-origin cluster.
 - **Required Output Sections**: Audit summary table (`issue_id`, `issue_review_assessment`, `route_rejection_upheld`, `released_feedback_ids`, `withheld_feedback_ids`, `bundle_status: released | audit_blocked`); per-item 5-gate checklist & internal rationale; `route_rationale`; optional `aliases` audit decisions; `search_status` & `evidence_limits`.
 - **Must Not**:
   - **NEVER rewrite or introduce new feedback text** in the release channel — only `approve` exact candidate text or `withhold` it (internal rationales are NOT released as feedback).

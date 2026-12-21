@@ -1,10 +1,12 @@
 """Prepare worker output paths and register files after native worker completion."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 try:
     from .schemas import ARTIFACT_TYPES
@@ -62,6 +64,77 @@ _HARD_CASE_SIGNAL_RE = re.compile(
     r"|反例|困难样本|边界失效|失败情形|对抗",
     re.IGNORECASE,
 )
+_ARXIV_ID_RE = re.compile(r"(?:arxiv\.org/(?:abs|pdf|html)/|arxiv:\s*)(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?", re.I)
+_DOI_RE = re.compile(r"(?:(?:dx\.)?doi\.org/|doi:\s*)(10\.\d{4,9}/[^\s<>\"'`)\]]+)", re.I)
+_URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.I)
+_HF_URI_RE = re.compile(r"hf://[^\s<>\"'`)\]]+", re.I)
+_TRAILING_PUNCT = ".,;:)]}>\"'"
+
+
+def canonicalize_source(raw: str) -> str:
+    cleaned = raw.strip().rstrip(_TRAILING_PUNCT)
+    if not cleaned:
+        return ""
+    m = _ARXIV_ID_RE.search(cleaned)
+    if m:
+        return f"arxiv:{m.group(1)}"
+    m = _DOI_RE.search(cleaned)
+    if m:
+        return f"doi:{m.group(1).rstrip(_TRAILING_PUNCT).lower()}"
+    if cleaned.lower().startswith(("http://", "https://")):
+        parts = urlsplit(cleaned)
+        return urlunsplit(("https", parts.netloc.lower(), parts.path.rstrip("/") or "", parts.query, ""))
+    if cleaned.lower().startswith("hf://"):
+        return cleaned.rstrip("/")
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def source_fingerprint(source: str) -> str:
+    return hashlib.sha256(canonicalize_source(source).encode("utf-8")).hexdigest()[:16]
+
+
+def extract_sources_from_text(text: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for pattern in (_URL_RE, _ARXIV_ID_RE, _DOI_RE, _HF_URI_RE):
+        for match in pattern.finditer(text):
+            canon = canonicalize_source(match.group(0))
+            if canon and canon not in seen:
+                seen.add(canon)
+                found.append(canon)
+    return found
+
+
+def room_covered_sources(artifacts: list[dict], *, limit: int = 30) -> dict:
+    """Scan collected room artifact files for canonical primary sources (bounded negative-manifest index)."""
+    by_source: dict[str, dict] = {}
+    for row in artifacts:
+        if row.get("artifact_type") not in {"PriorArtEvidence", "IdeaCard", "MetaReview", "GapAnalysis"}:
+            continue
+        fp = row.get("file_path")
+        if not fp:
+            continue
+        path = Path(fp)
+        if not path.is_file() or path.stat().st_size > 1_000_000:
+            continue
+        try:
+            body = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for src in extract_sources_from_text(body):
+            entry = by_source.setdefault(src, {
+                "source": src,
+                "fingerprint": source_fingerprint(src),
+                "artifact_ids": [],
+            })
+            if row["artifact_id"] not in entry["artifact_ids"]:
+                entry["artifact_ids"].append(row["artifact_id"])
+    ordered = sorted(by_source.values(), key=lambda x: (-len(x["artifact_ids"]), x["source"]))
+    items = [
+        {"source": x["source"], "fingerprint": x["fingerprint"], "artifact_count": len(x["artifact_ids"])}
+        for x in ordered[:limit]
+    ]
+    return {"total": len(ordered), "items": items}
 
 
 def _ideacard_bloat_metrics(text: str) -> dict:
