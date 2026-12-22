@@ -156,7 +156,6 @@ class Migration:
                 raise EvidenceError("stale_plan", "Migration source paths or run mappings changed.")
             if plan["conflicts"] or current["conflicts"]:
                 raise EvidenceError("migration_conflict", "Migration has unresolved conflicts.")
-        # No state writes before the complete preflight above.
         with self.state.locked(create=True):
             if done_path.exists():
                 if not same_plan(read_json(self.state.path(f"{journal_rel}/plan.json"), limit=50_000_000)):
@@ -181,7 +180,6 @@ class Migration:
                                         "created_at": now(), "provenance": {"migration_id": migration_id,
                                         "source_manifest": plan["path_map"].get("research.yaml")}}}
                 self.state.write("migrations/pending.json", pending)
-            # Stage every original before publishing any converted run.
             for name in plan["sources"]:
                 target = self.state.path(plan["path_map"][name])
                 if target.exists():

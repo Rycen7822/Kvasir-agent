@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import importlib
+import io
+import re
 import subprocess
 import sys
+import tokenize
 import tomllib
 from pathlib import Path
 
@@ -55,3 +58,60 @@ def test_ci_workflow_installs_project_with_dev_dependencies():
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert 'python -m pip install -e ".[dev]"' in workflow
     assert "python -m pip install pytest vulture" not in workflow
+
+
+def test_first_party_code_comment_ratchet():
+    """Ban forbidden suppressions/review-ID narration and ratchet first-party comment count."""
+    tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
+    py_roots = (
+        "kvasir_agent/",
+        "antigravity/",
+        "scripts/",
+        "delphi/api.py",
+        "delphi/cli.py",
+        "delphi/coordination.py",
+        "delphi/gestalt-work/",
+    )
+    forbidden_re = re.compile(
+        r"@ts-ignore|@ts-expect-error|eslint-disable|type:\s*ignore|\b(?:TODO|FIXME|HACK|XXX)\b|\((?:R3|FC)-\d+\)",
+        re.IGNORECASE,
+    )
+    non_noqa_comments = 0
+    violations: list[str] = []
+
+    for rel in sorted(tracked):
+        path = ROOT / rel
+        if rel.endswith(".py") and rel.startswith(py_roots):
+            src = path.read_text(encoding="utf-8")
+            for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+                if tok.type != tokenize.COMMENT:
+                    continue
+                ln, txt = tok.start[0], tok.string.strip()
+                if ln == 1 and txt.startswith("#!"):
+                    continue
+                if forbidden_re.search(txt):
+                    violations.append(f"{rel}:{ln}: forbidden comment/suppression: {txt}")
+                if re.search(r"#\s*noqa", txt, re.IGNORECASE):
+                    if not re.fullmatch(r"#\s*noqa:\s*E402", txt):
+                        violations.append(f"{rel}:{ln}: only E402 noqa allowed: {txt}")
+                    continue
+                non_noqa_comments += 1
+        elif (
+            rel.endswith((".ts", ".sh"))
+            and not rel.startswith(("references/", "skills/paper-draw/", "skills/docling/", "test/"))
+        ):
+            for ln, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                s = line.strip()
+                is_comment = (s.startswith("#") and not (ln == 1 and s.startswith("#!"))) if rel.endswith(".sh") else s.startswith(("//", "/*", "*"))
+                if not is_comment:
+                    continue
+                if forbidden_re.search(s):
+                    violations.append(f"{rel}:{ln}: forbidden comment/suppression: {s}")
+                non_noqa_comments += 1
+
+    assert not violations, "Comment hygiene violations:\n" + "\n".join(violations)
+    # Ratchet ceiling: tighten downward as comments are removed; never allow unreviewed comment bloat.
+    assert non_noqa_comments <= 46, (
+        f"First-party comment count rose to {non_noqa_comments} (ratchet <= 46); "
+        "remove tautological comments or prefer self-explanatory code/tests."
+    )

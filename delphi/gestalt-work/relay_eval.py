@@ -440,7 +440,6 @@ def stage_relay_leg(
 
     force_rmtree(leg_root)
     host_leg_dir.mkdir(parents=True, exist_ok=True)
-    # Remove any stale per-leg checkpoint if an agent_id is ever re-staged.
     force_rmtree(host_leg_dir / "best_candidate")
     force_rmtree(seed_snapshot)
     (host_leg_dir / "best_score.json").unlink(missing_ok=True)
@@ -635,7 +634,6 @@ def evaluate_relay_candidate(
         exact_keep_digest = str(eval_res["exact_keep_digest"])
         duration_ms = int(eval_res["duration_ms"])
 
-        # Host-only per-leg checkpoint & eval event log.
         checkpoint_dir = host_leg_dir / "best_candidate"
         score_path = host_leg_dir / "best_score.json"
         leg_meta = _read_json_file(host_leg_dir / "leg_meta.json")
@@ -676,7 +674,6 @@ def evaluate_relay_candidate(
                 },
             )
 
-        # Atomic SQLite upsert + gated candidate snapshot + immediate mid-leg global promotion.
         snapshot_dir = relay_dir / "candidates" / keep_hash
         with _file_lock(relay_dir / "relay.lock"):
             rec = store.record_relay_eval(

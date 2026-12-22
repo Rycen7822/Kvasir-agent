@@ -16,12 +16,10 @@ def _resolve_source_root() -> Path | None:
     env_root = os.environ.get("KVASIR_SOURCE_ROOT", "").strip()
     if env_root:
         return Path(env_root).expanduser().resolve()
-    # In-repo fallback: antigravity/plugin/bin/kvasir_mcp.py -> repo root.
     if len(BIN_DIR.parents) >= 3:
         candidate = BIN_DIR.parents[2]
         if (candidate / "kvasir_agent").is_dir():
             return candidate
-    # Installed plugin fallback: read KVASIR_SOURCE_ROOT from sibling mcp_config.json.
     sibling_cfg = BIN_DIR.parent / "mcp_config.json"
     if sibling_cfg.is_file():
         try:

@@ -1123,7 +1123,6 @@ async def run_hard_workflow(
         if not final_status.get("ok"):
             raise RuntimeError(f"Failed to read final status for {run_id}: {final_status.get('error')}")
 
-        # Defense-in-depth: ensure no prepared/running workers block finish().
         final_status = await _common.cleanup_unfinished_workers(bridge, final_status, release_abandoned=True)
 
         index_data = _load_index_json(final_status.get("index_path"))

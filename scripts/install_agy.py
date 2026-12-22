@@ -18,13 +18,10 @@ PLUGIN_SRC = AGY_ROOT / "plugin"
 AGY_ONLY_SKILLS_SRC = AGY_ROOT / "skills"
 REF_SRC = AGY_ROOT / "references" / "AGY_HOSTS.md"
 
-# Shared skills packaged directly from root skills/ (single source of truth).
 SHARED_SKILL_NAMES = ("kvasir-agent", "research-search", "docling", "paper-draw", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work")
-# Self-contained skills whose scripts/references/assets are installed strictly inside their own skill subdirectory.
 SELF_CONTAINED_SKILL_PAYLOADS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "paper-draw": (("scripts", "references", "assets", "env_template"), ("NOTICE",)),
 }
-# Only skills whose workflow differs from Pi live under antigravity/skills/.
 AGY_SPECIFIC_SKILL_NAMES = ("research-cycle",)
 EXPECTED_TOOLS = {"ka_research_status", "ka_experiment", "ka_evidence", "ka_delphi", "ka_research_cycle"}
 PLACEHOLDER = "{{KVASIR_SOURCE_ROOT}}"

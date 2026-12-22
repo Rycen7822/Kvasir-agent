@@ -214,7 +214,6 @@ def _extract_git_archive(
                     if not parts or ".." in parts or any(part in excludes for part in parts):
                         continue
 
-                    # Reject extraction through any symlink parent inside dst_resolved.
                     cur = dst_resolved
                     unsafe_parent = False
                     for part in parts[:-1]:
@@ -419,7 +418,6 @@ def overlay_keep_files(source_root: Path, dest_root: Path, keep_files: list[str]
         rel = validate_relative_keep_path(raw)
         src_file = _resolve_regular_keep_file(src_root, rel, raw)
 
-        # Ensure no parent directory in dest_root is a symlink or file.
         cur_dst = dst_root
         for part in rel.parts[:-1]:
             cur_dst = cur_dst / part

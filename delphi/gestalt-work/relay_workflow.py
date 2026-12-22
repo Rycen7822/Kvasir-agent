@@ -690,7 +690,6 @@ async def run_relay_workflow(
         goal = str((index_init.get("run") or {}).get("goal") or "(goal unavailable)")
         initial_gen_by_slot = _initial_slot_generations(init_status.get("workers") or [])
 
-        # Pre-stagger immutable island bootstrap + atomic resume (zero fcntl.flock).
         island_lock = asyncio.Lock()
         islands_state: dict[int, dict[str, Any]] = {}
         if swarm_mode in {"isolated", "selective"}:
@@ -744,7 +743,6 @@ async def run_relay_workflow(
                     islands_state[s_idx] = state_entry
                     _atomic_write_json(meta_path, state_entry)
 
-        # Coupled one-shot t=0 slot charters for experimental selective mode (zero extra calls on resume).
         slot_charters: list[str] | None = None
         charter_fallback: str | None = None
         if swarm_mode == "selective":
@@ -977,8 +975,6 @@ async def run_relay_workflow(
                     stop_reason = "budget_exhausted" if "budget" in err_text.lower() else "prepare_stopped"
                     break
 
-                # Compute stretch target policy (Wave 1 baseline legs unhinted unless hint_first_leg;
-                # Relay Hint auto-OFF in selective mode while still honoring explicit user targets).
                 leg_idx_0based = (
                     0
                     if (
@@ -1299,14 +1295,12 @@ async def run_relay_workflow(
                         async with island_lock:
                             cur_state = islands_state[slot_idx]
                             if swarm_mode == "selective" and is_combine_leg and combine_peer_exact_digest:
-                                # Post-harvest seen_digests commit (R3-6).
                                 if (leg_stop_reason != "plateau_reset" and not had_exception) or non_baseline_evals >= 1:
                                     seen_list = list(cur_state.get("seen_digests") or [])
                                     if combine_peer_exact_digest not in seen_list:
                                         seen_list.append(combine_peer_exact_digest)
                                         cur_state["seen_digests"] = seen_list
 
-                            # Combine legs require strictly beating both parents with a distinct digest (FC-31).
                             if swarm_mode == "selective" and is_combine_leg:
                                 accepted = bool(
                                     leg_best is not None

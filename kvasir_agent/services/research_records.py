@@ -252,7 +252,6 @@ class ResearchRecords:
         for receipt in sorted(self.state.path("migrations").glob("*/complete.json")):
             migration = read_json(receipt, limit=50_000_000)
             for old, archived in migration.get("path_map", {}).items():
-                # Index the explicit migration map; never activate the old controller.
                 legacy.append({"original_path": old, "archived_path": str(self.state.path(archived)),
                                "trust": "legacy_unverified", "migration_receipt": str(receipt)})
         index = {"schema_version": 1, "built_at": now(), "entries": entries, "legacy_paths": legacy,

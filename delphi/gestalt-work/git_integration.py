@@ -263,7 +263,6 @@ def create_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
         raise ValueError(f"Worktree path must not be a symlink: {worktree_dir}")
 
     if worktree_dir.exists():
-        # Allow idempotent reuse only if it is already a valid clone of this integration repo on the right branch.
         branch_proc = _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=worktree_dir, check=False)
         head = _resolve_head_commit(worktree_dir)
         if _origin_matches(worktree_dir, integration_repo) and branch_proc.returncode == 0 and branch_proc.stdout.strip() == branch and head:
@@ -527,7 +526,6 @@ def locked_merge(
     if not local_head:
         return {"ok": False, "error": f"Repository directory is not a valid git checkout with HEAD: {repo_path}"}
 
-    # Verify origin matches this run's local integration.git so locked_merge can never push elsewhere.
     origin_url = _origin_url(repo_path)
     if not origin_url:
         return {"ok": False, "error": "Worker repository has no origin remote configured"}
@@ -623,7 +621,6 @@ def locked_merge(
                 if failed is not None:
                     return failed
 
-            # Strictly fast-forward push; never pass --force.
             push_proc = _git(["push", "--no-verify", "origin", f"HEAD:{branch_ref}"], cwd=repo_path, check=False)
             if push_proc.returncode != 0:
                 return {

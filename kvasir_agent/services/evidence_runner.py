@@ -157,7 +157,6 @@ def execute(project, run_id):
                         if forced:
                             terminate(record["process"])
                             break
-                    # Close any descendants left in the owned process group.
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError:

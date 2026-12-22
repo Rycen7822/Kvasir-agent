@@ -206,9 +206,7 @@ export async function stageCleanResetWorkspace(
           await copyFile(srcCandidate, dstCandidate);
         }
       }
-    } catch {
-      // Ignore missing, escaping, symlink, or non-regular candidatePath
-    }
+    } catch {}
   }
   return { method, resolvedRef };
 }

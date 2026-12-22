@@ -157,7 +157,6 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     if outer_objects:
         return outer_objects[-1]
 
-    # Fallback right-to-left brace pair scan matching nanoclimb's referee.rs.
     starts = [pos for pos, ch in enumerate(text) if ch == "{"]
     ends = [pos for pos, ch in enumerate(text) if ch == "}"]
     for start in reversed(starts):
