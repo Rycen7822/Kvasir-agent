@@ -9,14 +9,18 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import difflib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shlex
+import shutil
 import sys
 import tempfile
 import time
 from typing import Any, Callable
+import uuid
 
 
 def _load_common() -> Any:
@@ -71,6 +75,7 @@ class CliBridge(_common.BaseCliBridge):
         *,
         seed_dir: str | None = None,
         seed_score: float | None = None,
+        migrant_ref_dir: str | None = None,
     ) -> dict[str, Any]:
         cmd = [
             "relay-stage",
@@ -85,6 +90,8 @@ class CliBridge(_common.BaseCliBridge):
             cmd.extend(["--seed-dir", str(seed_dir)])
         if seed_score is not None:
             cmd.extend(["--seed-score", str(seed_score)])
+        if migrant_ref_dir:
+            cmd.extend(["--migrant-ref-dir", str(migrant_ref_dir)])
         return await self._exec(cmd, timeout=180.0)
 
     async def relay_harvest(
@@ -142,6 +149,8 @@ def _slot_result(
     referee_resets: int = 0,
     stop_reason: str = "completed",
     error: str | None = None,
+    combines_accepted: int = 0,
+    combines_rejected: int = 0,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "slot": slot,
@@ -152,6 +161,9 @@ def _slot_result(
     }
     if error is not None:
         out["error"] = error
+    if combines_accepted or combines_rejected:
+        out["combines_accepted"] = combines_accepted
+        out["combines_rejected"] = combines_rejected
     return out
 
 
@@ -165,11 +177,13 @@ def _format_referee_inputs(
     agent_id: str,
     slot_idx: int,
     wave: int,
+    combine_banner: str = "",
 ) -> tuple[str, str]:
     pad = f" {unit.strip()}" if unit.strip() else ""
     best_so_far = float(starting_score)
     any_imp = False
     entries = [f"inherited_seed={_engine.format_score(starting_score)}"]
+    event_improved: list[tuple[int, dict[str, Any], bool]] = []
     for idx, ev in enumerate(eval_events, start=1):
         raw_score = ev.get("score")
         if raw_score is None or isinstance(raw_score, bool):
@@ -179,8 +193,8 @@ def _format_referee_inputs(
         if is_imp:
             best_so_far = sc
             any_imp = True
-        is_best = is_imp or bool(ev.get("improved"))
-        tag = " [NEW BEST]" if is_best else ""
+        event_improved.append((idx, ev, is_imp))
+        tag = " [NEW BEST]" if is_imp else ""
         t_secs = ev.get("elapsed_secs")
         t_tag = f"@{float(t_secs) / 60.0:.1f}m" if isinstance(t_secs, (int, float)) else ""
         entries.append(f"eval#{idx}{t_tag}:{_engine.format_score(sc)}{tag}")
@@ -195,12 +209,12 @@ def _format_referee_inputs(
         f"Verified evaluations ({len(eval_events)}): {', '.join(entries[-16:])}\n"
         f"Best verified score in leg: {_engine.format_score(best_so_far)}{pad} ({imp_status})"
     )
-    if eval_events:
+    if event_improved:
         recent_lines = []
-        for idx, ev in enumerate(eval_events[-12:], start=max(1, len(eval_events) - 11)):
+        for idx, ev, is_imp in event_improved[-12:]:
             dur = ev.get("duration_ms", 0)
             kh = str(ev.get("keep_hash") or "-")[:8]
-            imp = "NEW_BEST" if ev.get("improved") else "no_gain"
+            imp = "NEW_BEST" if is_imp else "no_gain"
             recent_lines.append(
                 f"eval#{idx} hash={kh} score={_engine.format_score(float(ev.get('score', 0.0)))}{pad} "
                 f"({imp}, {dur}ms)"
@@ -214,7 +228,201 @@ def _format_referee_inputs(
             f"Leg {agent_id} (slot {slot_idx}, wave {wave}, elapsed {elapsed_seconds:.1f}s): "
             "no relay-eval submissions recorded yet."
         )
+    if combine_banner:
+        eval_summary = f"{combine_banner}\n{eval_summary}"
+        activity_digest = f"{combine_banner}\n{activity_digest}"
     return eval_summary, activity_digest
+
+
+def _read_text_for_diff(path: Path, max_file_bytes: int) -> tuple[list[str] | None, str | None]:
+    if not path.is_file():
+        return None, None
+    try:
+        size = path.stat().st_size
+        if size > max_file_bytes:
+            return None, f"[binary/large file skipped, {size} bytes]"
+        raw = path.read_bytes()
+    except OSError:
+        return None, None
+    if len(raw) > max_file_bytes or b"\x00" in raw:
+        return None, f"[binary/large file skipped, {len(raw)} bytes]"
+    return raw.decode("utf-8", errors="replace").splitlines(), None
+
+
+def _diff_keep_dirs(
+    src_dir: Path,
+    dst_dir: Path,
+    keep_files: list[str],
+    *,
+    src_label: str,
+    dst_label: str,
+    max_file_bytes: int,
+) -> list[str]:
+    if not src_dir.is_dir() or not dst_dir.is_dir():
+        return []
+    blocks: list[str] = []
+    for rel in keep_files:
+        src_lines, src_skip = _read_text_for_diff(src_dir / rel, max_file_bytes)
+        dst_lines, dst_skip = _read_text_for_diff(dst_dir / rel, max_file_bytes)
+        if src_skip or dst_skip:
+            note = dst_skip or src_skip
+            blocks.append(f"--- {src_label}/{rel}\n+++ {dst_label}/{rel}\n{note}")
+            continue
+        if src_lines is None and dst_lines is None:
+            continue
+        if src_lines == dst_lines:
+            continue
+        diff_lines = list(
+            difflib.unified_diff(
+                src_lines or [],
+                dst_lines or [],
+                fromfile=f"{src_label}/{rel}",
+                tofile=f"{dst_label}/{rel}",
+                n=1,
+                lineterm="",
+            )
+        )
+        if diff_lines:
+            blocks.append("\n".join(diff_lines))
+    return blocks
+
+
+def _build_leg_code_diff(
+    seed_snapshot_dir: Path,
+    best_cand_dir: Path,
+    work_dir: Path,
+    keep_files: list[str],
+    *,
+    max_total_chars: int = 2000,
+    max_file_bytes: int = 131072,
+) -> str:
+    """Build a bounded unified diff covering verified delta + live worktree edits + mtime age."""
+    max_mtime: float | None = None
+    if work_dir.is_dir():
+        for rel in keep_files:
+            fp = work_dir / rel
+            if fp.is_file():
+                try:
+                    mt = fp.stat().st_mtime
+                except OSError:
+                    continue
+                if max_mtime is None or mt > max_mtime:
+                    max_mtime = mt
+    age_line = (
+        f"last_edit_age_s={max(0.0, time.time() - max_mtime):.1f}s"
+        if max_mtime is not None
+        else "last_edit_age_s=unknown"
+    )
+
+    sections = [age_line]
+    has_best = best_cand_dir.is_dir()
+    if has_best:
+        verified_blocks = _diff_keep_dirs(
+            seed_snapshot_dir,
+            best_cand_dir,
+            keep_files,
+            src_label="seed",
+            dst_label="best",
+            max_file_bytes=max_file_bytes,
+        )
+        if verified_blocks:
+            sections.append("[Verified delta: seed_snapshot -> best_candidate]\n" + "\n".join(verified_blocks))
+
+    anchor_dir = best_cand_dir if has_best else seed_snapshot_dir
+    anchor_label = "best" if has_best else "seed"
+    live_blocks = _diff_keep_dirs(
+        anchor_dir,
+        work_dir,
+        keep_files,
+        src_label=anchor_label,
+        dst_label="work",
+        max_file_bytes=max_file_bytes,
+    )
+    if live_blocks:
+        sections.append(f"[Live unverified edits: {anchor_label} -> work_dir]\n" + "\n".join(live_blocks))
+
+    if len(sections) == 1:
+        sections.append("(no keep-file code changes from seed_snapshot yet)")
+
+    combined = "\n\n".join(sections)
+    limit = int(max_total_chars)
+    if limit <= 0:
+        return ""
+    if len(combined) <= limit:
+        return combined
+    suffix = "\n... (diff truncated)"
+    if limit <= len(suffix):
+        return combined[:limit]
+    return combined[: limit - len(suffix)] + suffix
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _write_immutable_snapshot(
+    src_dir: Path,
+    snapshots_root: Path,
+    digest: str,
+    keep_files: list[str],
+) -> Path:
+    safe_digest = "".join(ch for ch in str(digest) if ch.isalnum() or ch in {"_", "-"})[:64] or uuid.uuid4().hex[:16]
+    snapshots_root.mkdir(parents=True, exist_ok=True)
+    target = snapshots_root / safe_digest
+    if target.is_dir():
+        return target
+    tmp_dir = snapshots_root / f".tmp-{safe_digest[:12]}-{uuid.uuid4().hex[:8]}"
+    try:
+        _copy_keep_files_local(src_dir, tmp_dir, keep_files)
+        try:
+            os.replace(tmp_dir, target)
+        except OSError:
+            if target.is_dir():
+                return target
+            raise
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    return target
+
+
+def _build_keep_excerpts(
+    base_dir: Path,
+    keep_files: list[str],
+    *,
+    max_chars_per_file: int = 1500,
+    max_read_bytes: int = 131072,
+) -> dict[str, str]:
+    excerpts: dict[str, str] = {}
+    for rel in keep_files:
+        fp = base_dir / rel
+        if not fp.is_file():
+            continue
+        try:
+            size = fp.stat().st_size
+            with fp.open("rb") as stream:
+                raw = stream.read(max_read_bytes)
+        except OSError:
+            continue
+        if b"\x00" in raw:
+            excerpts[rel] = f"[binary file skipped, {size} bytes]"
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        if len(text) > max_chars_per_file:
+            suffix = "\n... (truncated)"
+            text = text[: max(0, max_chars_per_file - len(suffix))] + suffix
+        excerpts[rel] = text
+    return excerpts
 
 
 def _copy_keep_files_local(src_dir: Path, dst_dir: Path, keep_files: list[str]) -> None:
@@ -254,6 +462,8 @@ def render_relay_final_md(
     workers: list[dict[str, Any]],
     slot_results: list[dict[str, Any]],
     referee_events: list[dict[str, Any]],
+    slot_charters: list[str] | None = None,
+    charter_fallback: str | None = None,
 ) -> str:
     """Render deterministic `<run_dir>/relay_final.md` report."""
     direction = str(config.get("direction", "minimize"))
@@ -345,6 +555,21 @@ def render_relay_final_md(
             f"| {slot.get('slot', '-')} | {slot.get('waves', 0)} | "
             f"{slot.get('failed_legs', 0)} | {slot.get('referee_resets', 0)} | {reason} |"
         )
+
+    if swarm_mode == "selective":
+        total_acc = sum(int(s.get("combines_accepted", 0)) for s in slot_results)
+        total_rej = sum(int(s.get("combines_rejected", 0)) for s in slot_results)
+        lines.extend(
+            [
+                "",
+                "## Selective Mode Telemetry (Experimental)",
+                f"- **Charter Status**: `{charter_fallback or ('active' if slot_charters else 'none')}`",
+                f"- **Combine Legs**: accepted={total_acc}, rejected={total_rej}",
+            ]
+        )
+        if slot_charters:
+            for idx, charter in enumerate(slot_charters, start=1):
+                lines.append(f"- **Slot {idx} Charter**: {charter}")
 
     if workers:
         lines.extend(
@@ -456,12 +681,121 @@ async def run_relay_workflow(
         stagger_seconds = int(config.get("stagger_seconds", 5))
         baseline_score = float(config["baseline_score"])
         baseline_hash = str(config.get("baseline_hash") or "")
+        baseline_exact_digest = str(config.get("baseline_exact_digest") or baseline_hash or "baseline")
         relay_dir = Path(str(config.get("relay_dir") or (project / ".work" / "gestalt-work" / run_id / "relay")))
+        base_dir = Path(str(config.get("base_dir") or (relay_dir / "base")))
         best_dir = Path(str(config.get("best_dir") or (relay_dir / "best")))
 
         index_init = _load_index_json(init_status.get("index_path"))
         goal = str((index_init.get("run") or {}).get("goal") or "(goal unavailable)")
         initial_gen_by_slot = _initial_slot_generations(init_status.get("workers") or [])
+
+        # Pre-stagger immutable island bootstrap + atomic resume (zero fcntl.flock).
+        island_lock = asyncio.Lock()
+        islands_state: dict[int, dict[str, Any]] = {}
+        if swarm_mode in {"isolated", "selective"}:
+            bootstrap_src = base_dir if base_dir.is_dir() else best_dir
+            is_selective = swarm_mode == "selective"
+            for s_idx in range(1, worker_count + 1):
+                slot_root = relay_dir / "islands" / f"slot-{s_idx:02d}"
+                meta_path = slot_root / "meta.json"
+                saved_meta = _read_json_dict(meta_path)
+                saved_dir = str(
+                    (saved_meta.get("snapshot_dir") or saved_meta.get("seed_dir"))
+                    if is_selective
+                    else saved_meta.get("seed_dir") or ""
+                )
+                if saved_meta and saved_dir and Path(saved_dir).is_dir() and saved_meta.get("score") is not None:
+                    state_entry: dict[str, Any] = {
+                        "seed_dir": saved_dir,
+                        "score": float(saved_meta["score"]),
+                        "keep_hash": str(saved_meta.get("keep_hash") or ""),
+                        "exact_keep_digest": str(saved_meta.get("exact_keep_digest") or ""),
+                        "score_history": [
+                            float(x) for x in (saved_meta.get("score_history") or [float(saved_meta["score"])])
+                        ],
+                        "stalls": int(saved_meta.get("stalls", 0)),
+                    }
+                    if is_selective:
+                        state_entry["snapshot_dir"] = saved_dir
+                        state_entry["seen_digests"] = [
+                            str(x) for x in (saved_meta.get("seen_digests") or []) if str(x)
+                        ]
+                    islands_state[s_idx] = state_entry
+                else:
+                    if is_selective:
+                        init_dir = _write_immutable_snapshot(
+                            bootstrap_src, slot_root / "snapshots", baseline_exact_digest, keep_files
+                        )
+                    else:
+                        init_dir = slot_root / "best"
+                        _copy_keep_files_local(bootstrap_src, init_dir, keep_files)
+                    state_entry = {
+                        "seed_dir": str(init_dir),
+                        "score": baseline_score,
+                        "keep_hash": baseline_hash,
+                        "exact_keep_digest": baseline_exact_digest,
+                        "score_history": [baseline_score],
+                        "stalls": 0,
+                    }
+                    if is_selective:
+                        state_entry["snapshot_dir"] = str(init_dir)
+                        state_entry["seen_digests"] = []
+                    islands_state[s_idx] = state_entry
+                    _atomic_write_json(meta_path, state_entry)
+
+        # Coupled one-shot t=0 slot charters for experimental selective mode (zero extra calls on resume).
+        slot_charters: list[str] | None = None
+        charter_fallback: str | None = None
+        if swarm_mode == "selective":
+            charters_path = relay_dir / "slot_charters.json"
+            if charters_path.is_file():
+                saved_charters = _read_json_dict(charters_path)
+                parsed_saved = _engine.parse_slot_charters(saved_charters, worker_count)
+                if parsed_saved is not None:
+                    slot_charters = parsed_saved
+                    charter_fallback = None
+                else:
+                    slot_charters = None
+                    charter_fallback = str(saved_charters.get("charter_fallback") or "isolated_no_migration")
+            else:
+                excerpt_root = base_dir if base_dir.is_dir() else best_dir
+                keep_excerpts = _build_keep_excerpts(excerpt_root, keep_files, max_chars_per_file=1500)
+                charters_prompt = _engine.build_slot_charters_prompt(
+                    goal=goal,
+                    keep_files=keep_files,
+                    keep_excerpts=keep_excerpts,
+                    direction=direction,
+                    unit=unit,
+                    worker_count=worker_count,
+                )
+                try:
+                    raw_charters = await _await_agent_handle(
+                        agent(
+                            prompt=charters_prompt,
+                            schema=_engine.SLOT_CHARTERS_SCHEMA,
+                            role="Relay Slot Charters",
+                            type_name="research",
+                            workspace="inherit",
+                            model=model,
+                        )
+                    )
+                    parsed_charters = _engine.parse_slot_charters(raw_charters, worker_count)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log(f"Warning: t=0 slot charter generation failed ({str(exc)[:200]}); falling back to isolated_no_migration")
+                    parsed_charters = None
+                if parsed_charters is not None:
+                    slot_charters = parsed_charters
+                    charter_fallback = None
+                    _atomic_write_json(charters_path, {"charters": slot_charters, "charter_fallback": None})
+                else:
+                    slot_charters = None
+                    charter_fallback = "isolated_no_migration"
+                    log("Warning: invalid t=0 slot charters; disabling selective migration (isolated_no_migration)")
+                    _atomic_write_json(charters_path, {"charters": None, "charter_fallback": charter_fallback})
+        charters_active = bool(slot_charters is not None and len(slot_charters) == worker_count)
 
         async def slot_loop(slot_idx: int) -> dict[str, Any]:
             early_stop = await _common.wait_stagger(
@@ -478,20 +812,16 @@ async def run_relay_workflow(
             waves_run = 0
             failed_legs = 0
             referee_resets = 0
+            combines_accepted = 0
+            combines_rejected = 0
             consecutive_failures = 0
             stop_reason = "completed"
-
-            island_dir = relay_dir / "islands" / f"slot-{slot_idx:02d}" / "best"
-            island_best: dict[str, Any] | None = None
-            island_score_history: list[float] = [baseline_score]
-            island_stalls = 0
-            if swarm_mode == "isolated":
-                _copy_keep_files_local(best_dir, island_dir, keep_files)
-                island_best = {
-                    "seed_dir": str(island_dir),
-                    "score": baseline_score,
-                    "keep_hash": baseline_hash,
-                }
+            slot_root = relay_dir / "islands" / f"slot-{slot_idx:02d}"
+            island_dir = slot_root / "best"
+            slot_meta_path = slot_root / "meta.json"
+            slot_charter_text = (
+                slot_charters[slot_idx - 1] if (swarm_mode == "selective" and charters_active and slot_charters) else None
+            )
 
             while True:
                 st = await bridge.status()
@@ -531,7 +861,6 @@ async def run_relay_workflow(
                 incumbent_hash = str(relay_st.get("incumbent_hash") or baseline_hash)
                 live_best_dir = str(relay_st.get("best_dir") or best_dir)
                 pool_stalls = int(relay_st.get("pool_consecutive_stalls", 0))
-                eval_count = int(relay_st.get("eval_count", 0))
                 raw_top_cands = list(relay_st.get("top_candidates") or [])
                 valid_top_cands = [
                     c for c in raw_top_cands
@@ -562,6 +891,37 @@ async def run_relay_workflow(
                     stop_reason = "budget_exhausted"
                     break
 
+                island_best_snap: dict[str, Any] | None = None
+                island_score_history: list[float] = [baseline_score]
+                island_stalls = 0
+                combine_peer_slot: int | None = None
+                combine_peer_exact_digest: str | None = None
+                combine_migrant_ref_dir: str | None = None
+                combine_migrant_ref_score: float | None = None
+
+                if swarm_mode in {"isolated", "selective"}:
+                    async with island_lock:
+                        cur_local = dict(islands_state[slot_idx])
+                        island_best_snap = cur_local
+                        island_score_history = list(cur_local.get("score_history") or [baseline_score])
+                        island_stalls = int(cur_local.get("stalls", 0))
+                        if swarm_mode == "selective":
+                            peer_snaps = {k: dict(v) for k, v in islands_state.items() if k != slot_idx}
+                            local_seen = set(cur_local.get("seen_digests") or [])
+                            mig = _engine.select_selective_migration(
+                                slot_idx,
+                                next_wave,
+                                local_island=cur_local,
+                                peer_islands=peer_snaps,
+                                seen_digests=local_seen,
+                                direction=direction,
+                                charters_active=charters_active,
+                            )
+                        else:
+                            mig = {"action": "ignore"}
+                else:
+                    mig = {"action": "ignore"}
+
                 seed_choice = _engine.select_seed_for_slot(
                     slot_idx,
                     next_wave,
@@ -570,10 +930,29 @@ async def run_relay_workflow(
                     best_dir=live_best_dir,
                     incumbent_score=incumbent_score,
                     incumbent_hash=incumbent_hash,
-                    island_best=island_best,
+                    island_best=island_best_snap,
                     taper_after_waves=taper_after_waves,
                     diversity_top_m=diversity_top_m,
+                    nelson_taper=nelson_taper,
                 )
+                if (
+                    swarm_mode == "selective"
+                    and mig.get("action") == "combine"
+                    and Path(str(mig.get("seed_dir") or "")).is_dir()
+                    and Path(str(mig.get("migrant_ref_dir") or "")).is_dir()
+                ):
+                    seed_choice = {
+                        "seed_dir": str(mig["seed_dir"]),
+                        "score": float(mig["seed_score"]),
+                        "keep_hash": str(mig.get("seed_keep_hash") or ""),
+                        "exact_keep_digest": str(mig.get("seed_exact_digest") or ""),
+                        "source": "selective_combine",
+                    }
+                    combine_peer_slot = int(mig["peer_slot"])
+                    combine_peer_exact_digest = str(mig["seed_exact_digest"])
+                    combine_migrant_ref_dir = str(mig["migrant_ref_dir"])
+                    combine_migrant_ref_score = float(mig["migrant_ref_score"])
+
                 seed_dir = str(seed_choice["seed_dir"])
                 if not Path(seed_dir).is_dir():
                     seed_dir = live_best_dir
@@ -598,10 +977,17 @@ async def run_relay_workflow(
                     stop_reason = "budget_exhausted" if "budget" in err_text.lower() else "prepare_stopped"
                     break
 
-                # Compute stretch target policy (Leg 1 unhinted unless hint_first_leg).
+                # Compute stretch target policy (Wave 1 baseline legs unhinted unless hint_first_leg;
+                # Relay Hint auto-OFF in selective mode while still honoring explicit user targets).
                 leg_idx_0based = (
                     0
-                    if (next_wave == 1 and eval_count == 0 and not improved_over_baseline)
+                    if (
+                        next_wave == 1
+                        and (
+                            swarm_mode != "greedy"
+                            or not _engine.is_better(starting_score, baseline_score, direction)
+                        )
+                    )
                     else max(next_wave - 1, 1)
                 )
                 policy_kind, milestone_val = _engine.select_target_policy(
@@ -612,6 +998,8 @@ async def run_relay_workflow(
                     baseline_score=baseline_score,
                     direction=direction,
                 )
+                if swarm_mode == "selective" and policy_kind == "dynamic_stretch":
+                    policy_kind = "unhinted"
                 hint_tier: str | None = None
                 target_hint: float | None = None
                 if policy_kind == "milestone":
@@ -667,11 +1055,16 @@ async def run_relay_workflow(
                 referee_reset_reason = ""
                 started_at = time.monotonic()
 
+                is_combine_leg = seed_choice.get("source") == "selective_combine"
+                work_dir = ""
+                staged_migrant_ref_dir: str | None = None
+                seed_snapshot_dir = host_leg_dir / "seed_snapshot"
                 try:
                     staged = await bridge.relay_stage(
                         agent_id,
                         seed_dir=seed_dir,
                         seed_score=starting_score,
+                        migrant_ref_dir=combine_migrant_ref_dir,
                     )
                     if not staged.get("ok"):
                         raise RuntimeError(f"relay-stage failed: {staged.get('error', 'unknown error')}")
@@ -679,6 +1072,8 @@ async def run_relay_workflow(
                     leg_tmp_dir = str(staged["tmp_dir"])
                     host_leg_dir = Path(str(staged["host_leg_dir"]))
                     staged_seed_hash = str(staged.get("seed_hash") or "")
+                    staged_migrant_ref_dir = staged.get("migrant_ref_dir")
+                    seed_snapshot_dir = Path(str(staged.get("seed_snapshot_dir") or (host_leg_dir / "seed_snapshot")))
 
                     host_agent_id = f"wf:{conversation_id}:{step_index}:{agent_id}"[:1024]
                     rec = await bridge.record(agent_id, "started", host_agent_id=host_agent_id)
@@ -704,6 +1099,9 @@ async def run_relay_workflow(
                         active_directives=st.get("active_directives") or [],
                         policy_text=policy_text,
                         phase=cur_phase,
+                        slot_charter=slot_charter_text,
+                        migrant_ref_dir=staged_migrant_ref_dir,
+                        migrant_ref_score=combine_migrant_ref_score if staged_migrant_ref_dir else None,
                     )
 
                     worker_handle = agent(
@@ -715,6 +1113,15 @@ async def run_relay_workflow(
                         model=model,
                     )
                     worker_task = asyncio.create_task(_await_agent_handle(worker_handle))
+
+                    pad_unit = f" {unit.strip()}" if unit.strip() else ""
+                    combine_banner = (
+                        f"[COMBINE_LEG] Merging peer seed ({_engine.format_score(starting_score)}{pad_unit}) "
+                        f"with local island_best ({_engine.format_score(float(combine_migrant_ref_score))}{pad_unit}) "
+                        "in read-only migrant_ref/"
+                        if is_combine_leg and combine_migrant_ref_score is not None
+                        else ""
+                    )
 
                     watchdog_task: asyncio.Task[None] | None = None
                     if referee_enabled and referee_interval_seconds > 0:
@@ -745,6 +1152,14 @@ async def run_relay_workflow(
                                     agent_id=agent_id,
                                     slot_idx=slot_idx,
                                     wave=next_wave,
+                                    combine_banner=combine_banner,
+                                )
+                                code_diff = await asyncio.to_thread(
+                                    _build_leg_code_diff,
+                                    seed_snapshot_dir,
+                                    host_leg_dir / "best_candidate",
+                                    Path(work_dir),
+                                    keep_files,
                                 )
                                 ref_prompt = _referee.build_two_gate_referee_prompt(
                                     mode="relay_climb",
@@ -753,6 +1168,7 @@ async def run_relay_workflow(
                                     activity_digest=activity_digest,
                                     eval_summary=eval_summary,
                                     consecutive_stalls=wave_stalls,
+                                    code_diff=code_diff,
                                 )
                                 try:
                                     ref_raw = await _await_agent_handle(
@@ -849,7 +1265,7 @@ async def run_relay_workflow(
                     log(f"[{agent_id}] leg failed (isolated): {str(exc)[:300]}")
                 finally:
                     await bridge.record(agent_id, terminal_status or ("failed" if started else "not_started"))
-                    leg_meta_patch = {
+                    leg_meta_patch: dict[str, Any] = {
                         "hint_tier": hint_tier,
                         "target_hint": target_hint,
                         "seed_score": starting_score,
@@ -857,6 +1273,14 @@ async def run_relay_workflow(
                         "referee_checks": len(referee_checks),
                         "referee_reset": referee_triggered_reset,
                     }
+                    if swarm_mode == "selective":
+                        leg_meta_patch["migration_action"] = "combine" if is_combine_leg else "ignore"
+                        if is_combine_leg:
+                            leg_meta_patch["migration_peer_slot"] = combine_peer_slot
+                            leg_meta_patch["migrant_ref_score"] = combine_migrant_ref_score
+                        if charter_fallback:
+                            leg_meta_patch["charter_fallback"] = charter_fallback
+
                     harvested = await bridge.relay_harvest(
                         agent_id,
                         seed_hash=staged_seed_hash,
@@ -866,24 +1290,62 @@ async def run_relay_workflow(
                     )
                     if not harvested.get("ok"):
                         log(f"[{agent_id}] warning: relay-harvest failed: {harvested.get('error')}")
-                    elif swarm_mode == "isolated" and island_best is not None:
+                    elif swarm_mode in {"isolated", "selective"} and slot_idx in islands_state:
                         leg_best = harvested.get("leg_best_score")
+                        leg_best_hash = str(harvested.get("leg_best_hash") or "")
+                        leg_best_exact = str(harvested.get("leg_best_exact_digest") or "")
+                        non_baseline_evals = int(harvested.get("non_baseline_eval_count", 0))
                         cp_dir = host_leg_dir / "best_candidate"
-                        if (
-                            leg_best is not None
-                            and cp_dir.is_dir()
-                            and _engine.is_better(float(leg_best), float(island_best["score"]), direction)
-                        ):
-                            _copy_keep_files_local(cp_dir, island_dir, keep_files)
-                            island_best = {
-                                "seed_dir": str(island_dir),
-                                "score": float(leg_best),
-                                "keep_hash": "",
-                            }
-                            island_score_history.append(float(leg_best))
-                            island_stalls = 0
-                        else:
-                            island_stalls += 1
+                        async with island_lock:
+                            cur_state = islands_state[slot_idx]
+                            if swarm_mode == "selective" and is_combine_leg and combine_peer_exact_digest:
+                                # Post-harvest seen_digests commit (R3-6).
+                                if (leg_stop_reason != "plateau_reset" and not had_exception) or non_baseline_evals >= 1:
+                                    seen_list = list(cur_state.get("seen_digests") or [])
+                                    if combine_peer_exact_digest not in seen_list:
+                                        seen_list.append(combine_peer_exact_digest)
+                                        cur_state["seen_digests"] = seen_list
+
+                            # Combine legs require strictly beating both parents with a distinct digest (FC-31).
+                            if swarm_mode == "selective" and is_combine_leg:
+                                accepted = bool(
+                                    leg_best is not None
+                                    and cp_dir.is_dir()
+                                    and _engine.is_better(float(leg_best), float(starting_score), direction)
+                                    and bool(leg_best_exact)
+                                    and leg_best_exact != combine_peer_exact_digest
+                                )
+                            else:
+                                accepted = bool(
+                                    leg_best is not None
+                                    and cp_dir.is_dir()
+                                    and _engine.is_better(float(leg_best), float(cur_state["score"]), direction)
+                                )
+
+                            if accepted and leg_best is not None:
+                                if swarm_mode == "selective":
+                                    snap_digest = leg_best_exact or leg_best_hash or uuid.uuid4().hex[:16]
+                                    next_dir = _write_immutable_snapshot(
+                                        cp_dir, slot_root / "snapshots", snap_digest, keep_files
+                                    )
+                                    cur_state["snapshot_dir"] = str(next_dir)
+                                    cur_state["exact_keep_digest"] = snap_digest
+                                else:
+                                    _copy_keep_files_local(cp_dir, island_dir, keep_files)
+                                    next_dir = island_dir
+                                    cur_state["exact_keep_digest"] = leg_best_exact
+                                cur_state["seed_dir"] = str(next_dir)
+                                cur_state["score"] = float(leg_best)
+                                cur_state["keep_hash"] = leg_best_hash
+                                cur_state["score_history"].append(float(leg_best))
+                                cur_state["stalls"] = 0
+                                if is_combine_leg:
+                                    combines_accepted += 1
+                            else:
+                                cur_state["stalls"] = int(cur_state.get("stalls", 0)) + 1
+                                if is_combine_leg:
+                                    combines_rejected += 1
+                            _atomic_write_json(slot_meta_path, cur_state)
 
                 waves_run += 1
                 if started:
@@ -904,6 +1366,8 @@ async def run_relay_workflow(
                 failed_legs=failed_legs,
                 referee_resets=referee_resets,
                 stop_reason=stop_reason,
+                combines_accepted=combines_accepted,
+                combines_rejected=combines_rejected,
             )
 
         phase("Relay-Climb Swarm")
@@ -972,6 +1436,8 @@ async def run_relay_workflow(
             workers=workers_all,
             slot_results=slot_results,
             referee_events=referee_events,
+            slot_charters=slot_charters,
+            charter_fallback=charter_fallback,
         )
         _atomic_write_text(relay_final_path, report_md)
 

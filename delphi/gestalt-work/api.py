@@ -207,8 +207,11 @@ def _validate_relay_open_payload(project: str, payload: dict) -> None:
         worker_count,
         64,
     )
-    if "swarm_mode" in payload and payload["swarm_mode"] not in {"greedy", "isolated"}:
-        raise ValueError("swarm_mode must be greedy or isolated")
+    swarm_mode = payload.get("swarm_mode", "greedy")
+    if swarm_mode not in {"greedy", "isolated", "selective"}:
+        raise ValueError("swarm_mode must be greedy, isolated, or selective")
+    if swarm_mode == "selective" and worker_count < 2:
+        raise ValueError("swarm_mode='selective' requires worker_count >= 2")
     for bool_key in ("hint_first_leg", "referee_enabled", "nelson_taper"):
         if bool_key in payload and type(payload[bool_key]) is not bool:
             raise ValueError(f"{bool_key} must be a boolean")

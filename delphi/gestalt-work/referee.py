@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
 
 
@@ -21,6 +22,7 @@ __all__ = [
     "MAX_STALL_HEADROOM_STEPS",
     "REFEREE_VERDICT_SCHEMA",
     "sanitize_snippet",
+    "sanitize_diff_text",
     "min_headroom_fraction",
     "min_elapsed_before_referee",
     "extract_json_object",
@@ -48,8 +50,31 @@ _BUDGET_TOKEN_PREFIXES: tuple[str, ...] = (
     "remaining_usd",
     "budget.reached",
 )
+_BUDGET_TOKEN_RE = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(prefix) for prefix in _BUDGET_TOKEN_PREFIXES)
+    + r")\S*(?:[ \t]*[:=][ \t]*\$?[0-9][0-9,_]*(?:\.[0-9]+)?)?",
+    re.IGNORECASE,
+)
+_USD_AMOUNT_RE = re.compile(r"\$[0-9][0-9,_]*(?:\.[0-9]+)?")
 _LEADING_WRAPPER_CHARS = "([{\"'`"
 _MAX_REASON_CHARS = 220
+
+
+def sanitize_diff_text(raw: str, max_chars: int = 2000) -> str:
+    """Redact USD amounts and budget tokens while preserving newlines and indentation."""
+    text = str(raw) if raw is not None else ""
+    out = _BUDGET_TOKEN_RE.sub("[REDACTED_BUDGET]", text)
+    out = _USD_AMOUNT_RE.sub("[REDACTED_USD]", out)
+    limit = int(max_chars)
+    if limit <= 0:
+        return ""
+    if len(out) <= limit:
+        return out
+    suffix = "\n... (diff truncated)"
+    if limit <= len(suffix):
+        return out[:limit]
+    return out[: limit - len(suffix)] + suffix
 
 
 def sanitize_snippet(raw: str, max_chars: int = 280) -> str:
@@ -249,6 +274,7 @@ def build_two_gate_referee_prompt(
     activity_digest: str,
     eval_summary: str = "",
     consecutive_stalls: int = 0,
+    code_diff: str = "",
 ) -> str:
     """Build a budget-redacted Two-Gate qualitative plateau referee prompt."""
     normalized_mode = (mode or "hard").strip().lower()
@@ -337,4 +363,8 @@ def build_two_gate_referee_prompt(
     if clean_eval:
         sections.append(f"=== EVALUATION / PROGRESS SUMMARY ===\n{clean_eval}")
     sections.append(f"=== RECENT ACTIVITY DIGEST ===\n{clean_activity}")
+    if isinstance(code_diff, str) and code_diff.strip():
+        clean_diff = sanitize_diff_text(code_diff, max_chars=2000)
+        if clean_diff.strip():
+            sections.append(f"=== CODE DIFF SUMMARY ===\n{clean_diff}")
     return "\n\n".join(sections)

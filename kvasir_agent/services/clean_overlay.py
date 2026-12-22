@@ -442,8 +442,7 @@ def overlay_keep_files(source_root: Path, dest_root: Path, keep_files: list[str]
         os.chmod(dst_file, stat.S_IMODE(src_file.stat().st_mode) | 0o200)
 
 
-def hash_keep_files(root: Path, keep_files: list[str]) -> str:
-    """Whitespace-collapsed structural SHA-256 hex digest (first 16 hex chars) of keep_files."""
+def _hash_keep_files(root: Path, keep_files: list[str], *, exact: bool) -> str:
     root_resolved = Path(root).resolve()
     if not root_resolved.is_dir():
         raise ValueError(f"Root is not a directory: {root}")
@@ -456,10 +455,39 @@ def hash_keep_files(root: Path, keep_files: list[str]) -> str:
     hasher = hashlib.sha256()
     for posix_name in sorted(validated):
         rel, raw = validated[posix_name]
-        file_path = _resolve_regular_keep_file(root_resolved, rel, raw)
-        normalized = b" ".join(file_path.read_bytes().split())
+        raw_bytes = _resolve_regular_keep_file(root_resolved, rel, raw).read_bytes()
+        payload = raw_bytes if exact else b" ".join(raw_bytes.split())
         hasher.update(posix_name.encode("utf-8"))
         hasher.update(b"\x00")
-        hasher.update(normalized)
+        hasher.update(payload)
         hasher.update(b"\x00")
-    return hasher.hexdigest()[:16]
+    digest = hasher.hexdigest()
+    return digest if exact else digest[:16]
+
+
+def hash_keep_files(root: Path, keep_files: list[str]) -> str:
+    """Whitespace-collapsed structural SHA-256 hex digest (first 16 hex chars) of keep_files."""
+    return _hash_keep_files(root, keep_files, exact=False)
+
+
+def hash_keep_files_exact(root: Path, keep_files: list[str]) -> str:
+    """Exact byte-level 64-hex SHA-256 digest of keep_files preserving indentation and raw bytes."""
+    return _hash_keep_files(root, keep_files, exact=True)
+
+
+def chmod_tree_readonly(root: Path) -> None:
+    """Strip write bits bottom-up on regular files and directories, strictly skipping symlinks."""
+    target = Path(root)
+    if target.is_symlink() or not target.exists():
+        return
+    if not target.is_dir():
+        os.chmod(target, stat.S_IMODE(target.lstat().st_mode) & ~0o222)
+        return
+    for dirpath, _dirnames, filenames in os.walk(target, topdown=False, followlinks=False):
+        dp = Path(dirpath)
+        for fname in filenames:
+            fp = dp / fname
+            if not fp.is_symlink():
+                os.chmod(fp, stat.S_IMODE(fp.lstat().st_mode) & ~0o222)
+        if not dp.is_symlink():
+            os.chmod(dp, stat.S_IMODE(dp.lstat().st_mode) & ~0o222)

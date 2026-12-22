@@ -69,6 +69,11 @@ def _build_parser() -> argparse.ArgumentParser:
     rst_p.add_argument("--agent-id", required=True, help="Worker agent_id")
     rst_p.add_argument("--seed-dir", default=None, help="Optional seed snapshot directory")
     rst_p.add_argument("--seed-score", type=float, default=None, help="Optional verified score of the starting seed")
+    rst_p.add_argument(
+        "--migrant-ref-dir",
+        default=None,
+        help="Optional read-only migrant reference snapshot directory",
+    )
 
     rh_p = subparsers.add_parser("relay-harvest", help="Harvest final candidate and wipe a relay_climb leg sandbox")
     rh_p.add_argument("--project", required=True, help="Absolute path to the source project directory")
@@ -128,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.agent_id,
                     seed_dir=args.seed_dir,
                     seed_score=args.seed_score,
+                    migrant_ref_dir=args.migrant_ref_dir,
                 )
                 result = {"ok": True, **staged}
             elif args.command == "relay-harvest":

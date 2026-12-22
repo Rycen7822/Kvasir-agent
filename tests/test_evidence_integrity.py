@@ -9,8 +9,10 @@ import pytest
 
 from kvasir_agent.api import call_tool
 from kvasir_agent.services.clean_overlay import (
+    chmod_tree_readonly,
     force_rmtree,
     hash_keep_files,
+    hash_keep_files_exact,
     stage_base_snapshot,
 )
 from kvasir_agent.services.evidence import EvidenceService
@@ -231,6 +233,53 @@ def test_clean_overlay_fallback_copy_excludes_and_force_rmtree(tmp_path):
     os.chmod(ro_dir, 0o555)
     force_rmtree(dst)
     assert not dst.exists()
+
+
+def test_hash_keep_files_exact_distinguishes_indentation_and_chmod_readonly_skips_symlinks(tmp_path):
+    import stat
+
+    # Python indentation variants share 16-hex keep_hash but get distinct 64-hex exact digests.
+    d1 = tmp_path / "v1"
+    d2 = tmp_path / "v2"
+    d1.mkdir()
+    d2.mkdir()
+    (d1 / "prog.py").write_text("if True:\n    x = 1\ny = 2\n", encoding="utf-8")
+    (d2 / "prog.py").write_text("if True:\n    x = 1\n    y = 2\n", encoding="utf-8")
+
+    h1 = hash_keep_files(d1, ["prog.py"])
+    h2 = hash_keep_files(d2, ["prog.py"])
+    assert len(h1) == 16 and h1 == h2
+    e1 = hash_keep_files_exact(d1, ["prog.py"])
+    e2 = hash_keep_files_exact(d2, ["prog.py"])
+    assert len(e1) == 64 and len(e2) == 64 and e1 != e2
+
+    # chmod_tree_readonly strips write bits bottom-up and strictly skips file & directory symlinks.
+    ext_dir = tmp_path / "external_dir"
+    ext_dir.mkdir()
+    ext_file = ext_dir / "target.txt"
+    ext_file.write_text("untouched", encoding="utf-8")
+    os.chmod(ext_dir, 0o755)
+    os.chmod(ext_file, 0o644)
+
+    tree = tmp_path / "ro_tree"
+    sub = tree / "nested"
+    sub.mkdir(parents=True)
+    inner_file = sub / "data.py"
+    inner_file.write_text("x = 1\n", encoding="utf-8")
+    (sub / "link_file").symlink_to(ext_file)
+    (tree / "link_dir").symlink_to(ext_dir)
+
+    chmod_tree_readonly(tree)
+    assert (stat.S_IMODE(inner_file.lstat().st_mode) & 0o222) == 0
+    assert (stat.S_IMODE(sub.lstat().st_mode) & 0o222) == 0
+    assert (stat.S_IMODE(tree.lstat().st_mode) & 0o222) == 0
+    # External symlink targets MUST remain writable (never followed).
+    assert (stat.S_IMODE(ext_file.lstat().st_mode) & 0o200) != 0
+    assert (stat.S_IMODE(ext_dir.lstat().st_mode) & 0o200) != 0
+
+    force_rmtree(tree)
+    assert not tree.exists()
+    assert ext_file.is_file()
 
 
 def test_claim_map_check_verifies_embedded_receipts_and_rejects_bare_passed(project):

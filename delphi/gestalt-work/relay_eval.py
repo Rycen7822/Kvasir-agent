@@ -20,9 +20,11 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from kvasir_agent.services.clean_overlay import (  # noqa: E402
+    chmod_tree_readonly,
     copy_clean_tree,
     force_rmtree,
     hash_keep_files,
+    hash_keep_files_exact,
     overlay_keep_files,
     stage_base_snapshot,
     validate_relative_keep_path,
@@ -259,6 +261,7 @@ def evaluate_clean_overlay(
         copy_clean_tree(base_path, verify_dir)
         overlay_keep_files(cand_path, verify_dir, keep_files)
         keep_hash = hash_keep_files(verify_dir, keep_files)
+        exact_keep_digest = hash_keep_files_exact(verify_dir, keep_files)
 
         verify_resolved = verify_dir.resolve()
         tmp_resolved = eval_tmp_dir.resolve()
@@ -309,6 +312,7 @@ def evaluate_clean_overlay(
             "duration_ms": duration_ms,
             "output_tail": tail,
             "keep_hash": keep_hash,
+            "exact_keep_digest": exact_keep_digest,
         }
     finally:
         force_rmtree(verify_dir)
@@ -345,10 +349,12 @@ def init_relay_run(project: str | Path, run_id: str, config: dict[str, Any]) -> 
             timeout_seconds,
         )
         baseline_hash = str(eval_res["keep_hash"])
+        baseline_exact_digest = str(eval_res["exact_keep_digest"])
         overlay_keep_files(base_dir, best_dir, keep_files)
         cand_dir = candidates_dir / baseline_hash
         cand_dir.mkdir(parents=True, exist_ok=True)
         overlay_keep_files(base_dir, cand_dir, keep_files)
+        chmod_tree_readonly(base_dir)
     except BaseException:
         force_rmtree(relay_dir)
         raise
@@ -356,6 +362,7 @@ def init_relay_run(project: str | Path, run_id: str, config: dict[str, Any]) -> 
     return {
         "baseline_score": float(eval_res["score"]),
         "baseline_hash": baseline_hash,
+        "baseline_exact_digest": baseline_exact_digest,
         "best_dir": str(best_dir),
         "relay_dir": str(relay_dir),
         "base_dir": str(base_dir),
@@ -387,6 +394,7 @@ def stage_relay_leg(
     seed_dir: str | Path | None = None,
     *,
     seed_score: float | None = None,
+    migrant_ref_dir: str | Path | None = None,
     state_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Wipe and stage a clean ephemeral worker sandbox (`legs/<agent_id>/{work,home}`) + host leg dir."""
@@ -417,21 +425,37 @@ def stage_relay_leg(
     if not eff_seed.is_dir():
         raise ValueError(f"Seed directory does not exist: {eff_seed}")
 
+    eff_migrant_ref: Path | None = None
+    if migrant_ref_dir is not None:
+        eff_migrant_ref = Path(migrant_ref_dir).expanduser().resolve()
+        if not eff_migrant_ref.is_dir():
+            raise ValueError(f"Migrant reference directory does not exist: {eff_migrant_ref}")
+
     leg_root = relay_dir / "legs" / agent_id
     work_dir = leg_root / "work"
     home_root = leg_root / "home"
+    migrant_ref_root = leg_root / "migrant_ref"
     host_leg_dir = relay_dir / "host-legs" / agent_id
+    seed_snapshot = host_leg_dir / "seed_snapshot"
 
     force_rmtree(leg_root)
     host_leg_dir.mkdir(parents=True, exist_ok=True)
     # Remove any stale per-leg checkpoint if an agent_id is ever re-staged.
     force_rmtree(host_leg_dir / "best_candidate")
+    force_rmtree(seed_snapshot)
     (host_leg_dir / "best_score.json").unlink(missing_ok=True)
 
     with _file_lock(relay_dir / "relay.lock"):
         copy_clean_tree(base_dir, work_dir)
         overlay_keep_files(eff_seed, work_dir, eff_keep)
         seed_hash = hash_keep_files(work_dir, eff_keep)
+        seed_exact_digest = hash_keep_files_exact(work_dir, eff_keep)
+        seed_snapshot.mkdir(parents=True, exist_ok=True)
+        overlay_keep_files(work_dir, seed_snapshot, eff_keep)
+        if eff_migrant_ref is not None:
+            migrant_ref_root.mkdir(parents=True, exist_ok=True)
+            overlay_keep_files(eff_migrant_ref, migrant_ref_root, eff_keep)
+            chmod_tree_readonly(migrant_ref_root)
 
     isolated = stage_isolated_agent_home(home_root)
     eff_seed_score = seed_score
@@ -444,8 +468,11 @@ def stage_relay_leg(
             "agent_id": agent_id,
             "started_ns": time.time_ns(),
             "seed_hash": seed_hash,
+            "seed_exact_digest": seed_exact_digest,
+            "seed_snapshot_dir": str(seed_snapshot),
             "seed_score": float(eff_seed_score) if eff_seed_score is not None else None,
             "seed_dir": str(eff_seed),
+            "migrant_ref_dir": str(migrant_ref_root) if eff_migrant_ref is not None else None,
         },
     )
 
@@ -456,6 +483,7 @@ def stage_relay_leg(
                 agent_id,
                 {
                     "seed_hash": seed_hash,
+                    "seed_exact_digest": seed_exact_digest,
                     "seed_score": float(eff_seed_score) if eff_seed_score is not None else None,
                     "seed_dir": str(eff_seed),
                 },
@@ -472,6 +500,9 @@ def stage_relay_leg(
         "claude_config_dir": str(isolated.claude_config_dir),
         "nanocode_home": str(isolated.nanocode_home),
         "seed_hash": seed_hash,
+        "seed_exact_digest": seed_exact_digest,
+        "seed_snapshot_dir": str(seed_snapshot),
+        "migrant_ref_dir": str(migrant_ref_root) if eff_migrant_ref is not None else None,
     }
 
 
@@ -601,6 +632,7 @@ def evaluate_relay_candidate(
         )
         score = float(eval_res["score"])
         keep_hash = str(eval_res["keep_hash"])
+        exact_keep_digest = str(eval_res["exact_keep_digest"])
         duration_ms = int(eval_res["duration_ms"])
 
         # Host-only per-leg checkpoint & eval event log.
@@ -622,13 +654,21 @@ def evaluate_relay_candidate(
             if beats_leg_checkpoint:
                 checkpoint_dir.mkdir(parents=True, exist_ok=True)
                 overlay_keep_files(cand_source, checkpoint_dir, keep_files)
-                _atomic_write_json(score_path, {"score": score, "keep_hash": keep_hash})
+                _atomic_write_json(
+                    score_path,
+                    {
+                        "score": score,
+                        "keep_hash": keep_hash,
+                        "exact_keep_digest": exact_keep_digest,
+                    },
+                )
                 checkpointed_leg_best = True
             _append_jsonl(
                 host_leg_dir / "eval_events.jsonl",
                 {
                     "score": score,
                     "keep_hash": keep_hash,
+                    "exact_keep_digest": exact_keep_digest,
                     "improved": checkpointed_leg_best,
                     "duration_ms": duration_ms,
                     "elapsed_secs": round(elapsed_secs, 3) if elapsed_secs is not None else None,
@@ -636,11 +676,9 @@ def evaluate_relay_candidate(
                 },
             )
 
-        # Atomic candidate snapshot + SQLite upsert + immediate mid-leg global promotion.
+        # Atomic SQLite upsert + gated candidate snapshot + immediate mid-leg global promotion.
         snapshot_dir = relay_dir / "candidates" / keep_hash
         with _file_lock(relay_dir / "relay.lock"):
-            snapshot_dir.mkdir(parents=True, exist_ok=True)
-            overlay_keep_files(cand_source, snapshot_dir, keep_files)
             rec = store.record_relay_eval(
                 run_id,
                 agent_id=agent_id,
@@ -648,12 +686,19 @@ def evaluate_relay_candidate(
                 wave=wave,
                 score=score,
                 keep_hash=keep_hash,
+                exact_keep_digest=exact_keep_digest,
                 duration_ms=duration_ms,
                 candidate_dir=str(checkpoint_dir) if checkpointed_leg_best else None,
                 snapshot_dir=str(snapshot_dir),
                 direction=direction,
                 diversity_top_m=diversity_top_m,
             )
+            pruned_set = set(rec.get("pruned_snapshot_dirs") or [])
+            if rec.get("updated_candidate_snapshot") or (
+                not snapshot_dir.is_dir() and str(snapshot_dir) not in pruned_set
+            ):
+                snapshot_dir.mkdir(parents=True, exist_ok=True)
+                overlay_keep_files(cand_source, snapshot_dir, keep_files)
             if rec["improved_global"]:
                 best_dir.mkdir(parents=True, exist_ok=True)
                 overlay_keep_files(cand_source, best_dir, keep_files)
@@ -661,8 +706,9 @@ def evaluate_relay_candidate(
             protected_dirs = {
                 base_dir.resolve(),
                 best_dir.resolve(),
-                snapshot_dir.resolve(),
             }
+            if str(snapshot_dir) not in pruned_set:
+                protected_dirs.add(snapshot_dir.resolve())
             for old_dir_str in rec.get("pruned_snapshot_dirs") or []:
                 old_dir = Path(old_dir_str).expanduser().resolve()
                 if old_dir not in protected_dirs and old_dir.is_relative_to((relay_dir / "candidates").resolve()):
@@ -674,6 +720,7 @@ def evaluate_relay_candidate(
             "eval_id": rec["eval_id"],
             "score": rec["score"],
             "keep_hash": rec["keep_hash"],
+            "exact_keep_digest": exact_keep_digest,
             "improved_leg": rec["improved_leg"],
             "improved_global": rec["improved_global"],
             "incumbent_score": rec["incumbent_score"],
@@ -692,19 +739,44 @@ def _query_leg_eval_stats(
     run_id: str,
     agent_id: str,
     direction: str,
-) -> tuple[float | None, int, bool, set[str]]:
+    *,
+    seed_hash: str | None = None,
+    seed_exact_digest: str | None = None,
+) -> tuple[float | None, int, bool, set[str], set[str], int]:
     with store.connect() as conn:
-        rows = conn.execute(
-            "select score, improved_global, keep_hash from relay_evals where run_id=? and agent_id=?",
-            (run_id, agent_id),
-        ).fetchall()
+        cols = store._table_columns(conn, "relay_evals")
+        if "exact_keep_digest" in cols:
+            rows = conn.execute(
+                "select score, improved_global, keep_hash, exact_keep_digest "
+                "from relay_evals where run_id=? and agent_id=?",
+                (run_id, agent_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "select score, improved_global, keep_hash, NULL "
+                "from relay_evals where run_id=? and agent_id=?",
+                (run_id, agent_id),
+            ).fetchall()
     if not rows:
-        return None, 0, False, set()
+        return None, 0, False, set(), set(), 0
     scores = [float(r[0]) for r in rows]
     best = min(scores) if direction == "minimize" else max(scores)
     any_global = any(int(r[1]) == 1 for r in rows)
-    hashes = {str(r[2]) for r in rows}
-    return best, len(rows), any_global, hashes
+    legacy_hashes = {str(r[2]) for r in rows if not r[3]}
+    exact_digests = {str(r[3]) for r in rows if r[3]}
+    non_baseline = 0
+    for r in rows:
+        row_kh = str(r[2])
+        row_exact = str(r[3]) if r[3] else None
+        if row_exact is not None and seed_exact_digest is not None:
+            if row_exact != str(seed_exact_digest):
+                non_baseline += 1
+        elif seed_hash is not None:
+            if row_kh != str(seed_hash):
+                non_baseline += 1
+        else:
+            non_baseline += 1
+    return best, len(rows), any_global, legacy_hashes, exact_digests, non_baseline
 
 
 def harvest_and_cleanup_relay_leg(
@@ -735,6 +807,7 @@ def harvest_and_cleanup_relay_leg(
 
     leg_meta = _read_json_file(host_leg_dir / "leg_meta.json")
     eff_seed_hash = seed_hash or leg_meta.get("seed_hash")
+    eff_seed_exact = leg_meta.get("seed_exact_digest")
     eff_starting = (
         float(starting_score)
         if starting_score is not None
@@ -747,19 +820,41 @@ def harvest_and_cleanup_relay_leg(
 
     harvest_eval_error: str | None = None
     try:
-        _best_pre, _cnt_pre, _imp_pre, recorded_hashes = _query_leg_eval_stats(
-            store, run_id, agent_id, direction
+        (
+            _best_pre,
+            _cnt_pre,
+            _imp_pre,
+            recorded_legacy_hashes,
+            recorded_exact_digests,
+            _nb_pre,
+        ) = _query_leg_eval_stats(
+            store,
+            run_id,
+            agent_id,
+            direction,
+            seed_hash=eff_seed_hash,
+            seed_exact_digest=eff_seed_exact,
         )
 
-        def _try_eval_unrecorded(cand_dir: Path, *, skip_hashes: set[str]) -> str | None:
+        def _try_eval_unrecorded(
+            cand_dir: Path,
+            *,
+            skip_exact: set[str],
+            skip_legacy_hashes: set[str],
+            check_seed_fallback: bool = False,
+        ) -> tuple[str | None, str | None]:
             nonlocal harvest_eval_error
             if not cand_dir.is_dir():
-                return None
+                return None, None
             try:
                 cand_hash = hash_keep_files(cand_dir, keep_files)
+                cand_exact = hash_keep_files_exact(cand_dir, keep_files)
             except (OSError, ValueError):
-                return None
-            if cand_hash not in skip_hashes:
+                return None, None
+            already_seen = (cand_exact in skip_exact) or (cand_hash in skip_legacy_hashes)
+            if not already_seen and check_seed_fallback and eff_seed_exact is None and eff_seed_hash:
+                already_seen = cand_hash == eff_seed_hash
+            if not already_seen:
                 try:
                     evaluate_relay_candidate(
                         project_path,
@@ -768,27 +863,52 @@ def harvest_and_cleanup_relay_leg(
                         candidate_path=cand_dir,
                         state_dir=state_dir,
                     )
-                    recorded_hashes.add(cand_hash)
+                    recorded_exact_digests.add(cand_exact)
                 except (OSError, ValueError, RuntimeError) as exc:
                     harvest_eval_error = str(exc)[:300]
-            return cand_hash
+            return cand_hash, cand_exact
 
-        cp_hash = _try_eval_unrecorded(checkpoint_dir, skip_hashes=recorded_hashes)
-        work_skip = set(recorded_hashes)
-        if eff_seed_hash:
-            work_skip.add(eff_seed_hash)
-        if cp_hash:
-            work_skip.add(cp_hash)
-        _try_eval_unrecorded(work_dir, skip_hashes=work_skip)
-
-        leg_best_score, leg_eval_count, leg_improved_global, _ = _query_leg_eval_stats(
-            store, run_id, agent_id, direction
+        _cp_hash, cp_exact = _try_eval_unrecorded(
+            checkpoint_dir,
+            skip_exact=recorded_exact_digests,
+            skip_legacy_hashes=recorded_legacy_hashes,
         )
+        work_skip_exact = set(recorded_exact_digests)
+        if eff_seed_exact:
+            work_skip_exact.add(str(eff_seed_exact))
+        if cp_exact:
+            work_skip_exact.add(cp_exact)
+        _try_eval_unrecorded(
+            work_dir,
+            skip_exact=work_skip_exact,
+            skip_legacy_hashes=recorded_legacy_hashes,
+            check_seed_fallback=True,
+        )
+
+        (
+            leg_best_score,
+            leg_eval_count,
+            leg_improved_global,
+            _lh,
+            _ed,
+            leg_non_baseline_eval_count,
+        ) = _query_leg_eval_stats(
+            store,
+            run_id,
+            agent_id,
+            direction,
+            seed_hash=eff_seed_hash,
+            seed_exact_digest=eff_seed_exact,
+        )
+        best_saved = _read_json_file(host_leg_dir / "best_score.json")
+        leg_best_hash = best_saved.get("keep_hash")
+        leg_best_exact_digest = best_saved.get("exact_keep_digest")
 
         patch = {
             **(metadata_patch or {}),
             "leg_best_score": leg_best_score,
             "leg_eval_count": leg_eval_count,
+            "non_baseline_eval_count": leg_non_baseline_eval_count,
         }
         if harvest_eval_error is not None:
             patch["harvest_eval_error"] = harvest_eval_error
@@ -805,13 +925,17 @@ def harvest_and_cleanup_relay_leg(
         cleanup_isolated_home(home_root)
         force_rmtree(leg_root)
         force_rmtree(host_leg_dir / "verify_tmp")
+        force_rmtree(host_leg_dir / "seed_snapshot")
 
     return {
         "ok": True,
         "agent_id": agent_id,
         "stop_reason": stop_reason,
         "leg_best_score": leg_best_score,
+        "leg_best_hash": leg_best_hash,
+        "leg_best_exact_digest": leg_best_exact_digest,
         "leg_eval_count": leg_eval_count,
+        "non_baseline_eval_count": leg_non_baseline_eval_count,
         "improved_global": leg_improved_global,
         "incumbent_score": completion["incumbent_score"],
         "pool_consecutive_stalls": completion["pool_consecutive_stalls"],

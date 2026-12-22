@@ -53,6 +53,9 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("resolution", "TEXT"),
         ("evidence", "TEXT"),
     ],
+    "relay_evals": [
+        ("exact_keep_digest", "TEXT"),
+    ],
 }
 
 
@@ -145,7 +148,7 @@ class GestaltStore:
             "eval_id text primary key, run_id text not null, "
             "agent_id text not null, slot_idx integer not null, "
             "wave integer not null, score real not null, "
-            "keep_hash text not null, improved_leg integer not null, "
+            "keep_hash text not null, exact_keep_digest text, improved_leg integer not null, "
             "improved_global integer not null, duration_ms integer not null, "
             "candidate_dir text, created_ns integer not null)"
         )
@@ -489,8 +492,10 @@ class GestaltStore:
             64,
         )
         swarm_mode = raw.get("swarm_mode", "greedy")
-        if swarm_mode not in {"greedy", "isolated"}:
-            raise ValueError("swarm_mode must be greedy or isolated")
+        if swarm_mode not in {"greedy", "isolated", "selective"}:
+            raise ValueError("swarm_mode must be greedy, isolated, or selective")
+        if swarm_mode == "selective" and worker_count < 2:
+            raise ValueError("swarm_mode='selective' requires worker_count >= 2")
 
         hint_first_leg = _bool_val(raw.get("hint_first_leg", False), "hint_first_leg")
 
@@ -1878,6 +1883,7 @@ class GestaltStore:
         snapshot_dir: str,
         direction: str,
         diversity_top_m: int,
+        exact_keep_digest: str | None = None,
     ) -> dict:
         if isinstance(score, bool) or not math.isfinite(float(score)):
             raise ValueError("Relay evaluation score must be finite")
@@ -1910,9 +1916,9 @@ class GestaltStore:
 
             conn.execute(
                 "insert into relay_evals("
-                "eval_id,run_id,agent_id,slot_idx,wave,score,keep_hash,"
+                "eval_id,run_id,agent_id,slot_idx,wave,score,keep_hash,exact_keep_digest,"
                 "improved_leg,improved_global,duration_ms,candidate_dir,created_ns"
-                ") values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ") values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     eval_id,
                     run_id,
@@ -1921,6 +1927,7 @@ class GestaltStore:
                     int(wave),
                     score_f,
                     keep_hash_s,
+                    str(exact_keep_digest) if exact_keep_digest is not None else None,
                     1 if improved_leg else 0,
                     1 if improved_global else 0,
                     int(duration_ms),
@@ -1933,7 +1940,8 @@ class GestaltStore:
                 "select score from relay_candidates where run_id=? and keep_hash=?",
                 (run_id, keep_hash_s),
             ).fetchone()
-            if existing_cand is None or _is_better_score(score_f, float(existing_cand[0]), eff_dir):
+            updated_cand = existing_cand is None or _is_better_score(score_f, float(existing_cand[0]), eff_dir)
+            if updated_cand:
                 conn.execute(
                     "insert or replace into relay_candidates("
                     "run_id,keep_hash,score,agent_id,slot_idx,wave,snapshot_dir,created_ns"
@@ -2006,6 +2014,7 @@ class GestaltStore:
                 "incumbent_hash": config.get("incumbent_hash"),
                 "incumbent_agent_id": config.get("incumbent_agent_id"),
                 "pruned_snapshot_dirs": pruned_dirs,
+                "updated_candidate_snapshot": bool(updated_cand and str(snapshot_dir) not in pruned_dirs),
             }
 
     def record_relay_leg_complete(

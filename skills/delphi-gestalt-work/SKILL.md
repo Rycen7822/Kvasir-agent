@@ -9,7 +9,7 @@ description: "Peer builds & climbs via ka_delphi: async_collaboration (2|4), har
 *(Blind review/disproof→`delphi-idea-spark`/`delphi-ponder-forge`.)*
 - **`async_collaboration`** *(default, 2|4)*: coupled peer investigation/builds w/ parent integration.
 - **`hard`** *(2..8 slots, multi-gen relay, locked Git, Two-Gate plateau referee, ephemeral home isolation)*: verifiable engineering/repro builds, no LLM parent *(weak verify: `reviewer_on_landing:true`/ponder-forge)*.
-- **`relay_climb`** *(1..8 slots, zero peer chat, clean code-only baton, host-isolated `relay-eval`+mid-leg promotion, multi-tier numeric stretch targets, Top-M structural diversity pool, Nelson tapering, Two-Gate referee)*: scalar optimization climbs, no LLM parent.
+- **`relay_climb`** *(1..8 slots, zero peer chat, clean code-only baton, host-isolated `relay-eval`+mid-leg promotion, multi-tier stretch hints, Top-M diversity, Nelson tapering, Two-Gate referee; exp. `selective` w/ t=0 charters+`migrant_ref/`)*: scalar climbs, no LLM parent.
 
 ## 2. Invariants
 - **Ownership**: `ka_delphi`=ledger/claims/snapshots/directives; **Host**=launch/wait/msg/cancel; **Main**=`open`/steers (`async`:`prepare,record,collect`,integrate,`finish`; `hard`/`relay_climb`:workflow relays); **Workers**=isolated dir only (no project edits/nesting).
@@ -20,7 +20,7 @@ description: "Peer builds & climbs via ka_delphi: async_collaboration (2|4), har
 
 |Action|Args|Rules & `input_path`|
 |---|---|---|
-|`open`|`goal`;*`mode,input_path`*|`async_collaboration`:`worker_count(2\|4)`. `hard`:`worker_count(2..8),max_total_workers,stagger_seconds,quick_retire_seconds,workspace_mode(git\|files),verify_cmd,reviewer_on_landing,referee_enabled,referee_interval_seconds,plateau_threshold,worker_home_isolation`. `relay_climb`:req `keep_files,eval_cmd,direction`; opt `unit,worker_count(1..8),max_total_workers,swarm_mode,hint_first_leg,targets,nelson_taper,taper_after_waves,taper_width,diversity_top_m,referee_*`.|
+|`open`|`goal`;*`mode,input_path`*|`async_collaboration`:`worker_count(2\|4)`. `hard`:`worker_count(2..8),max_total_workers,stagger_seconds,quick_retire_seconds,workspace_mode(git\|files),verify_cmd,reviewer_on_landing,referee_enabled,referee_interval_seconds,plateau_threshold,worker_home_isolation`. `relay_climb`:req `keep_files,eval_cmd,direction`; opt `unit,worker_count(1..8),max_total_workers,swarm_mode(greedy|isolated|selective),hint_first_leg,targets,nelson_taper,taper_after_waves,taper_width,diversity_top_m,referee_*`.|
 |`prepare`|`agent_id`;*`input_path`*|ASCII `agent_id!=parent`; opt `followup_of,task,role_path`.|
 |`record`|`agent_id,status`;*`host_agent_id`*|`started` needs `host_agent_id`; terminal forbids it.|
 |`status`|*`limit(1..50),input_path`*|View(`git`/`relay_progress`); `{after_seq,task_offset,agent_id}`:cursor+`alerts`; `{publication_id,paths:["@details"]}`:expand; `{coordination:true,after_seq}`:handoffs.|
