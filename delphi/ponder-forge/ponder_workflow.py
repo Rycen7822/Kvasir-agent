@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any, Callable
 import uuid
 
@@ -1222,6 +1223,106 @@ async def _run_dispatch_wave(
     return {"ok": True, "collected": collected, "claims_registered": claims_registered}
 
 
+async def _run_single_verifier_stage(
+    bridge: PonderCliBridge,
+    *,
+    agent: Callable[..., Any],
+    mode: str,
+    verify_payload: dict[str, Any],
+    role_title: str,
+    model: str,
+    schema: dict[str, Any],
+    conversation_id: str,
+    step_index: int,
+    registered_claim_ids: set[str],
+    confirmation_of: str | None = None,
+    target_report_ids: list[str] | None = None,
+    strict_record: bool = True,
+    log: Callable[..., Any],
+) -> dict[str, Any]:
+    prep = await bridge.verify(verify_payload)
+    if not prep.get("ok"):
+        raise RuntimeError(f"verify(mode={mode}) failed: {prep.get('error')}")
+    assignment = prep["assignments"][0]
+    firewall_note = (
+        "Judge strictly from the frozen reports supplied above and primary sources (no peer exchange, no scratchpads). "
+        "Write your complete arbitration report to the assigned output file path and return JSON matching the schema."
+        if mode == "local"
+        else (
+            "Judge strictly from the frozen draft/inputs supplied above. Write the complete Markdown report "
+            "(including Verdict, Repair Kind, Scope-Tagged Findings, Confirmed Claim IDs"
+            + (", Confirmation Status" if mode == "check_report" else "")
+            + ") to the assigned output file path, and return matching structured JSON."
+        )
+    )
+    prompt = assignment["instructions"] + "\n\n# Strict Verifier Firewall & Structured Output\n" + firewall_note
+    handle = agent(
+        prompt=prompt,
+        schema=schema,
+        role=role_title,
+        type_name="self",
+        workspace="inherit",
+        model=model,
+    )
+    output = await _base.await_agent_handle(handle)
+    if not isinstance(output, dict):
+        output = (
+            {"verdict": "inconclusive", "repair_kind": "none", "rationale": str(output)}
+            if mode == "local"
+            else {"verdict": "revise", "repair_kind": "presentation", "rationale": str(output)}
+        )
+    conv_id = getattr(handle, "conversation_id", None) or f"{conversation_id}:{step_index}:{assignment['task_id']}"
+    await bridge.record(assignment["task_id"], "started", host_agent_id=f"wf:{conv_id}")
+
+    out_path = Path(assignment["file_path"])
+    if not out_path.is_file() or not out_path.read_text(encoding="utf-8", errors="replace").strip():
+        _base.atomic_write_text(out_path, _render_verifier_fallback_markdown(output, mode=mode))
+
+    delivery = await _collect_assignment(bridge, assignment)
+    if not delivery.get("ok"):
+        raise RuntimeError(f"collect failed for {mode} verifier: {delivery.get('error')}")
+
+    reconciled: dict[str, Any] = {}
+    warnings: list[str] = []
+    verdict_res: dict[str, Any] | None = None
+    if strict_record or output.get("verdict") in _VERDICTS:
+        reconciled, warnings = _reconcile_verdict(
+            output,
+            delivery.get("parsed_verdict_suggestion"),
+            mode=mode,
+            registered_claim_ids=registered_claim_ids,
+        )
+        for w in warnings:
+            log(f"{role_title} cross-check warning: {w}")
+
+        update_payload: dict[str, Any] = {
+            "op": "record_verdict",
+            "verifier_mode": mode,
+            "verifier_task_id": assignment["task_id"],
+            **reconciled,
+        }
+        if confirmation_of:
+            update_payload["confirmation_of"] = confirmation_of
+        if target_report_ids:
+            update_payload["target_report_ids"] = target_report_ids
+
+        res = await bridge.update(update_payload)
+        if not res.get("ok"):
+            if strict_record:
+                raise RuntimeError(f"record_verdict(mode={mode}) failed: {res.get('error')}")
+            log(f"{role_title} record_verdict warning: {res.get('error')}")
+        else:
+            verdict_res = res
+
+    return {
+        "assignment": assignment,
+        "delivery": delivery,
+        "reconciled": reconciled,
+        "verdict_res": verdict_res,
+        "cross_check_warnings": warnings,
+    }
+
+
 async def _run_local_verify(
     bridge: PonderCliBridge,
     *,
@@ -1236,145 +1337,27 @@ async def _run_local_verify(
     registered_claim_ids: set[str],
     log: Callable[..., Any],
 ) -> dict[str, Any]:
-    ver_payload: dict[str, Any] = {
-        "mode": "local",
-        "conflict": conflict.strip(),
-        "report_ids": list(dict.fromkeys(r for r in report_ids if isinstance(r, str) and r.strip())),
-    }
+    dedup_reports = list(dict.fromkeys(r for r in report_ids if isinstance(r, str) and r.strip()))
+    ver_payload: dict[str, Any] = {"mode": "local", "conflict": conflict.strip(), "report_ids": dedup_reports}
     if task_ids:
         ver_payload["task_ids"] = task_ids
-    prep = await bridge.verify(ver_payload)
-    if not prep.get("ok"):
-        raise RuntimeError(f"Wave {wave_index} local verify prepare failed: {prep.get('error')}")
-    assignment = prep["assignments"][0]
-    prompt = (
-        assignment["instructions"]
-        + "\n\n# Strict Firewall & Structured Output\n"
-        "Judge strictly from the frozen reports supplied above and primary sources (no peer exchange, no scratchpads). "
-        "Write your complete arbitration report to the assigned output file path and return JSON matching the schema."
-    )
-    handle = agent(
-        prompt=prompt,
-        schema=VERIFIER_RESULT_SCHEMA,
-        role=f"W{wave_index} Local Verifier",
-        type_name="self",
-        workspace="inherit",
+    stage = await _run_single_verifier_stage(
+        bridge,
+        agent=agent,
+        mode="local",
+        verify_payload=ver_payload,
+        role_title=f"W{wave_index} Local Verifier",
         model=local_verifier_model,
-    )
-    output = await _base.await_agent_handle(handle)
-    if not isinstance(output, dict):
-        output = {"verdict": "inconclusive", "repair_kind": "none", "rationale": str(output)}
-    conv_id = getattr(handle, "conversation_id", None) or f"{conversation_id}:{step_index}:{assignment['task_id']}"
-    await bridge.record(assignment["task_id"], "started", host_agent_id=f"wf:{conv_id}")
-
-    out_path = Path(assignment["file_path"])
-    if not out_path.is_file() or not out_path.read_text(encoding="utf-8", errors="replace").strip():
-        _base.atomic_write_text(out_path, _render_verifier_fallback_markdown(output, mode="local"))
-
-    delivery = await _collect_assignment(bridge, assignment)
-    if not delivery.get("ok"):
-        raise RuntimeError(f"Wave {wave_index} local verify collect failed: {delivery.get('error')}")
-
-    verdict_recorded = None
-    if output.get("verdict") in _VERDICTS:
-        reconciled, warnings = _reconcile_verdict(
-            output,
-            delivery.get("parsed_verdict_suggestion"),
-            mode="local",
-            registered_claim_ids=registered_claim_ids,
-        )
-        for w in warnings:
-            log(f"Wave {wave_index} local_verifier cross-check: {w}")
-        v_res = await bridge.update({
-            "op": "record_verdict",
-            "verifier_mode": "local",
-            "verifier_task_id": assignment["task_id"],
-            "target_report_ids": ver_payload["report_ids"],
-            **reconciled,
-        })
-        if v_res.get("ok"):
-            verdict_recorded = v_res
-    log(f"Wave {wave_index} local_verify collected report {delivery.get('report_id')}.")
-    return {"ok": True, "delivery": delivery, "verdict": verdict_recorded}
-
-
-async def _run_single_verifier_stage(
-    bridge: PonderCliBridge,
-    *,
-    agent: Callable[..., Any],
-    mode: str,
-    verify_payload: dict[str, Any],
-    role_title: str,
-    model: str,
-    schema: dict[str, Any],
-    conversation_id: str,
-    step_index: int,
-    registered_claim_ids: set[str],
-    confirmation_of: str | None,
-    log: Callable[..., Any],
-) -> dict[str, Any]:
-    prep = await bridge.verify(verify_payload)
-    if not prep.get("ok"):
-        raise RuntimeError(f"verify(mode={mode}) failed: {prep.get('error')}")
-    assignment = prep["assignments"][0]
-    prompt = (
-        assignment["instructions"]
-        + "\n\n# Strict Verifier Firewall & Structured Output\n"
-        "Judge strictly from the frozen draft/inputs supplied above. Write the complete Markdown report "
-        "(including Verdict, Repair Kind, Scope-Tagged Findings, Confirmed Claim IDs"
-        + (", Confirmation Status" if mode == "check_report" else "")
-        + ") to the assigned output file path, and return matching structured JSON."
-    )
-    handle = agent(
-        prompt=prompt,
-        schema=schema,
-        role=role_title,
-        type_name="self",
-        workspace="inherit",
-        model=model,
-    )
-    output = await _base.await_agent_handle(handle)
-    if not isinstance(output, dict):
-        output = {"verdict": "revise", "repair_kind": "presentation", "rationale": str(output)}
-    conv_id = getattr(handle, "conversation_id", None) or f"{conversation_id}:{step_index}:{assignment['task_id']}"
-    await bridge.record(assignment["task_id"], "started", host_agent_id=f"wf:{conv_id}")
-
-    out_path = Path(assignment["file_path"])
-    if not out_path.is_file() or not out_path.read_text(encoding="utf-8", errors="replace").strip():
-        _base.atomic_write_text(out_path, _render_verifier_fallback_markdown(output, mode=mode))
-
-    delivery = await _collect_assignment(bridge, assignment)
-    if not delivery.get("ok"):
-        raise RuntimeError(f"collect failed for {mode} verifier: {delivery.get('error')}")
-
-    reconciled, warnings = _reconcile_verdict(
-        output,
-        delivery.get("parsed_verdict_suggestion"),
-        mode=mode,
+        schema=VERIFIER_RESULT_SCHEMA,
+        conversation_id=conversation_id,
+        step_index=step_index,
         registered_claim_ids=registered_claim_ids,
+        target_report_ids=dedup_reports,
+        strict_record=False,
+        log=log,
     )
-    for w in warnings:
-        log(f"{role_title} cross-check warning: {w}")
-
-    update_payload: dict[str, Any] = {
-        "op": "record_verdict",
-        "verifier_mode": mode,
-        "verifier_task_id": assignment["task_id"],
-        **reconciled,
-    }
-    if confirmation_of:
-        update_payload["confirmation_of"] = confirmation_of
-
-    verdict_res = await bridge.update(update_payload)
-    if not verdict_res.get("ok"):
-        raise RuntimeError(f"record_verdict(mode={mode}) failed: {verdict_res.get('error')}")
-    return {
-        "assignment": assignment,
-        "delivery": delivery,
-        "reconciled": reconciled,
-        "verdict_res": verdict_res,
-        "cross_check_warnings": warnings,
-    }
+    log(f"Wave {wave_index} local_verify collected report {stage['delivery'].get('report_id')}.")
+    return {"ok": True, "delivery": stage["delivery"], "verdict": stage["verdict_res"]}
 
 
 def _filter_claim_map(
@@ -1729,16 +1712,42 @@ async def run_ponder_workflow(
         str(args.get("state_dir") or os.environ.get("DELPHI_HOME") or (project / ".kvasir" / "delphi"))
     ).expanduser().resolve()
     python_bin = await _base.resolve_python_bin(args)
-    tmp_dir = state_dir / "ponder_forge" / "runs" / run_id / "_wf_tmp"
+    with tempfile.TemporaryDirectory(prefix=f"ponder_wf_{run_id}_") as raw_tmp_dir:
+        bridge = PonderCliBridge(
+            kvasir_root=kvasir_root,
+            project=project,
+            run_id=run_id,
+            state_dir=state_dir,
+            tmp_dir=Path(raw_tmp_dir),
+            python_bin=python_bin,
+        )
+        return await _execute_ponder_workflow(
+            args,
+            bridge=bridge,
+            state_dir=state_dir,
+            run_id=run_id,
+            agent=agent,
+            parallel=parallel,
+            phase_fn=phase_fn,
+            log_fn=log_fn,
+            conversation_id=conversation_id,
+            step_index=step_index,
+        )
 
-    bridge = PonderCliBridge(
-        kvasir_root=kvasir_root,
-        project=project,
-        run_id=run_id,
-        state_dir=state_dir,
-        tmp_dir=tmp_dir,
-        python_bin=python_bin,
-    )
+
+async def _execute_ponder_workflow(
+    args: dict[str, Any],
+    *,
+    bridge: PonderCliBridge,
+    state_dir: Path,
+    run_id: str,
+    agent: Callable[..., Any],
+    parallel: Callable[..., Any] | None,
+    phase_fn: Callable[[str], Any],
+    log_fn: Callable[..., Any],
+    conversation_id: str,
+    step_index: int,
+) -> dict[str, Any]:
 
     initial_status = await bridge.status(limit=50)
     if not initial_status.get("ok"):

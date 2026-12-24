@@ -784,4 +784,3 @@ def test_ponder_workflow_cross_check_fail_closed_and_budget_exhaustion_partials(
     final_d = Path(res_d["final_file_path"]).read_text(encoding="utf-8")
     assert "upstream_dataset_missing" in final_d
     assert "Benchmark archive is absent from workspace." in final_d
-
