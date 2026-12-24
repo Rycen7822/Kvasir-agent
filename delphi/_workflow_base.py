@@ -7,19 +7,38 @@ dependency-free implementation inside AGY's isolated `run_workflow` runtime.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Sequence, Set as AbstractSet
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from typing import Any
 import uuid
 
+SCHEMA_STR: dict[str, Any] = {"type": "string"}
+SCHEMA_BOOL: dict[str, Any] = {"type": "boolean"}
+SCHEMA_INT: dict[str, Any] = {"type": "integer"}
+SCHEMA_NUM: dict[str, Any] = {"type": "number"}
+SCHEMA_STR_LIST: dict[str, Any] = {"type": "array", "items": SCHEMA_STR}
+
+
+def schema_obj(props: dict[str, Any], required: Sequence[str] | None = None) -> dict[str, Any]:
+    return {"type": "object", "properties": props, **({"required": list(required)} if required is not None else {})}
+
+
+def schema_enum(values: Sequence[str]) -> dict[str, Any]:
+    return {"type": "string", "enum": list(values)}
+
+
+def schema_array(items: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    return {"type": "array", "items": items, **extra}
+
 
 def load_module_from_path(path: str | Path, module_key: str) -> Any:
-    cached = sys.modules.get(module_key)
-    if cached is not None:
+    if (cached := sys.modules.get(module_key)) is not None:
         return cached
     resolved = Path(path).resolve()
     spec = importlib.util.spec_from_file_location(module_key, resolved)
@@ -49,6 +68,89 @@ def atomic_write_text(path: Path, content: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def has_nonempty_file(path: str | Path | None) -> bool:
+    if not path:
+        return False
+    target = Path(path)
+    if not target.is_file():
+        return False
+    try:
+        return bool(target.read_text(encoding="utf-8", errors="replace").strip())
+    except OSError:
+        return False
+
+
+def as_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            return {"summary": value, "body": value}
+    text = str(value or "")
+    return {"summary": text, "body": text}
+
+
+def ensure_delivery_file(
+    file_path: str | Path,
+    raw_result: Any,
+    *,
+    fallback_title: str | None = None,
+    body_keys: tuple[str, ...] = ("body", "markdown", "report_markdown", "content", "rationale", "summary"),
+    fallback_text: str | None = None,
+    allow_empty: bool = False,
+) -> bool:
+    """Write a UTF-8 fallback delivery file if `file_path` is missing or blank; return whether written."""
+    target = Path(file_path)
+    if has_nonempty_file(target):
+        return False
+    if fallback_text is not None:
+        text = fallback_text
+    else:
+        data = as_dict(raw_result)
+        body = next((data[k].strip() for k in body_keys if isinstance(data.get(k), str) and data[k].strip()), "")
+        if not body:
+            if allow_empty:
+                return False
+            body = json.dumps(data, ensure_ascii=False, indent=2)
+        text = body if (body.startswith("#") or not fallback_title) else f"# {fallback_title}\n\n{body}"
+    atomic_write_text(target, text if text.endswith("\n") else text + "\n")
+    return True
+
+
+def normalize_role_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+
+
+def clean_str_list(raw: Any, *, unique: bool = True, allowed: AbstractSet[str] | None = None) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    items = [s for x in raw if isinstance(x, str) and (s := x.strip()) and (allowed is None or s in allowed)]
+    return list(dict.fromkeys(items)) if unique else items
+
+
+def resolve_model_tier(args: dict[str, Any], *role_keys: str, defaults: dict[str, str] | None = None) -> str:
+    raw_tiers = args.get("model_tiers")
+    user_tiers = (
+        {normalize_role_key(k): v.strip() for k, v in raw_tiers.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+        if isinstance(raw_tiers, dict)
+        else {}
+    )
+    norm_defaults = {normalize_role_key(k): v for k, v in (defaults or {}).items()}
+    norm_keys = [normalize_role_key(k) for k in role_keys]
+    for source in (user_tiers, norm_defaults):
+        for key in norm_keys:
+            if key in source:
+                return source[key]
+    if "default" in user_tiers:
+        return user_tiers["default"]
+    fallback = args.get("model")
+    return fallback.strip() if isinstance(fallback, str) and fallback.strip() else norm_defaults.get("default", "inherit")
+
+
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
@@ -58,30 +160,23 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
         return []
     out: list[dict[str, Any]] = []
     for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(item, dict):
-            out.append(item)
+        if line := raw_line.strip():
+            try:
+                if isinstance(item := json.loads(line), dict):
+                    out.append(item)
+            except ValueError:
+                continue
     return out
 
 
 def append_jsonl(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
     with path.open("a", encoding="utf-8") as stream:
-        stream.write(line)
+        stream.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
 def load_index_json(index_path: str | Path | None) -> dict[str, Any]:
-    if not index_path:
-        return {}
-    path = Path(index_path)
-    if not path.is_file():
+    if not index_path or not (path := Path(index_path)).is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -91,20 +186,11 @@ def load_index_json(index_path: str | Path | None) -> dict[str, Any]:
 
 
 def parse_json_stdout(stdout: str, stderr: str, returncode: int) -> dict[str, Any]:
-    text = (stdout or "").strip()
-    if text:
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, dict):
-                return parsed
-        except ValueError:
-            for line in reversed(text.splitlines()):
-                candidate = line.strip()
-                if not candidate:
-                    continue
+    if text := (stdout or "").strip():
+        for raw in (text, *reversed(text.splitlines())):
+            if candidate := raw.strip():
                 try:
-                    parsed = json.loads(candidate)
-                    if isinstance(parsed, dict):
+                    if isinstance(parsed := json.loads(candidate), dict):
                         return parsed
                 except ValueError:
                     continue
@@ -113,42 +199,32 @@ def parse_json_stdout(stdout: str, stderr: str, returncode: int) -> dict[str, An
 
 
 def _mcp_configured_python() -> str | None:
-    plugin_dir = Path(
-        os.environ.get("AGY_PLUGIN_DIR") or (Path.home() / ".gemini/config/plugins/kvasir-agent")
-    ).expanduser()
+    plugin_dir = Path(os.environ.get("AGY_PLUGIN_DIR") or (Path.home() / ".gemini/config/plugins/kvasir-agent")).expanduser()
     cfg_path = plugin_dir / "mcp_config.json"
     if not cfg_path.is_file():
         return None
     try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cmd = ((data.get("mcpServers") or {}).get("core") or {}).get("command")
-        return str(cmd).strip() if isinstance(cmd, str) and cmd.strip() else None
+        cmd = ((json.loads(cfg_path.read_text(encoding="utf-8")).get("mcpServers") or {}).get("core") or {}).get("command")
+        return cmd.strip() if isinstance(cmd, str) and cmd.strip() else None
     except (OSError, ValueError, AttributeError):
         return None
 
 
 async def resolve_python_bin(args: dict[str, Any]) -> str:
-    """Choose a Python interpreter that can run Kvasir/Delphi CLIs (needs jsonschema + yaml).
-
-    Antigravity's `run_workflow` runs inside an isolated bundled Python without
-    third-party packages, so we probe `args['python']`, `KVASIR_PYTHON`,
-    `sys.executable`, the installed AGY plugin's configured interpreter, and
-    `python3` on PATH, preserving venv symlinks via `os.path.abspath`.
-    """
-    raw_candidates = [
+    """Choose a Python interpreter that can run Kvasir/Delphi CLIs (needs jsonschema + yaml)."""
+    raw_candidates = (
         args.get("python"),
         os.environ.get("KVASIR_PYTHON"),
         sys.executable,
         _mcp_configured_python(),
         shutil.which("python3"),
         shutil.which("python"),
-    ]
+    )
     candidates: list[str] = []
     seen: set[str] = set()
     for item in raw_candidates:
-        if not isinstance(item, str) or not item.strip():
+        if not isinstance(item, str) or not (stripped := item.strip()):
             continue
-        stripped = item.strip()
         resolved = shutil.which(stripped) if os.sep not in stripped and not stripped.startswith("~") else stripped
         if not resolved:
             continue
@@ -160,14 +236,10 @@ async def resolve_python_bin(args: dict[str, Any]) -> str:
     for cand in candidates:
         try:
             proc = await asyncio.create_subprocess_exec(
-                cand,
-                "-c",
-                "import jsonschema, yaml",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                cand, "-c", "import jsonschema, yaml",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             )
-            rc = await asyncio.wait_for(proc.wait(), timeout=10.0)
-            if rc == 0:
+            if await asyncio.wait_for(proc.wait(), timeout=10.0) == 0:
                 return cand
         except (OSError, asyncio.TimeoutError):
             continue
@@ -178,16 +250,22 @@ async def await_agent_handle(handle: Any) -> Any:
     return await handle
 
 
+async def run_parallel(
+    parallel_fn: Callable[..., Any] | None,
+    items: list[Any],
+    fn: Callable[[Any], Any],
+) -> list[Any]:
+    if not items:
+        return []
+    if parallel_fn is not None:
+        return list(await parallel_fn(items, fn))
+    return list(await asyncio.gather(*(await_agent_handle(fn(item)) for item in items)))
+
+
 class SubprocessJsonBridge:
     """Generic async subprocess runner returning parsed JSON objects."""
 
-    def __init__(
-        self,
-        *,
-        python_bin: str = sys.executable,
-        default_timeout: float = 120.0,
-        extra_env: dict[str, str] | None = None,
-    ) -> None:
+    def __init__(self, *, python_bin: str = sys.executable, default_timeout: float = 120.0, extra_env: dict[str, str] | None = None) -> None:
         self.python_bin = python_bin
         self.default_timeout = default_timeout
         self.extra_env = dict(extra_env or {})
@@ -233,16 +311,11 @@ class SubprocessJsonBridge:
         cwd: str | Path | None = None,
         extra_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        return await self.exec_json(
-            [self.python_bin, str(script_path), *cli_args],
-            timeout=timeout,
-            cwd=cwd,
-            extra_env=extra_env,
-        )
+        return await self.exec_json([self.python_bin, str(script_path), *cli_args], timeout=timeout, cwd=cwd, extra_env=extra_env)
 
 
 class BaseCliBridge(SubprocessJsonBridge):
-    """Generic async subprocess client for `<kvasir_root>/delphi/cli.py <subcommand>`."""
+    """Generic async subprocess client for `<kvasir_root>/delphi/cli.py [<subcommand>]`."""
 
     def __init__(
         self,
@@ -257,46 +330,46 @@ class BaseCliBridge(SubprocessJsonBridge):
         run_id: str | None = None,
         room_id: str | None = None,
         default_timeout: float = 120.0,
+        request_id_actions: AbstractSet[str] | None = None,
     ) -> None:
         super().__init__(python_bin=python_bin, default_timeout=default_timeout)
         self.kvasir_root = kvasir_root
         self.cli_path = kvasir_root / "delphi" / "cli.py"
         self.project = project
         self.workflow = workflow
-        self.cli_subcommand = cli_subcommand or workflow.replace("_", "-")
+        self.cli_subcommand = workflow.replace("_", "-") if cli_subcommand is None else cli_subcommand
         self.run_id = run_id
         self.room_id = room_id
         self.state_dir = state_dir
         self.tmp_dir = tmp_dir
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.request_id_actions = frozenset(request_id_actions) if request_id_actions is not None else None
 
-    async def _exec(self, cli_args: list[str], *, timeout: float = 120.0) -> dict[str, Any]:
-        return await self.exec_python(
-            self.cli_path,
-            ["--state-dir", str(self.state_dir), self.cli_subcommand, *cli_args],
-            timeout=timeout,
-        )
+    async def _exec(self, cli_args: list[str], *, timeout: float | None = None) -> dict[str, Any]:
+        prefix = ["--state-dir", str(self.state_dir), *([self.cli_subcommand] if self.cli_subcommand else [])]
+        return await self.exec_python(self.cli_path, [*prefix, *cli_args], timeout=timeout)
 
     async def call(
         self,
         action: str,
         *,
         payload: dict[str, Any] | None = None,
-        timeout: float = 120.0,
+        request_id: str | None = None,
+        timeout: float | None = None,
         **fields: Any,
     ) -> dict[str, Any]:
-        req: dict[str, Any] = {
-            "project": str(self.project),
-            "workflow": self.workflow,
-            "action": action,
-        }
+        req: dict[str, Any] = {"project": str(self.project), "workflow": self.workflow, "action": action}
         if self.run_id is not None:
             req["run_id"] = self.run_id
-        if self.room_id is not None:
+        if self.room_id is not None and action != "open":
             req["room_id"] = self.room_id
-        for key, value in fields.items():
-            if value is not None:
-                req[key] = value
-        if action != "status" and "request_id" not in req:
+        req.update({k: v for k, v in fields.items() if v is not None})
+        if request_id is not None:
+            req["request_id"] = request_id
+        elif "request_id" not in req and (
+            (self.request_id_actions is None and action != "status")
+            or (self.request_id_actions is not None and action in self.request_id_actions)
+        ):
             req["request_id"] = f"wf_{uuid.uuid4().hex}"
 
         call_file = self.tmp_dir / f"call_{uuid.uuid4().hex}.json"
@@ -327,3 +400,19 @@ class BaseCliBridge(SubprocessJsonBridge):
     ) -> dict[str, Any]:
         effective_payload = payload if payload is not None else ({"reason": reason} if status != "completed" else None)
         return await self.call("finish", file_path=str(file_path), status=status, payload=effective_payload, **fields)
+
+
+class DelphiCallBridge(BaseCliBridge):
+    """Async subprocess client for `<kvasir_root>/delphi/cli.py --state-dir ... call --json-file ...`."""
+
+    def __init__(self, *, workflow: str, request_id_actions: AbstractSet[str] = frozenset({"open", "prepare", "collect", "update", "verify"}), **kwargs: Any) -> None:
+        super().__init__(workflow=workflow, cli_subcommand="", request_id_actions=request_id_actions, **kwargs)
+
+    def require_ok(self, result: dict[str, Any], label: str) -> dict[str, Any]:
+        if not isinstance(result, dict) or not result.get("ok"):
+            err = result.get("error") if isinstance(result, dict) else str(result)
+            raise RuntimeError(f"Delphi {self.workflow} CLI {label} failed: {err}")
+        return result
+
+    async def call_ok(self, action: str, *, label: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        return self.require_ok(await self.call(action, **kwargs), label or action)
