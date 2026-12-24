@@ -1,0 +1,623 @@
+"""End-to-end deterministic tests for AGY research-cycle workflow and shared stdlib workflow base."""
+from __future__ import annotations
+
+import ast
+import asyncio
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+from kvasir_agent.api import call_tool
+
+ROOT = Path(__file__).resolve().parents[1]
+MCP_SCRIPT = ROOT / "antigravity" / "plugin" / "bin" / "kvasir_mcp.py"
+CYCLE_WORKFLOW_PY = ROOT / "antigravity" / "plugin" / "bin" / "cycle_workflow.py"
+CYCLE_WORKFLOW_WF = ROOT / "antigravity" / "plugin" / "bin" / "cycle_workflow.wf"
+WORKFLOW_BASE_PY = ROOT / "delphi" / "_workflow_base.py"
+WORKFLOW_COMMON_PY = ROOT / "delphi" / "gestalt-work" / "_workflow_common.py"
+
+
+def _load_module(path: Path, key: str) -> Any:
+    spec = importlib.util.spec_from_file_location(key, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _init_project(project: Path) -> None:
+    project.mkdir(parents=True, exist_ok=True)
+    init = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "ka_admin.py"), "init", "--project", str(project)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert init.returncode == 0, init.stdout + init.stderr
+
+
+def _init_git(project: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        path = project / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    for git_args in (
+        ["init", "-q"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", *files.keys()],
+        ["commit", "-q", "-m", "baseline"],
+    ):
+        proc = subprocess.run(["git", *git_args], cwd=project, env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _mcp_call(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    env = {**os.environ, "KVASIR_SOURCE_ROOT": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+    proc = subprocess.run(
+        [sys.executable, str(MCP_SCRIPT), "--smoke", "call", tool_name, json.dumps(arguments, ensure_ascii=False)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.stdout.strip(), f"Empty stdout; stderr={proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+def _setup_managed_run_specs(project: Path, *, sleep_seconds: float = 0.1) -> str:
+    (project / "dataset.txt").write_text("sample\n", encoding="utf-8")
+    (project / "train.py").write_text(
+        f"import json, os, pathlib, time\n"
+        f"time.sleep({sleep_seconds!r})\n"
+        f"out = pathlib.Path(os.environ['KVASIR_RUN_DIR']) / 'metrics.json'\n"
+        f"out.write_text(json.dumps({{'score': 0.85}}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    env_doc = {
+        "schema_version": 1,
+        "env_id": "env_test",
+        "baseline": {"repo_path": "."},
+        "protected_files": [{"path": "train.py"}],
+        "datasets": [{"path": "dataset.txt"}],
+        "primary_metric": {
+            "name": "score",
+            "direction": "maximize",
+            "parser": "json_path",
+            "path": "score",
+        },
+    }
+    (project / "env.json").write_text(json.dumps(env_doc, indent=2), encoding="utf-8")
+    run_spec = {
+        "schema_version": 1,
+        "purpose": "baseline",
+        "command": [sys.executable, "train.py"],
+        "cwd": ".",
+        "environment_path": "env.json",
+        "method_id": "baseline_m1",
+        "seed": 1,
+        "resources": {"timeout_seconds": 30, "max_log_bytes": 65536},
+        "metrics_path": "metrics.json",
+        "outputs": ["metrics.json"],
+    }
+    spec_path = project / "run_spec.json"
+    spec_path.write_text(json.dumps(run_spec, indent=2), encoding="utf-8")
+    return "run_spec.json"
+
+
+def test_workflow_base_module_reexports_and_stdlib_only():
+    stdlib = sys.stdlib_module_names
+    for target in (WORKFLOW_BASE_PY, WORKFLOW_COMMON_PY, CYCLE_WORKFLOW_PY):
+        tree = ast.parse(target.read_text(encoding="utf-8"), filename=str(target))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    assert top in stdlib, f"Non-stdlib import {alias.name!r} in {target}"
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0 and node.module is not None, f"Relative import in {target}"
+                top = node.module.split(".")[0]
+                assert top in stdlib, f"Non-stdlib import {node.module!r} in {target}"
+
+    common = _load_module(WORKFLOW_COMMON_PY, "_test_workflow_common")
+    base = sys.modules["_delphi_workflow_base"]
+    for symbol in (
+        "load_sibling_module",
+        "atomic_write_text",
+        "read_jsonl",
+        "append_jsonl",
+        "load_index_json",
+        "parse_json_stdout",
+        "resolve_python_bin",
+        "await_agent_handle",
+        "SubprocessJsonBridge",
+    ):
+        assert getattr(common, symbol) is getattr(base, symbol), f"Re-export mismatch for {symbol}"
+    assert issubclass(common.BaseCliBridge, base.BaseCliBridge)
+    assert issubclass(base.BaseCliBridge, base.SubprocessJsonBridge)
+
+    wf_source = CYCLE_WORKFLOW_WF.read_text(encoding="utf-8")
+    compile(wf_source, str(CYCLE_WORKFLOW_WF), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+
+def test_cycle_store_workflow_launch_stage_clean_reset_and_workflow_managed(tmp_path):
+    project = tmp_path / "cycle-store-proj"
+    _init_project(project)
+    _init_git(project, {"src/model.py": "VAL = 1\n"})
+    (project / "sweep_dirty.py").write_text("grid = [1, 2]\n", encoding="utf-8")
+
+    started = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project), "action": "start", "goal": "Improve model", "rounds": 3},
+    )
+    assert started["ok"] is True, started
+    cid = started["cycle_id"]
+    assert started["workflow_script_path"] == str(CYCLE_WORKFLOW_WF)
+    assert Path(started["workflow_script_path"]).is_file()
+    assert started["workflow_args"] == {
+        "kvasir_root": str(ROOT),
+        "project": str(project.resolve()),
+        "cycle_id": cid,
+    }
+    assert started["workflow_managed"] is False
+
+    set_on = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project), "action": "set_workflow_managed", "cycle_id": cid, "workflow_managed": True},
+    )
+    assert set_on["ok"] is True and set_on["workflow_managed"] is True
+    state_path = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
+    assert json.loads(state_path.read_text(encoding="utf-8"))["workflow_managed"] is True
+
+    paused = _mcp_call("ka_research_cycle", {"project": str(project), "action": "pause", "cycle_id": cid})
+    assert paused["ok"] is True and paused["status"] == "paused"
+    resumed = _mcp_call("ka_research_cycle", {"project": str(project), "action": "resume", "cycle_id": cid})
+    assert resumed["ok"] is True and resumed["status"] == "active"
+    assert resumed["workflow_script_path"] == str(CYCLE_WORKFLOW_WF)
+    assert resumed["workflow_args"]["cycle_id"] == cid
+
+    prep = _mcp_call("ka_research_cycle", {"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    assert prep["ok"] is True and prep["round"] == 1
+    assert "clean_work_dir" not in prep
+
+    staged = _mcp_call(
+        "ka_research_cycle",
+        {
+            "project": str(project),
+            "action": "stage_clean_reset",
+            "cycle_id": cid,
+            "stretch_target": "val_loss < 2.50",
+        },
+    )
+    assert staged["ok"] is True, staged
+    assert staged["clean_reset"] is True
+    assert staged["stretch_target"] == "val_loss < 2.50"
+    clean_work = Path(staged["clean_work_dir"])
+    assert clean_work.is_dir()
+    assert (clean_work / "src" / "model.py").is_file()
+    assert not (clean_work / "sweep_dirty.py").exists()
+    assert not (clean_work / ".git").exists()
+    brief = Path(staged["clean_brief_path"]).read_text(encoding="utf-8")
+    assert "val_loss < 2.50" in brief
+
+    finished = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project), "action": "finish", "cycle_id": cid, "summary": "Completed test check."},
+    )
+    assert finished["ok"] is True, finished
+    assert finished["workflow_managed"] is False
+    cmv = finished["claim_map_verification"]
+    assert cmv["checked"] is True
+    assert isinstance(cmv["ok"], bool) and isinstance(cmv["issues"], list)
+
+    uninit_dir = tmp_path / "uninit-check"
+    uninit_dir.mkdir()
+    cycle_store = _load_module(ROOT / "antigravity" / "plugin" / "bin" / "cycle_store.py", "_test_cycle_store_mod")
+    fallback_cmv = cycle_store._verify_claim_map(str(uninit_dir), uninit_dir / "claim-map.json")
+    assert fallback_cmv["checked"] is False
+    assert fallback_cmv["ok"] is False
+    assert fallback_cmv["issues"] == []
+
+
+def test_cycle_workflow_multi_round_evidence_clean_reset_autoscan_and_finish(tmp_path):
+    cycle_wf = _load_module(CYCLE_WORKFLOW_PY, "_test_cycle_workflow_mod")
+    project = tmp_path / "wf-multi-proj"
+    _init_project(project)
+    _init_git(
+        project,
+        {
+            "src/model.py": (
+                "LINE_ONE = 'header'\n"
+                "SECRET_LINE_TWO = 'evidence-slice-sentinel'\n"
+                "SECRET_LINE_THREE = 'included-line'\n"
+                "LINE_FOUR = 'separator'\n"
+                "LINE_FIVE = 'excluded-outside-slice'\n"
+            ),
+        },
+    )
+    (project / "sweep_dirty.py").write_text("SWEEP_MARKER = True\n", encoding="utf-8")
+    run_spec_rel = _setup_managed_run_specs(project, sleep_seconds=0.15)
+
+    started = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project), "action": "start", "goal": "Reach score > 0.90", "rounds": 4, "launches": 6},
+    )
+    assert started["ok"] is True, started
+    cid = started["cycle_id"]
+    state_path = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
+
+    observed: dict[str, Any] = {
+        "models": [],
+        "actor_prompts": {},
+        "exec_prompts": {},
+        "managed_during_r1_actor": None,
+        "launched_run_id": None,
+        "r2_clean_work_ok": False,
+        "r3_neg_recalled": False,
+    }
+    phases: list[str] = []
+    logs: list[str] = []
+
+    def mock_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert isinstance(schema, dict)
+        assert workspace == "inherit"
+        observed["models"].append((role, type_name, model))
+
+        async def _run():
+            if role == "R1 Critic":
+                return {
+                    "assessment_markdown": (
+                        "## Assessment\nInspect model sentinel before baseline run.\n\n"
+                        "## Selected Evidence\n"
+                        "- `src/model.py:2-3` — key lines\n"
+                    ),
+                }
+
+            if role == "R1 Actor":
+                observed["actor_prompts"][1] = prompt
+                observed["managed_during_r1_actor"] = json.loads(state_path.read_text(encoding="utf-8"))[
+                    "workflow_managed"
+                ]
+                return {
+                    "action": "execute",
+                    "direction": "dir-baseline",
+                    "intent": "explore_new",
+                    "decision": "continue",
+                    "scope_status": "original",
+                    "work_order": "Launch baseline managed experiment and inspect score.",
+                    "summary": "Run baseline probe.",
+                }
+
+            if role == "R1 Executor":
+                observed["exec_prompts"][1] = prompt
+                run_res = call_tool(
+                    "ka_experiment",
+                    {
+                        "project": str(project),
+                        "action": "run",
+                        "spec_path": run_spec_rel,
+                        "idempotency_key": f"{cid}-r0001-exp1",
+                    },
+                )
+                assert run_res["ok"] is True, run_res
+                observed["launched_run_id"] = run_res["run_id"]
+                return {
+                    "summary": "ROUND1_FALLBACK_SUMMARY: launched managed baseline.",
+                    "body": "# Fallback Artifact\nROUND1_HANDOVER_NARRATIVE: baseline score=0.85.",
+                    "outcome": "established",
+                    "metric": "score=0.85",
+                    "incumbent": {
+                        "summary": "Baseline M1",
+                        "metric": "score=0.85",
+                        "run_id": run_res["run_id"],
+                        "candidate_path": "src/model.py",
+                    },
+                }
+
+            if role == "R2 Critic":
+                return {
+                    "assessment_markdown": "## Assessment\nDir-baseline plateaued; try clean reset.\n",
+                    "selected_evidence": ["src/model.py:1-2"],
+                }
+
+            if role == "R2 Actor":
+                observed["actor_prompts"][2] = prompt
+                return {
+                    "action": "execute",
+                    "direction": "dir-structural",
+                    "intent": "explore_new",
+                    "decision": "pivot",
+                    "scope_status": "original",
+                    "clean_reset": True,
+                    "stretch_target": "score > 0.90",
+                    "work_order": "Build structural alternative from clean incumbent copy.",
+                    "summary": "Pivot with clean reset.",
+                    "negative_result": {
+                        "record_id": "neg_dir_baseline",
+                        "title": "Baseline tuning plateau",
+                        "observation": "Score plateaued at 0.85.",
+                        "scope": "Main benchmark",
+                        "explanation": "Fixed feature representation bottleneck.",
+                        "direction_id": "dir-baseline",
+                        "comparator": "Baseline M1",
+                        "falsified_prediction": "Local tuning exceeds 0.90",
+                    },
+                }
+
+            if role == "R2 Executor":
+                observed["exec_prompts"][2] = prompt
+                clean_work = (
+                    project / "Kvasir-agent" / "research" / "cycles" / cid / "rounds" / "0002" / "clean-work"
+                )
+                observed["r2_clean_work_ok"] = (
+                    clean_work.is_dir()
+                    and (clean_work / "src" / "model.py").is_file()
+                    and not (clean_work / "sweep_dirty.py").exists()
+                    and not (clean_work / ".git").exists()
+                )
+                art_path = (
+                    project / "Kvasir-agent" / "research" / "cycles" / cid / "rounds" / "0002" / "artifact.md"
+                )
+                art_path.write_text("# Round 2 Clean Reset Artifact\nEvaluated clean structural variant.\n", encoding="utf-8")
+                return {
+                    "summary": "Evaluated structural variant inside clean workspace.",
+                    "outcome": "inconclusive",
+                    "metric": "score=0.86",
+                }
+
+            if role == "R3 Critic":
+                observed["r3_neg_recalled"] = "neg_dir_baseline" in prompt
+                return {"assessment_markdown": "## Assessment\nSufficient evidence to conclude honestly.\n"}
+
+            if role == "R3 Actor":
+                observed["actor_prompts"][3] = prompt
+                return {
+                    "action": "finish",
+                    "summary": "Multi-round workflow complete with validated baseline incumbent.",
+                }
+
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _run()
+
+    result = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {
+                **started["workflow_args"],
+                "python": sys.executable,
+                "model_overrides": {"critic": "flash", "actor": "pro", "executor": "inherit"},
+                "run_poll_seconds": 0.05,
+            },
+            agent=mock_agent,
+            phase=phases.append,
+            log=logs.append,
+            conversation_id="conv-cycle-e2e",
+            step_index=7,
+        )
+    )
+
+    assert result["ok"] is True, result
+    assert result["status"] == "completed"
+    assert result["exit_reason"] == "finished"
+    assert result["rounds_executed"] == 2
+    assert result["model_overrides"] == {"critic": "flash", "actor": "pro", "executor": "inherit"}
+    assert observed["managed_during_r1_actor"] is True
+    assert json.loads(state_path.read_text(encoding="utf-8"))["workflow_managed"] is False
+
+    for role, _, used_model in observed["models"]:
+        if "Critic" in role:
+            assert used_model == "flash"
+        elif "Actor" in role:
+            assert used_model == "pro"
+        elif "Executor" in role:
+            assert used_model == "inherit"
+
+    r1_actor_prompt = observed["actor_prompts"][1]
+    assert "SECRET_LINE_TWO = 'evidence-slice-sentinel'" in r1_actor_prompt
+    assert "SECRET_LINE_THREE = 'included-line'" in r1_actor_prompt
+    assert "LINE_FIVE = 'excluded-outside-slice'" not in r1_actor_prompt
+
+    r1_artifact = (
+        project / "Kvasir-agent" / "research" / "cycles" / cid / "rounds" / "0001" / "artifact.md"
+    ).read_text(encoding="utf-8")
+    assert "# Fallback Artifact" in r1_artifact
+
+    r2_exec_prompt = observed["exec_prompts"][2]
+    assert observed["r2_clean_work_ok"] is True
+    assert "Clean-Artifact Structural Reset" in r2_exec_prompt
+    assert "score > 0.90" in r2_exec_prompt
+    assert "ROUND1_HANDOVER_NARRATIVE" not in r2_exec_prompt
+    assert "ROUND1_FALLBACK_SUMMARY" not in r2_exec_prompt
+
+    final_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert final_state["launches"] == 1
+    assert any(
+        req.get("key") == f"{cid}-r0001-exp1" and req.get("runId") == observed["launched_run_id"]
+        for req in final_state["requests"]
+    )
+    ledger_text = Path(result["ledger_path"]).read_text(encoding="utf-8")
+    assert "[clean_reset]" in ledger_text and "target=score > 0.90" in ledger_text
+
+    assert len(result["registered_negative_results"]) == 1
+    assert result["registered_negative_results"][0]["ok"] is True
+    assert observed["r3_neg_recalled"] is True
+
+    assert Path(result["report_path"]).is_file()
+    assert Path(result["claim_map_path"]).is_file()
+    assert result["claim_map_verification"]["checked"] is True
+    assert isinstance(result["claim_map_verification"]["issues"], list)
+    assert "round-0001-critic" in phases and "round-0002-executor" in phases
+
+
+def test_cycle_workflow_pause_exit_and_clean_claim_map_verification(tmp_path):
+    cycle_wf = _load_module(CYCLE_WORKFLOW_PY, "_test_cycle_workflow_mod2")
+
+    project_clean = tmp_path / "wf-clean-claim-map"
+    _init_project(project_clean)
+    spec_rel = _setup_managed_run_specs(project_clean, sleep_seconds=0.05)
+    started_clean = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_clean), "action": "start", "goal": "Verify backed claim map", "rounds": 3},
+    )
+    cid_clean = started_clean["cycle_id"]
+
+    def backed_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nRun managed baseline.\n"}
+            if role == "R1 Actor":
+                return {
+                    "action": "execute",
+                    "direction": "m1",
+                    "intent": "explore_new",
+                    "decision": "continue",
+                    "scope_status": "original",
+                    "work_order": "Run baseline.",
+                }
+            if role == "R1 Executor":
+                res = call_tool(
+                    "ka_experiment",
+                    {
+                        "project": str(project_clean),
+                        "action": "run",
+                        "spec_path": spec_rel,
+                        "idempotency_key": f"{cid_clean}-r0001-b1",
+                    },
+                )
+                assert res["ok"] is True, res
+                return {
+                    "summary": "Managed run completed.",
+                    "outcome": "established",
+                    "metric": "score=0.85",
+                    "incumbent": {"summary": "Backed M1", "metric": "score=0.85", "run_id": res["run_id"]},
+                }
+            if role == "R2 Critic":
+                return {"assessment_markdown": "## Assessment\nReady to finish.\n"}
+            if role == "R2 Actor":
+                return {"action": "finish", "summary": "Finished with fully backed claim map."}
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _run()
+
+    clean_summary = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**started_clean["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=backed_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-clean-cmv",
+            step_index=1,
+        )
+    )
+    assert clean_summary["ok"] is True
+    assert clean_summary["status"] == "completed"
+    assert clean_summary["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
+
+    project_pause = tmp_path / "wf-pause-proj"
+    _init_project(project_pause)
+    started_pause = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_pause), "action": "start", "goal": "Verify pause exit", "rounds": 4},
+    )
+    cid_pause = started_pause["cycle_id"]
+    pause_state_path = project_pause / "Kvasir-agent" / "research" / "cycles" / cid_pause / "state.json"
+    seen_roles: list[str] = []
+
+    def pause_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+        seen_roles.append(role)
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nRound 1.\n"}
+            if role == "R1 Actor":
+                return {
+                    "action": "execute",
+                    "direction": "m1",
+                    "intent": "explore_new",
+                    "decision": "continue",
+                    "scope_status": "original",
+                    "work_order": "Run round 1.",
+                }
+            if role == "R1 Executor":
+                paused = _mcp_call(
+                    "ka_research_cycle",
+                    {"project": str(project_pause), "action": "pause", "cycle_id": cid_pause},
+                )
+                assert paused["ok"] is True
+                return {"summary": "Round 1 completed before pause.", "outcome": "completed"}
+            raise AssertionError(f"Should not launch round 2 after pause; got {role}")
+
+        return _run()
+
+    pause_summary = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**started_pause["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=pause_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-pause",
+            step_index=2,
+        )
+    )
+    assert pause_summary["ok"] is True
+    assert pause_summary["status"] == "paused"
+    assert pause_summary["exit_reason"] == "paused"
+    assert pause_summary["rounds_executed"] == 1
+    assert seen_roles == ["R1 Critic", "R1 Actor", "R1 Executor"]
+    assert json.loads(pause_state_path.read_text(encoding="utf-8"))["workflow_managed"] is False
+
+    project_budget = tmp_path / "wf-budget-proj"
+    _init_project(project_budget)
+    started_budget = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_budget), "action": "start", "goal": "Verify budget exit", "rounds": 1},
+    )
+    cid_budget = started_budget["cycle_id"]
+    budget_state_path = project_budget / "Kvasir-agent" / "research" / "cycles" / cid_budget / "state.json"
+
+    def budget_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nSingle round.\n"}
+            if role == "R1 Actor":
+                return {
+                    "action": "execute",
+                    "direction": "m1",
+                    "intent": "explore_new",
+                    "decision": "continue",
+                    "scope_status": "original",
+                    "work_order": "Run single budgeted round.",
+                }
+            if role == "R1 Executor":
+                return {"summary": "Completed sole budgeted round.", "outcome": "completed"}
+            raise AssertionError(f"Should stop after budget exhaustion; got {role}")
+
+        return _run()
+
+    budget_summary = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**started_budget["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=budget_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-budget",
+            step_index=3,
+        )
+    )
+    assert budget_summary["ok"] is True
+    assert budget_summary["status"] == "limited"
+    assert budget_summary["exit_reason"] == "budget_exhausted"
+    assert budget_summary["rounds_executed"] == 1
+    assert json.loads(budget_state_path.read_text(encoding="utf-8"))["workflow_managed"] is False

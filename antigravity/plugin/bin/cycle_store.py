@@ -54,14 +54,29 @@ CYCLE_TOOL_DEFINITION: dict[str, Any] = {
     "description": (
         "Manage bounded Kvasir research cycle state under <project>/Kvasir-agent/research/cycles/c_ID/. "
         "Actions: start (requires goal), status, prepare_round (builds observation.md + ledger + git summary), "
-        "record_round (appends ledger.md + optional incumbent), pause, resume, stop, finish (requires summary). "
+        "stage_clean_reset (stages clean-work + clean-brief.md mid-round), record_round (appends ledger.md + optional incumbent), "
+        "set_workflow_managed, pause, resume, stop, finish (requires summary). "
         "Requires initialized Kvasir research state; never auto-initializes or launches models itself."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
             "project": {**_PATH_PROP, "description": "Absolute research project directory."},
-            "action": {"type": "string", "enum": ["start", "status", "prepare_round", "record_round", "pause", "resume", "stop", "finish"]},
+            "action": {
+                "type": "string",
+                "enum": [
+                    "start",
+                    "status",
+                    "prepare_round",
+                    "stage_clean_reset",
+                    "record_round",
+                    "set_workflow_managed",
+                    "pause",
+                    "resume",
+                    "stop",
+                    "finish",
+                ],
+            },
             "cycle_id": {"type": "string", "pattern": "^c_[a-f0-9]{16}$", "description": "Cycle ID (required except start and listing status)."},
             "goal": {"type": "string", "minLength": 1, "maxLength": 50000, "description": "Explicit research goal and constraints (action=start)."},
             "rounds": {"type": "integer", "minimum": 1, "maximum": 100, "default": 4},
@@ -119,6 +134,10 @@ CYCLE_TOOL_DEFINITION: dict[str, Any] = {
                 "maxLength": 160,
                 "description": "Optional pure-numeric quantitative stretch target (zero algorithmic prose) for clean_reset rounds.",
             },
+            "workflow_managed": {
+                "type": "boolean",
+                "description": "Whether a background run_workflow currently owns the cycle loop (action=set_workflow_managed).",
+            },
         },
         "required": ["project", "action"],
         "additionalProperties": False,
@@ -130,6 +149,51 @@ _VALIDATOR = Draft202012Validator(CYCLE_TOOL_DEFINITION["inputSchema"])
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _resolve_source_root() -> Path:
+    env_root = os.environ.get("KVASIR_SOURCE_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    bin_dir = Path(__file__).resolve().parent
+    if len(bin_dir.parents) >= 3:
+        candidate = bin_dir.parents[2]
+        if (candidate / "kvasir_agent").is_dir():
+            return candidate
+    sibling_cfg = bin_dir.parent / "mcp_config.json"
+    if sibling_cfg.is_file():
+        try:
+            cfg = json.loads(sibling_cfg.read_text(encoding="utf-8"))
+            cfg_root = cfg.get("mcpServers", {}).get("core", {}).get("env", {}).get("KVASIR_SOURCE_ROOT", "")
+            if isinstance(cfg_root, str) and cfg_root.strip():
+                return Path(cfg_root).expanduser().resolve()
+        except (OSError, ValueError, AttributeError):
+            pass
+    return bin_dir.parents[2] if len(bin_dir.parents) >= 3 else bin_dir
+
+
+def _workflow_launch_fields(state: dict[str, Any]) -> dict[str, Any]:
+    source_root = _resolve_source_root()
+    return {
+        "workflow_script_path": str(source_root / "antigravity" / "plugin" / "bin" / "cycle_workflow.wf"),
+        "workflow_args": {
+            "kvasir_root": str(source_root),
+            "project": state["project"],
+            "cycle_id": state["id"],
+        },
+    }
+
+
+def _verify_claim_map(project: str, claim_map_path: Path) -> dict[str, Any]:
+    try:
+        service = EvidenceService(project)
+        if not service.state.manifest.is_file():
+            return {"checked": False, "ok": False, "issues": [], "reason": "kvasir_not_initialized"}
+        rel_claim_map = claim_map_path.resolve().relative_to(service.state.project).as_posix()
+        issues, _ = service._check_claim_map(rel_claim_map)
+        return {"checked": True, "ok": not issues, "issues": issues}
+    except (EvidenceError, OSError, ValueError) as exc:
+        return {"checked": False, "ok": False, "issues": [str(exc)[:200]]}
 
 
 def _is_exhausted(state: dict[str, Any]) -> bool:
@@ -668,6 +732,7 @@ def _load_cycle(project: str, cycle_id: str) -> tuple[Path, dict[str, Any]]:
     state.setdefault("pivotsUsed", 0)
     state.setdefault("supplementsByDirection", {})
     state.setdefault("diagnosticLeads", [])
+    state.setdefault("workflow_managed", False)
     return directory, state
 
 
@@ -739,6 +804,7 @@ def _budget_view(state: dict[str, Any], directory: Path) -> dict[str, Any]:
         "remaining_launches": max(0, int(state["maxLaunches"]) - int(state["launches"])),
         "remaining_ms": remaining_ms,
         "pause_requested": bool(state.get("pauseRequested", False)),
+        "workflow_managed": bool(state.get("workflow_managed", False)),
         "exhausted": remaining_rounds <= 0 or remaining_ms <= 0,
         "directory": str(directory),
         "task_path": str(directory / "task.md"),
@@ -790,6 +856,7 @@ def _action_start(project: str, args: dict[str, Any]) -> dict[str, Any]:
         "requests": [],
         "previousTools": [],
         "pauseRequested": False,
+        "workflow_managed": False,
         "pivotsUsed": 0,
         "supplementsByDirection": {},
         "diagnosticLeads": [],
@@ -806,7 +873,7 @@ def _action_start(project: str, args: dict[str, Any]) -> dict[str, Any]:
     _save_state(directory, state)
     negatives = _recall_negative_results(str(canonical))
     extra = {"known_negative_results": negatives} if negatives else {}
-    return _ok_view(state, directory, **extra)
+    return _ok_view(state, directory, **_workflow_launch_fields(state), **extra)
 
 
 def _action_status(project: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -828,6 +895,85 @@ def _action_status(project: str, args: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "cycles": items}
     directory, state = _load_cycle(project, cycle_id)
     return _ok_view(state, directory, goal=state["goal"], requests=_lookup_requests(project, state.get("requests", [])))
+
+
+def _stage_clean_reset_for_round(
+    project: str,
+    directory: Path,
+    state: dict[str, Any],
+    *,
+    base_ref: str | None,
+    stretch_target: str | None,
+    negatives: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    round_tag = f"{int(state['round']):04d}"
+    round_dir = _safe_path(directory, f"rounds/{round_tag}")
+    round_dir.mkdir(parents=True, exist_ok=True)
+    request_key_prefix = f"{state['id']}-r{round_tag}-"
+    project_path = Path(project).resolve()
+    clean_work = _safe_path(directory, f"rounds/{round_tag}/clean-work")
+    try:
+        snap = stage_base_snapshot(
+            project_path,
+            clean_work,
+            base_ref=base_ref,
+            extra_excludes=CLEAN_RESET_EXTRA_EXCLUDES,
+        )
+    except ValueError:
+        if base_ref is None:
+            raise
+        snap = stage_base_snapshot(
+            project_path,
+            clean_work,
+            base_ref=None,
+            extra_excludes=CLEAN_RESET_EXTRA_EXCLUDES,
+        )
+    _overlay_incumbent_candidate(project_path, clean_work, state.get("incumbent"))
+    recalled = negatives if negatives is not None else _recall_negative_results(project)
+    clean_brief_content = _render_clean_brief(
+        state=state,
+        round_dir=round_dir,
+        clean_work=clean_work,
+        request_key_prefix=request_key_prefix,
+        negatives=recalled,
+        stretch_target=stretch_target,
+    )
+    clean_brief_path = _atomic_write(_safe_path(directory, f"rounds/{round_tag}/clean-brief.md"), clean_brief_content)
+    staged: dict[str, Any] = {
+        "clean_reset": True,
+        "clean_work_dir": str(clean_work),
+        "clean_brief_path": str(clean_brief_path),
+        "clean_snapshot_method": snap["method"],
+    }
+    if stretch_target:
+        staged["stretch_target"] = stretch_target
+    return staged
+
+
+def _action_stage_clean_reset(project: str, directory: Path, state: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    cycle_id = state["id"]
+    if state["status"] != "active":
+        raise EvidenceError("invalid_state", f"Cycle {cycle_id} is {state['status']}, not active.")
+    if int(state["round"]) <= 0:
+        raise EvidenceError("invalid_state", "Call prepare_round before stage_clean_reset.")
+    stretch_target = _normalize_stretch_target(args.get("stretch_target"))
+    base_ref = _validate_clean_reset_git_ref(project, state.get("incumbent"))
+    extra = _stage_clean_reset_for_round(
+        project,
+        directory,
+        state,
+        base_ref=base_ref,
+        stretch_target=stretch_target,
+    )
+    return _ok_view(state, directory, **extra)
+
+
+def _action_set_workflow_managed(directory: Path, state: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(args.get("workflow_managed"), bool):
+        raise EvidenceError("invalid_arguments", "action=set_workflow_managed requires boolean workflow_managed.")
+    state["workflow_managed"] = args["workflow_managed"]
+    _save_state(directory, state)
+    return _ok_view(state, directory)
 
 
 def _action_prepare_round(
@@ -875,41 +1021,17 @@ def _action_prepare_round(
 
     extra: dict[str, Any] = {}
     if clean_reset:
-        project_path = Path(project).resolve()
-        clean_work = _safe_path(directory, f"rounds/{round_tag}/clean-work")
-        try:
-            snap = stage_base_snapshot(
-                project_path,
-                clean_work,
+        extra.update(
+            _stage_clean_reset_for_round(
+                project,
+                directory,
+                state,
                 base_ref=base_ref,
-                extra_excludes=CLEAN_RESET_EXTRA_EXCLUDES,
+                stretch_target=stretch_target,
+                negatives=negatives,
             )
-        except ValueError:
-            if base_ref is None:
-                raise
-            snap = stage_base_snapshot(
-                project_path,
-                clean_work,
-                base_ref=None,
-                extra_excludes=CLEAN_RESET_EXTRA_EXCLUDES,
-            )
-        _overlay_incumbent_candidate(project_path, clean_work, state.get("incumbent"))
-        clean_brief_content = _render_clean_brief(
-            state=state,
-            round_dir=round_dir,
-            clean_work=clean_work,
-            request_key_prefix=request_key_prefix,
-            negatives=negatives,
-            stretch_target=stretch_target,
         )
-        clean_brief_path = _atomic_write(_safe_path(directory, f"rounds/{round_tag}/clean-brief.md"), clean_brief_content)
-        extra.update({
-            "clean_reset": True,
-            "clean_work_dir": str(clean_work),
-            "clean_brief_path": str(clean_brief_path),
-            "clean_snapshot_method": snap["method"],
-        })
-    if stretch_target:
+    elif stretch_target:
         extra["stretch_target"] = stretch_target
 
     obs_sections = [
@@ -1084,11 +1206,16 @@ def _action_resume(project: str, directory: Path, state: dict[str, Any]) -> dict
         return _ok_view(state, directory, budget_exhausted=True)
     state["status"], state["pauseRequested"], state["phase"] = "active", False, "ready"
     _save_state(directory, state)
-    return _ok_view(state, directory, requests=_lookup_requests(project, state.get("requests", [])))
+    return _ok_view(
+        state,
+        directory,
+        requests=_lookup_requests(project, state.get("requests", [])),
+        **_workflow_launch_fields(state),
+    )
 
 
 def _action_stop(project: str, directory: Path, state: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
-    state["status"], state["phase"] = "stopped", "ready"
+    state["status"], state["phase"], state["workflow_managed"] = "stopped", "ready", False
     if args.get("reason"):
         state["error"] = args["reason"]
     receipts = _lookup_requests(project, state.get("requests", []))
@@ -1132,7 +1259,7 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
     _apply_incumbent(state, args.get("incumbent"), git_ref)
     _apply_diagnostic_lead(state, args.get("diagnostic_lead"), git_ref)
     _save_ledger(directory, state)
-    state["status"], state["phase"] = "completed", "ready"
+    state["status"], state["phase"], state["workflow_managed"] = "completed", "ready", False
     receipts = _lookup_requests(project, state.get("requests", []))
     lines = [f"# Research Cycle {state['id']} Report", "", summary]
     contract_lines = _render_contract_lines(state.get("contract"))
@@ -1201,9 +1328,17 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
         _safe_path(directory, "claim-map.json"),
         json.dumps(claim_map_doc, indent=2, ensure_ascii=False) + "\n",
     )
+    claim_map_verification = _verify_claim_map(project, claim_map_path)
     state["result"] = "report.md"
     _save_state(directory, state)
-    return _ok_view(state, directory, report_path=str(report_path), claim_map_path=str(claim_map_path), requests=receipts)
+    return _ok_view(
+        state,
+        directory,
+        report_path=str(report_path),
+        claim_map_path=str(claim_map_path),
+        claim_map_verification=claim_map_verification,
+        requests=receipts,
+    )
 
 
 def call_research_cycle(args: dict[str, Any]) -> dict[str, Any]:
@@ -1213,10 +1348,15 @@ def call_research_cycle(args: dict[str, Any]) -> dict[str, Any]:
 
     project, action = args["project"], args["action"]
     try:
-        if action not in {"prepare_round", "record_round"} and ("clean_reset" in args or "stretch_target" in args):
+        if action not in {"prepare_round", "record_round", "stage_clean_reset"} and ("clean_reset" in args or "stretch_target" in args):
             raise EvidenceError(
                 "invalid_arguments",
-                "clean_reset and stretch_target are only supported for prepare_round and record_round.",
+                "clean_reset and stretch_target are only supported for prepare_round, stage_clean_reset, and record_round.",
+            )
+        if action != "set_workflow_managed" and "workflow_managed" in args:
+            raise EvidenceError(
+                "invalid_arguments",
+                "workflow_managed is only supported for set_workflow_managed.",
             )
         if action == "start":
             return _action_start(project, args)
@@ -1228,6 +1368,10 @@ def call_research_cycle(args: dict[str, Any]) -> dict[str, Any]:
         directory, state = _load_cycle(project, cycle_id)
         if action == "prepare_round":
             return _action_prepare_round(project, directory, state, args)
+        if action == "stage_clean_reset":
+            return _action_stage_clean_reset(project, directory, state, args)
+        if action == "set_workflow_managed":
+            return _action_set_workflow_managed(directory, state, args)
         if action == "record_round":
             return _action_record_round(project, directory, state, args)
         if action == "pause":
