@@ -517,7 +517,7 @@ def _hard_instructions(store: GestaltStore, args: dict, run: dict, worker: dict,
         directive_lines = "- (none)"
     phase_hints = {
         "exploring": "Normal exploration and building; keep task slices compact and verified.",
-        "landing": "LANDING phase: stop opening speculative work; finish/merge in-flight changes and resolve open suggestions.",
+        "landing": "LANDING phase: stop opening speculative work; finish/merge in-flight changes, resolve open suggestions, and verify the integration branch against the original goal.",
         "paused": "PAUSED phase: finish or release your current claim cleanly and retire.",
         "stopping": "STOPPING phase: do not claim new tasks; release any unfinished claim immediately and retire.",
     }

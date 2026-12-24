@@ -13,7 +13,7 @@ Develop several concise, high-taste, orthogonal Stage-1 `IdeaCard`s for one prob
   - `Reader` / `PortfolioWriter`: **`low`–`medium`**
   - `BreadthIdeator` **Track B** (blind / cross-domain leap / Bit-Flip): **`medium`** *(or `low` — preserves taste entropy and avoids long-CoT bridge/synthesis collapse)*
   - `BreadthIdeator` **Track A** (subtractive lineage + Naive-Baseline audit): **`high`** *(constrained by strict ≤ 500-word, 0-display-equation Stage-1 contract)*
-  - `GapFinder` / `BreadthReviewer` (neutralized screening + swap-consistent pairwise discard): **`high`** *(lightweight first-pass screening may use `medium`; reserve `xhigh` for explicit high-stakes escalations or downstream `deep_exploration`)*
+  - `GapFinder` / `BreadthReviewer` (neutralized screening + swap-consistent pairwise discard): **`high`** *(reserve `xhigh` for explicit high-stakes escalations or downstream `deep_exploration`)*
 
 ## 2. Parent Decision Flow
 

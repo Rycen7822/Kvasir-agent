@@ -18,12 +18,13 @@ Match reasoning effort to the role's cognitive job instead of running every work
 | --- | --- | --- |
 | `Reader`, `PortfolioWriter` | **`low`–`medium`** | Faithful compression, source extraction, and assembly; heavy CoT adds latency and speculation. |
 | `BreadthIdeator` / `Innovator` (Stage-1 `IdeaCard`) | **Dual-track mix**: Track B (blind / cross-domain leap / Bit-Flip) = **`medium`** *(or `low`)*; Track A (subtractive lineage + Naive-Baseline audit) = **`high`** | Track B `medium` preserves taste entropy and avoids long-CoT bridge/synthesis collapse; Track A `high` catches hidden naive-baseline flaws under the strict ≤ 500-word, 0-display-equation card cap. |
-| `GapFinder`, `BreadthReviewer`, Stage-1 `Reviewer`, `open_discussion` `r1` reviewers | **`high`** *(lightweight breadth screening may use `medium`)* | Strong structural screening & single-primitive collision checks without `xhigh` 10× cost or nitpicking. |
+| `GapFinder`, `BreadthReviewer`, Stage-1 `Reviewer`, `open_discussion` `r1` reviewers | **`high`** | Strong structural screening & single-primitive collision checks without `xhigh` 10× cost or nitpicking. |
 | `deep_exploration` Stage-2 (`ProposalWriter` critical derivations, `ProposalAuditor`), `ObjectionValidator`, `FeedbackAuditor`, `open_discussion` terminal gates (`r3`/`r4`) | **`xhigh`** *(degrade to `high` if model/host lacks `xhigh`)* | Reserve maximum reasoning for locked-mechanism formalization, `impossibility` checks, and high-stakes rejection/handoff gates. |
 
 - **Host mapping**:
   - **Pi / `subagent-pi` MCP (`pi_spawn_agent`)**: Pass `thinking` explicitly per worker according to the table above (degrade `xhigh` → `high` if the selected model rejects `xhigh`).
   - **Hosts without per-call `thinking` (e.g., native Antigravity `invoke_subagent`)**: Map light roles (`Reader`/`PortfolioWriter`) vs. heavy audit/deep roles via role-appropriate `Model` selection/inheritance when helpful, and enforce the Stage-1 concise math-free `IdeaCard` cap strictly.
+- **Open-loop vs. closed-loop coupling boundary**: Keep lowered effort strictly on open-loop roles (`Track B` blind ideators discarded in single-pass cuts, `Reader`, `PortfolioWriter`). Never downgrade closed-loop gating/verification roles (`BreadthReviewer`, `Reviewer`, `Ponder-Forge` workers, `research-cycle` roles, `Gestalt-Work` workers/referees), where upstream misses shift rework onto higher-tier stages.
 - **Model-family diversity**: In `breadth_exploration` Stage-1, when the host exposes multiple model families, prefer flat parallel blind writing across distinct families before cross-visibility.
 
 ## 2. Parent Phase Loop

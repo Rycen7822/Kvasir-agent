@@ -15,7 +15,8 @@ except ImportError:
     from planner import require_active_run, task_board
     from store import new_id
 
-EVIDENCE_KINDS = frozenset({"analytical", "verified_code", "empirical", "retrieved"})
+SUBSTANTIVE_EVIDENCE_KINDS = frozenset({"analytical", "verified_code", "empirical", "retrieved"})
+EVIDENCE_KINDS = SUBSTANTIVE_EVIDENCE_KINDS | frozenset({"format_contract", "meta_speculation"})
 FINDING_SCOPES = frozenset({"record", "application", "draft"})
 FINDING_SEVERITIES = frozenset({"error", "gap", "uncertain", "note"})
 REPAIR_KINDS = frozenset({"none", "presentation", "research"})
@@ -786,6 +787,10 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
                     blockers.append(f"missing:{dep_id}")
                 elif dep["current_trust"] in {"revoked", "suspended", "stale_dependency"}:
                     blockers.append(f"{dep['current_trust']}:{dep_id}")
+                elif dep["evidence_kind"] == "meta_speculation" and entry["evidence_kind"] != "meta_speculation":
+                    blockers.append(f"meta_speculation_cannot_certify:{dep_id}")
+                elif dep["evidence_kind"] == "format_contract" and entry["evidence_kind"] in SUBSTANTIVE_EVIDENCE_KINDS:
+                    blockers.append(f"format_contract_cannot_certify_substantive:{dep_id}")
                 elif entry["evidence_kind"] == "analytical" and dep["evidence_kind"] == "empirical":
                     blockers.append(f"empirical_cannot_certify_analytical:{dep_id}")
             if blockers and (entry["current_trust"] != "stale_dependency" or entry["blocked_by"] != blockers):

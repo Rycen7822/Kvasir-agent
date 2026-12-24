@@ -416,19 +416,18 @@ def _in_progress_git_operation(repo_path: Path) -> str | None:
     return None
 
 
-def _log_merge_event(
+def _log_git_event(
     project_path: Path,
     run_id: str,
     agent_id: str,
-    commit: str,
-    branch: str,
-    task_id: str | None,
+    kind: str,
+    payload_dict: dict,
 ) -> None:
     db_path = _state_db_path(project_path)
     if not db_path.is_file():
         return
     payload = json.dumps(
-        {"agent_id": agent_id, "branch": branch, "commit": commit, "task_id": task_id},
+        payload_dict,
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -444,7 +443,7 @@ def _log_merge_event(
         if row is not None:
             conn.execute(
                 "insert into events(run_id,actor,kind,payload_json,created_ns) values(?,?,?,?,?)",
-                (run_id, agent_id, "code_merged", payload, time.time_ns()),
+                (run_id, agent_id, kind, payload, time.time_ns()),
             )
             conn.commit()
         else:
@@ -589,6 +588,7 @@ def locked_merge(
 
     # Keep merge.lock intact across lock/unlock cycles so concurrent callers share one inode.
     lock_path = integration_repo / "merge.lock"
+    needs_rebase_remote: str | None = None
     with lock_path.open("a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
@@ -602,36 +602,57 @@ def locked_merge(
 
             ancestor_proc = _git(["merge-base", "--is-ancestor", remote_ref, "HEAD"], cwd=repo_path, check=False)
             if ancestor_proc.returncode != 0:
-                return {
-                    "ok": False,
-                    "needs_rebase": True,
-                    "remote_head": remote_head,
-                    "hint": rebase_hint,
-                }
-
-            if local_head == remote_head:
+                needs_rebase_remote = remote_head
+            elif local_head == remote_head:
                 return {
                     "ok": False,
                     "nothing_to_merge": True,
                     "error": f"No commits ahead of origin/{branch}.",
                 }
+            else:
+                if effective_verify is not None and remote_head != pre_lock_remote_head:
+                    failed = _run_verify_cmd(repo_path, effective_verify, verify_timeout)
+                    if failed is not None:
+                        return failed
 
-            if effective_verify is not None and remote_head != pre_lock_remote_head:
-                failed = _run_verify_cmd(repo_path, effective_verify, verify_timeout)
-                if failed is not None:
-                    return failed
-
-            push_proc = _git(["push", "--no-verify", "origin", f"HEAD:{branch_ref}"], cwd=repo_path, check=False)
-            if push_proc.returncode != 0:
-                return {
-                    "ok": False,
-                    "error": f"Fast-forward push to {branch} failed: {push_proc.stderr.strip()[:300]}",
-                    "hint": rebase_hint,
-                }
+                push_proc = _git(["push", "--no-verify", "origin", f"HEAD:{branch_ref}"], cwd=repo_path, check=False)
+                if push_proc.returncode != 0:
+                    return {
+                        "ok": False,
+                        "error": f"Fast-forward push to {branch} failed: {push_proc.stderr.strip()[:300]}",
+                        "hint": rebase_hint,
+                    }
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-    _log_merge_event(project_path, run_id, agent_id, local_head, branch, task_id)
+    if needs_rebase_remote is not None:
+        _log_git_event(
+            project_path,
+            run_id,
+            agent_id,
+            "merge_needs_rebase",
+            {
+                "agent_id": agent_id,
+                "branch": branch,
+                "local_head": local_head,
+                "remote_head": needs_rebase_remote,
+                "task_id": task_id,
+            },
+        )
+        return {
+            "ok": False,
+            "needs_rebase": True,
+            "remote_head": needs_rebase_remote,
+            "hint": rebase_hint,
+        }
+
+    _log_git_event(
+        project_path,
+        run_id,
+        agent_id,
+        "code_merged",
+        {"agent_id": agent_id, "branch": branch, "commit": local_head, "task_id": task_id},
+    )
     return {
         "ok": True,
         "commit": local_head,

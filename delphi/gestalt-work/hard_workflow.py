@@ -298,7 +298,7 @@ def build_reviewer_prompt(
 
     done_tasks = [t for t in tasks if t.get("state") == "done"]
     open_tasks = [t for t in tasks if t.get("state") != "done"]
-    notable_pubs = [p for p in publications if p.get("kind") in {"DONE", "FAIL", "BLOCKED", "SUGGESTION"}][-25:]
+    notable_pubs = [p for p in publications if p.get("kind") in {"DONE", "FAIL", "BLOCKED", "SUGGESTION", "FACT"}][-25:]
 
     lines = [
         f"# Independent Landing Review (READ-ONLY) — Gestalt-Work `{run_id}`",
@@ -661,6 +661,78 @@ def _build_referee_activity_digest(
     return "\n".join(lines)
 
 
+def _compute_actionable_demand(
+    status_view: dict[str, Any],
+    *,
+    has_active_peers: bool,
+    any_gen_started: bool,
+) -> tuple[int, int, int]:
+    """Return (actionable_demand, ready_count, orphaned_suggestion_count)."""
+    gen_stats = status_view.get("generation_stats") or {}
+    completed_tasks = int(gen_stats.get("completed_tasks", 0))
+    open_tasks = int(gen_stats.get("open_tasks", 0))
+    total_tasks = completed_tasks + open_tasks
+    if "ready_tasks" in gen_stats:
+        ready_count = max(0, int(gen_stats["ready_tasks"]))
+    else:
+        ready_count = len(status_view.get("ready_task_ids") or [])
+
+    live_worker_ids = {
+        str(w.get("agent_id"))
+        for w in (status_view.get("workers") or [])
+        if str(w.get("status") or "") in {"prepared", "running"} and w.get("agent_id")
+    }
+    claimed_by_live_task_ids = {
+        str(t.get("task_id"))
+        for t in (status_view.get("tasks") or [])
+        if str(t.get("state") or "") == "claimed"
+        and str(t.get("owner") or "") in live_worker_ids
+        and t.get("task_id")
+    }
+    orphaned_suggestions = sum(
+        1
+        for sug in (status_view.get("open_suggestions") or [])
+        if str(sug.get("target_agent_id") or "") not in live_worker_ids
+        and str(sug.get("target_task_id") or "") not in claimed_by_live_task_ids
+    )
+
+    if total_tasks == 0:
+        no_live_peers = not has_active_peers and int(gen_stats.get("active_slots", 0)) == 0
+        demand = 1 if (not any_gen_started and no_live_peers) else orphaned_suggestions
+        return demand, ready_count, orphaned_suggestions
+    return ready_count + orphaned_suggestions, ready_count, orphaned_suggestions
+
+
+def _count_unclaimed_active_slots(
+    status_view: dict[str, Any],
+    active_agent_by_slot: dict[int, str],
+) -> int:
+    """Count active slots whose current generation has not yet claimed or completed a task."""
+    if not active_agent_by_slot:
+        return 0
+    claimed_owners = {
+        str(t.get("owner"))
+        for t in (status_view.get("tasks") or [])
+        if str(t.get("state") or "") == "claimed" and t.get("owner")
+    }
+    completed_by_agent = {
+        str(w.get("agent_id")): int(w.get("tasks_completed", 0))
+        for w in (status_view.get("workers") or [])
+        if w.get("agent_id")
+    }
+    if status_view.get("tasks_has_more"):
+        claimed_total = int((status_view.get("task_counts") or {}).get("claimed", 0))
+        done_active = sum(
+            1 for aid in active_agent_by_slot.values() if completed_by_agent.get(aid, 0) > 0
+        )
+        return max(0, len(active_agent_by_slot) - claimed_total - done_active)
+    return sum(
+        1
+        for aid in active_agent_by_slot.values()
+        if aid not in claimed_owners and completed_by_agent.get(aid, 0) == 0
+    )
+
+
 async def run_hard_workflow(
     args: dict[str, Any],
     *,
@@ -672,6 +744,7 @@ async def run_hard_workflow(
     stagger_slice_seconds: float = DEFAULT_STAGGER_SLICE_SECONDS,
     pause_poll_seconds: float = DEFAULT_PAUSE_POLL_SECONDS,
     referee_poll_slice_seconds: float | None = None,
+    wake_poll_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Execute the deterministic Gestalt-Work hard-mode autonomous fleet."""
     kvasir_root, project, run_id, model, state_dir, python_bin = await _common.resolve_workflow_context(args)
@@ -710,6 +783,25 @@ async def run_hard_workflow(
         plateau_threshold = int(config.get("plateau_threshold", _referee.DEFAULT_PLATEAU_THRESHOLD))
         worker_home_isolation = bool(config.get("worker_home_isolation", True))
         initial_gen_by_slot = _initial_slot_generations(init_status.get("workers") or [])
+        effective_wake_poll = (
+            float(wake_poll_seconds)
+            if wake_poll_seconds is not None and wake_poll_seconds > 0
+            else min(float(pause_poll_seconds), 2.0)
+        )
+        dispatch_lock = asyncio.Lock()
+        wake_state: dict[str, Any] = {"event": asyncio.Event()}
+        active_agent_by_slot: dict[int, str] = {}
+        fleet_state: dict[str, Any] = {"any_gen_started": bool(initial_gen_by_slot)}
+
+        def _notify_wake() -> None:
+            prev = wake_state["event"]
+            wake_state["event"] = asyncio.Event()
+            prev.set()
+
+        async def _release_slot(slot_idx: int) -> None:
+            async with dispatch_lock:
+                active_agent_by_slot.pop(slot_idx, None)
+                _notify_wake()
 
         async def slot_loop(slot_idx: int) -> dict[str, Any]:
             early_stop = await _common.wait_stagger(
@@ -727,48 +819,70 @@ async def run_hard_workflow(
             failed_generations = 0
             referee_resets = 0
             consecutive_failures = 0
+            consecutive_blocked = 0
+            last_blocked_progress: tuple[int, int] | None = None
             slot_consecutive_stalls = 0
             stop_reason = "completed"
 
             while True:
-                st = await bridge.status()
-                if not st.get("ok"):
-                    consecutive_failures += 1
-                    log(f"[slot {slot_idx}] status read failed ({consecutive_failures}): {st.get('error')}")
-                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                        stop_reason = "status_error"
+                wait_event: asyncio.Event | None = None
+                sleep_seconds: float | None = None
+
+                async with dispatch_lock:
+                    st = await bridge.status()
+                    if not st.get("ok"):
+                        consecutive_failures += 1
+                        log(f"[slot {slot_idx}] status read failed ({consecutive_failures}): {st.get('error')}")
+                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                            stop_reason = "status_error"
+                            break
+                        sleep_seconds = min(pause_poll_seconds, 2.0)
+                    elif st.get("status") != "active":
+                        stop_reason = "run_not_active"
                         break
-                    await asyncio.sleep(min(pause_poll_seconds, 2.0))
+                    else:
+                        cur_phase = str(st.get("phase", "exploring"))
+                        if cur_phase in {"stopping", "landing"}:
+                            stop_reason = cur_phase
+                            break
+                        if cur_phase == "paused":
+                            sleep_seconds = pause_poll_seconds
+                        else:
+                            gen_stats = st.get("generation_stats") or {}
+                            if int(gen_stats.get("total_prepared", 0)) >= max_total_workers:
+                                stop_reason = "budget_exhausted"
+                                break
+
+                            demand, _, _ = _compute_actionable_demand(
+                                st,
+                                has_active_peers=bool(active_agent_by_slot),
+                                any_gen_started=bool(fleet_state["any_gen_started"]),
+                            )
+                            effective_demand = max(0, demand - _count_unclaimed_active_slots(st, active_agent_by_slot))
+                            peers_running = bool(active_agent_by_slot) or int(gen_stats.get("active_slots", 0)) > 0
+
+                            if effective_demand > 0:
+                                active_agent_by_slot[slot_idx] = f"s{slot_idx}-g{gen + 1}"
+                                fleet_state["any_gen_started"] = True
+                            elif not peers_running and demand == 0:
+                                stop_reason = "quiescent"
+                                _notify_wake()
+                                break
+                            else:
+                                wait_event = wake_state["event"]
+
+                if sleep_seconds is not None:
+                    await asyncio.sleep(sleep_seconds)
                     continue
-
-                if st.get("status") != "active":
-                    stop_reason = "run_not_active"
-                    break
-
-                cur_phase = str(st.get("phase", "exploring"))
-                if cur_phase == "stopping":
-                    stop_reason = "stopping"
-                    break
-                if cur_phase == "paused":
-                    await asyncio.sleep(pause_poll_seconds)
+                if wait_event is not None:
+                    try:
+                        await asyncio.wait_for(wait_event.wait(), timeout=effective_wake_poll)
+                    except asyncio.TimeoutError:
+                        pass
                     continue
-                if cur_phase == "landing":
-                    stop_reason = "landing"
-                    break
-
-                gen_stats = st.get("generation_stats") or {}
-                if int(gen_stats.get("total_prepared", 0)) >= max_total_workers:
-                    stop_reason = "budget_exhausted"
-                    break
 
                 gen += 1
                 agent_id = f"s{slot_idx}-g{gen}"
-                prep = await bridge.prepare(agent_id, followup_of=prev_agent_id)
-                if not prep.get("ok"):
-                    log(f"[slot {slot_idx}] prepare({agent_id}) stopped gracefully: {prep.get('error')}")
-                    stop_reason = "prepare_stopped"
-                    break
-
                 started = False
                 terminal_status: str | None = None
                 worktree_created = False
@@ -778,7 +892,6 @@ async def run_hard_workflow(
                 outcome = "failed"
                 done_ids: list[str] = []
                 commits: list[str] = []
-                repo_dir = str(prep["workspace"])
                 started_at = time.monotonic()
                 gen_start_commits = int(gen_stats.get("merged_commits", 0))
                 if workspace_mode == "git" and isinstance(st.get("git_progress"), dict):
@@ -787,6 +900,15 @@ async def run_hard_workflow(
                 isolated_home: Any | None = None
                 worker_task: asyncio.Task[Any] | None = None
                 watchdog_task: asyncio.Task[Any] | None = None
+
+                prep = await bridge.prepare(agent_id, followup_of=prev_agent_id)
+                if not prep.get("ok"):
+                    await _release_slot(slot_idx)
+                    log(f"[slot {slot_idx}] prepare({agent_id}) stopped gracefully: {prep.get('error')}")
+                    stop_reason = "prepare_stopped"
+                    break
+
+                repo_dir = str(prep["workspace"])
 
                 try:
                     if workspace_mode == "git":
@@ -1013,8 +1135,8 @@ async def run_hard_workflow(
                                 _isolation.cleanup_isolated_home(isolated_home_root)
                             except Exception as home_exc:
                                 log(f"[{agent_id}] isolated home cleanup warning: {str(home_exc)[:200]}")
+                        await _release_slot(slot_idx)
 
-                elapsed = time.monotonic() - started_at
                 generations_run += 1
                 if started:
                     prev_agent_id = agent_id
@@ -1022,16 +1144,15 @@ async def run_hard_workflow(
                 post = await bridge.status()
                 worker_row = _find_worker_row(post, agent_id) if post.get("ok") else None
                 db_tasks_completed = int((worker_row or {}).get("tasks_completed", 0))
-                post_commits = (
-                    int((post.get("generation_stats") or {}).get("merged_commits", gen_start_commits))
-                    if post.get("ok")
-                    else gen_start_commits
-                )
+                post_gen_stats = (post.get("generation_stats") or {}) if post.get("ok") else {}
+                post_commits = int(post_gen_stats.get("merged_commits", gen_start_commits))
+                post_completed_total = int(post_gen_stats.get("completed_tasks", 0))
                 made_commit_progress = post_commits > gen_start_commits or len(commits) > 0
 
                 if referee_triggered_reset:
                     referee_resets += 1
                     consecutive_failures = 0
+                    consecutive_blocked = 0
                     if db_tasks_completed > 0:
                         slot_consecutive_stalls = 0
                     elif not made_commit_progress:
@@ -1039,6 +1160,7 @@ async def run_hard_workflow(
                 elif had_exception:
                     if db_tasks_completed > 0:
                         consecutive_failures = 0
+                        consecutive_blocked = 0
                         slot_consecutive_stalls = 0
                     else:
                         if not made_commit_progress:
@@ -1053,37 +1175,45 @@ async def run_hard_workflow(
                             break
                 else:
                     consecutive_failures = 0
-                    if (
-                        post.get("ok")
-                        and outcome == "no_work"
-                        and db_tasks_completed == 0
-                        and elapsed < quick_retire_seconds
-                        and not post.get("ready_task_ids")
-                        and not post.get("open_suggestions")
-                        and not post.get("tasks_has_more")
-                    ):
-                        log(
-                            f"[slot {slot_idx}] quick-retire ({elapsed:.1f}s < {quick_retire_seconds}s, "
-                            "no work left); closing slot"
+                    if db_tasks_completed > 0 or made_commit_progress:
+                        consecutive_blocked = 0
+                        last_blocked_progress = (post_completed_total, post_commits)
+                        if db_tasks_completed > 0:
+                            slot_consecutive_stalls = 0
+                    else:
+                        if outcome == "blocked":
+                            cur_progress = (post_completed_total, post_commits)
+                            if last_blocked_progress is not None and cur_progress != last_blocked_progress:
+                                consecutive_blocked = 1
+                            else:
+                                consecutive_blocked += 1
+                            last_blocked_progress = cur_progress
+                            if consecutive_blocked >= MAX_CONSECUTIVE_FAILURES:
+                                log(
+                                    f"[slot {slot_idx}] closing slot after {consecutive_blocked} "
+                                    "consecutive blocked zero-progress generations"
+                                )
+                                stop_reason = "blocked_livelock"
+                                break
+                        else:
+                            consecutive_blocked = 0
+                        post_demand, post_ready, post_orphaned = (
+                            _compute_actionable_demand(
+                                post,
+                                has_active_peers=bool(active_agent_by_slot),
+                                any_gen_started=True,
+                            )
+                            if post.get("ok")
+                            else (0, 0, 0)
                         )
-                        stop_reason = "quick_retire"
-                        break
-                    if db_tasks_completed > 0:
-                        slot_consecutive_stalls = 0
-                    elif not made_commit_progress:
-                        slot_consecutive_stalls += 1
-                        if post.get("ok") and (
-                            post.get("ready_task_ids")
-                            or post.get("open_suggestions")
-                            or post.get("tasks_has_more")
-                        ):
+                        if post_demand > 0:
+                            slot_consecutive_stalls += 1
                             next_headroom = _referee.min_elapsed_before_referee(
                                 referee_interval_seconds, slot_consecutive_stalls
                             )
                             log(
                                 f"[{agent_id}] premature 0-task exit (outcome={outcome}) while work remains "
-                                f"(ready={len(post.get('ready_task_ids') or [])}, "
-                                f"open_suggestions={len(post.get('open_suggestions') or [])}); "
+                                f"(ready={post_ready}, orphaned_suggestions={post_orphaned}); "
                                 f"slot_consecutive_stalls={slot_consecutive_stalls} "
                                 f"(next referee delay={next_headroom:.0f}s)"
                             )

@@ -42,7 +42,7 @@ Design references: [DeLM v3](https://arxiv.org/abs/2606.10662v3) ([implementatio
 - `worker_count`: integer `2..8` (default `4`) — maximum concurrent active slots.
 - `max_total_workers`: integer `worker_count..32` (default `min(32, worker_count * 4)`) — total multi-generation worker budget across the run.
 - `stagger_seconds`: integer `0..120` (default `20`) — cold-start slot stagger ramp (`slot_idx > 1` delays `(slot_idx - 1) * stagger_seconds`).
-- `quick_retire_seconds`: integer `0..1800` (default `300`) — auto-shrinks a slot when a generation retires `no_work` with 0 completed tasks faster than this threshold and no ready tasks or open suggestions remain (premature 0-task exits while work remains do NOT quick-retire and instead increment stall headroom).
+- `quick_retire_seconds`: integer `0..1800` (default `300`) — retained for config compatibility; `hard_workflow.py` uses demand-gated slot parking (`actionable_demand` + `board_seq` wake-up) so idle slots park while peers work instead of permanently closing mid-run, and exit cleanly at fleet quiescence when no active peers or actionable work remain.
 - `workspace_mode`: `"git"` or `"files"` (default auto-detect: `"git"` if `<project>` is a Git repository with a resolvable `HEAD` commit, else `"files"`; explicit `"git"` fails closed with zero filesystem side effects if `<project>` is not a valid Git repo with `HEAD`).
 - `verify_cmd`: optional shell command string (`<= 500` chars), run via `bash -lc` inside each worker worktree before locked merges (and re-run under lock if `origin/gestalt/<run_id>` advanced).
 - `reviewer_on_landing`: boolean (default `false`) — run an optional read-only independent reviewer after all worker slots close.

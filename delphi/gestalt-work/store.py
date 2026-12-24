@@ -1610,6 +1610,18 @@ class GestaltStore:
         ).fetchall()
         return [row[0] for row in rows if self._readiness(conn, row[0])["ready"]]
 
+    def _ready_task_count(self, conn, run_id: str) -> int:
+        row = conn.execute(
+            "select count(*) from tasks t where t.run_id=? and t.state='queued' "
+            "and not exists ("
+            "  select 1 from task_dependencies d "
+            "  join tasks p on p.task_id=d.prerequisite_id "
+            "  where d.task_id=t.task_id and p.state!='done'"
+            ")",
+            (run_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
     def _build_alerts(self, conn, run_id: str, agent_id: str) -> dict:
         run = self._run(conn, run_id)
         worker = self._worker(conn, run_id, agent_id)
@@ -1788,6 +1800,7 @@ class GestaltStore:
                 "max_total_workers": config.get("max_total_workers", run["worker_count"]),
                 "completed_tasks": counts.get("done", 0),
                 "open_tasks": counts.get("queued", 0) + counts.get("claimed", 0),
+                "ready_tasks": self._ready_task_count(conn, run_id),
                 "merged_commits": max(merged_from_tasks, merged_from_events),
             }
             result = {

@@ -44,7 +44,7 @@ _VERIFIER_FIREWALL_ADDENDUM = """
   - `[record]` (requires `target_claim_id`): the underlying claim/lemma itself is false or unsupported → revokes that claim and cascades `stale_dependency` downstream.
   - `[application]`: the cited claim is valid, but misapplied outside its assumptions/quantifiers here → do NOT revoke the valid claim.
   - `[draft]`: presentation, scoping, or formatting defect only.
-- **Epistemic Quarantine**: Empirical/numerical checks CANNOT certify an `analytical` claim; label evidence kinds honestly and return `inconclusive` when evidence is genuinely insufficient.
+- **Epistemic Quarantine**: `meta_speculation` (untested heuristics or task-design guesses) cannot certify higher tiers, `format_contract` checks cannot certify substantive claims, and `empirical` checks CANNOT certify `analytical` claims. Confirm verified substantive claims explicitly via `confirmed_claim_ids` before issuing `verdict="pass"`, and return `inconclusive` when evidence is genuinely insufficient.
 - **Origin Independence (Anti-Echo)**: Count corroboration by distinct primary origins or independent derivations — NEVER by how many workers repeat the same URL/arXiv ID/file; inspect lone-origin counterexamples on equal footing with repeated shared facts.
 """
 

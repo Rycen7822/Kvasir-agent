@@ -393,3 +393,74 @@ def test_backchannel_held_sources_origin_independence_and_echo_metrics(state, ru
     assert cmap["echo_metrics"]["single_origin_echo_claims"] == ["C_echo"]
     cmap_by_id = {c["claim_id"]: c for c in cmap["claims"]}
     assert cmap_by_id["C_echo"]["single_origin_echo_risk"] is True
+
+
+def test_independent_boundary_basis_non_promotion_and_unverified_claim_gate(state, run):
+    rid = run["run_id"]
+    _resolve_board(state, rid)
+
+    register_claims(state, rid, {"claims": [
+        {"claim_id": "M1", "statement": "Guessed benchmark symmetry implies false.", "evidence_kind": "meta_speculation"},
+        {"claim_id": "F1", "statement": "Output CSV has 18 rows.", "evidence_kind": "format_contract"},
+        {"claim_id": "F_bad", "statement": "Schema matches guessed pattern.", "evidence_kind": "format_contract", "depends_on": ["M1"]},
+        {"claim_id": "S_from_m", "statement": "Physics label derived from symmetry guess.", "evidence_kind": "empirical", "depends_on": ["M1"]},
+        {"claim_id": "S_from_f", "statement": "Physics result certified by CSV row count.", "evidence_kind": "empirical", "depends_on": ["F1"]},
+    ]})
+    trust = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid)["claims"]}
+    assert trust["F_bad"]["current_trust"] == "stale_dependency"
+    assert any("meta_speculation_cannot_certify:M1" in b for b in trust["F_bad"]["blocked_by"])
+    assert trust["S_from_m"]["current_trust"] == "stale_dependency"
+    assert any("meta_speculation_cannot_certify:M1" in b for b in trust["S_from_m"]["blocked_by"])
+    assert trust["S_from_f"]["current_trust"] == "stale_dependency"
+    assert any("format_contract_cannot_certify_substantive:F1" in b for b in trust["S_from_f"]["blocked_by"])
+
+    run2 = state.create_run("Unverified claim pass gate", "general_research")
+    rid2 = run2["run_id"]
+    _resolve_board(state, rid2)
+    register_claims(state, rid2, {"claims": [
+        {"claim_id": "S1", "statement": "Measured residual fits true label.", "evidence_kind": "empirical"},
+    ]})
+    draft2 = "# Answer\nResidual fit supports label=true."
+    fv2 = verify_run(state, rid2, {"mode": "final", "draft": draft2})["assignments"][0]
+    record_verdict(state, rid2, {
+        "verifier_mode": "final",
+        "verifier_task_id": fv2["task_id"],
+        "verdict": "pass",
+        "repair_kind": "none",
+        "rationale": "Checked format only; omitted confirmed_claim_ids.",
+    })
+    gate_blocked = evaluate_gate(state, rid2, draft=draft2)
+    assert gate_blocked["pass"] is False
+    assert any("unverified_claims:S1" in b for b in gate_blocked["blockers"])
+    with pytest.raises(ValueError, match="unverified_claims"):
+        render_final_report(state, rid2, draft2)
+
+    fv2_confirmed = verify_run(state, rid2, {"mode": "final", "draft": draft2})["assignments"][0]
+    record_verdict(state, rid2, {
+        "verifier_mode": "final",
+        "verifier_task_id": fv2_confirmed["task_id"],
+        "verdict": "pass",
+        "repair_kind": "none",
+        "rationale": "Independently verified S1 measurement.",
+        "confirmed_claim_ids": ["S1"],
+    })
+    assert evaluate_gate(state, rid2, draft=draft2)["pass"] is True
+    assert render_final_report(state, rid2, draft2)["status"] == "final"
+
+    run3 = state.create_run("Honest inconclusive with unverified claim", "general_research")
+    rid3 = run3["run_id"]
+    _resolve_board(state, rid3)
+    register_claims(state, rid3, {"claims": [
+        {"claim_id": "U1", "statement": "Candidate mechanism remains unresolved.", "evidence_kind": "empirical"},
+    ]})
+    draft3 = "# Inconclusive\nData does not separate hypotheses."
+    fv3 = verify_run(state, rid3, {"mode": "final", "draft": draft3})["assignments"][0]
+    record_verdict(state, rid3, {
+        "verifier_mode": "final",
+        "verifier_task_id": fv3["task_id"],
+        "verdict": "inconclusive",
+        "repair_kind": "none",
+        "rationale": "Honest inconclusive finding.",
+    })
+    assert evaluate_gate(state, rid3, draft=draft3)["pass"] is True
+    assert render_final_report(state, rid3, draft3)["status"] == "final"

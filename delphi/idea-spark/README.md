@@ -26,7 +26,7 @@ Shared SQLite ledger, typed artifacts, checkpoints, advisory Stage-1 bloat telem
 - **Role-stratified reasoning tiers** *(do NOT run every role at one reasoning level)*:
   - `Reader` / `PortfolioWriter`: **`low`–`medium`**
   - Stage-1 ideation (`BreadthIdeator` / `Innovator`): **Track B `medium`** (high-entropy blind/cross-domain leap) + **Track A `high`** (subtractive lineage & Naive-Baseline audit)
-  - `GapFinder` / `BreadthReviewer` / Stage-1 `Reviewer` / `r1` review: **`high`** *(lightweight breadth screening may use `medium`)*
+  - `GapFinder` / `BreadthReviewer` / Stage-1 `Reviewer` / `r1` review: **`high`**
   - Stage-2 deep-dive & terminal audits (`ProposalWriter`, `ProposalAuditor`, `ObjectionValidator`, `FeedbackAuditor`, `r3`/`r4` gates): **`xhigh`** *(degrade to `high` if unsupported by model/host)*
 
 ## 2. Native Usage & File Delivery Contract

@@ -1,10 +1,10 @@
 """Completion gate: task board + service-derived claim trust + verification routing."""
 from __future__ import annotations
 try:
-    from .claims import evaluate_claim_trust, sha256_text
+    from .claims import SUBSTANTIVE_EVIDENCE_KINDS, evaluate_claim_trust, sha256_text
     from .planner import task_board
 except ImportError:
-    from claims import evaluate_claim_trust, sha256_text
+    from claims import SUBSTANTIVE_EVIDENCE_KINDS, evaluate_claim_trust, sha256_text
     from planner import task_board
 
 
@@ -31,6 +31,19 @@ def evaluate_gate(store, run_id: str, *, draft: str | None = None, trust: dict |
 
     latest_final = trust["latest_final_verdict"]
     latest_conf = trust["latest_confirmation"]
+    honest_inconclusive = bool(
+        latest_final
+        and latest_final.get("verdict") == "inconclusive"
+        and latest_final.get("repair_kind") == "none"
+        and not (latest_conf and latest_conf.get("confirmation_status") == "needs_correction")
+    )
+    if not honest_inconclusive:
+        unverified_claims = [
+            c["claim_id"] for c in trust["claims"]
+            if c["current_trust"] == "unverified" and c.get("evidence_kind") in SUBSTANTIVE_EVIDENCE_KINDS
+        ]
+        if unverified_claims:
+            blockers.append(f"unverified_claims:{','.join(unverified_claims)}")
     if latest_final:
         if latest_conf and latest_conf.get("confirmation_status") == "needs_correction":
             blockers.append("check_report_needs_correction")

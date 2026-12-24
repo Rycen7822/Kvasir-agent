@@ -1407,3 +1407,270 @@ def test_hard_mode_folds_duplicate_fact_fail_echoes_and_renders_known_coverage(t
     assert "Regex backtracking OOMs" in prompt
     assert "duplicate echoes folded: 2" in prompt
 
+
+def test_hard_workflow_demand_gated_parking_dag_wakeup_quiescence_and_blocked_cap(tmp_path):
+    import asyncio
+
+    hard_workflow = importlib.import_module("delphi.gestalt-work.hard_workflow")
+
+    project = tmp_path / "proj-dag"
+    project.mkdir()
+    io_dir = tmp_path / "io-dag"
+    opened, call = _open_hard_session(
+        project,
+        io_dir,
+        {
+            "worker_count": 2,
+            "max_total_workers": 10,
+            "stagger_seconds": 0,
+            "quick_retire_seconds": 60,
+            "workspace_mode": "files",
+            "referee_enabled": False,
+        },
+        goal="Verify demand-gated parking and diamond DAG fan-out",
+    )
+    run_id = opened["run_id"]
+    batch = call(
+        "update",
+        {
+            "op": "batch",
+            "items": [
+                {"id": "root", "title": "Root setup"},
+                {"id": "left", "title": "Left branch", "depends_on": ["root"]},
+                {"id": "right", "title": "Right branch", "depends_on": ["root"]},
+            ],
+        },
+    )
+    assert batch["ok"], batch
+
+    pre_st = call("status", {"after_seq": 0, "task_offset": 0}, limit=1)
+    assert pre_st["ok"] and pre_st["generation_stats"]["ready_tasks"] == 1
+
+    both_branches_active = asyncio.Event()
+    active_branch_count = {"n": 0}
+    spawned_roles: list[str] = []
+
+    def mock_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert type_name == "self"
+        spawned_roles.append(role)
+        agent_id = role.split()[-1].lower().replace("·", "-")
+
+        async def _run():
+            st = call("status", {"agent_id": agent_id})
+            ready_ids = st["alerts"]["ready_task_ids"]
+            assert ready_ids, f"Unexpected zero-work spawn for {agent_id}: {st}"
+            tid = ready_ids[0]
+            claimed = call("update", {"op": "claim", "agent_id": agent_id, "task_id": tid})
+            assert claimed["ok"], claimed
+            title = claimed["task"]["title"]
+            if title == "Root setup":
+                await asyncio.sleep(0.15)
+            else:
+                active_branch_count["n"] += 1
+                if active_branch_count["n"] >= 2:
+                    both_branches_active.set()
+                await asyncio.wait_for(both_branches_active.wait(), timeout=5.0)
+            done = call(
+                "update",
+                {
+                    "op": "done",
+                    "agent_id": agent_id,
+                    "task_id": tid,
+                    "claim_version": claimed["task"]["claim_version"],
+                    "summary": f"Completed {title}; pytest -q passed 1/1",
+                },
+            )
+            assert done["ok"], done
+            ret = call(
+                "update",
+                {
+                    "op": "retire",
+                    "agent_id": agent_id,
+                    "outcome": "completed_slice",
+                    "summary": f"Finished {title}",
+                },
+            )
+            assert ret["ok"], ret
+            return {
+                "outcome": "completed_slice",
+                "completed_task_ids": [tid],
+                "merged_commits": [],
+                "summary": f"Finished {title}",
+            }
+
+        return _run()
+
+    summary = asyncio.run(
+        hard_workflow.run_hard_workflow(
+            {
+                "kvasir_root": str(ROOT),
+                "project": str(project),
+                "run_id": run_id,
+                "python": sys.executable,
+            },
+            agent=mock_agent,
+            phase=lambda _name: None,
+            log=lambda _msg: None,
+            conversation_id="conv-dag-park",
+            step_index=1,
+            wake_poll_seconds=0.05,
+        )
+    )
+    assert summary["ok"] is True, summary
+    assert both_branches_active.is_set()
+    assert len(spawned_roles) == 3
+    assert all(s["stop_reason"] == "quiescent" for s in summary["slot_results"])
+
+    proj_blocked = tmp_path / "proj-blocked"
+    proj_blocked.mkdir()
+    io_blocked = tmp_path / "io-blocked"
+    opened_b, call_b = _open_hard_session(
+        proj_blocked,
+        io_blocked,
+        {
+            "worker_count": 2,
+            "max_total_workers": 12,
+            "stagger_seconds": 0,
+            "workspace_mode": "files",
+            "referee_enabled": False,
+        },
+        goal="Verify blocked livelock protection",
+    )
+    run_b = opened_b["run_id"]
+    assert call_b("update", {"op": "create", "title": "Unsolvable env task"})["ok"]
+    blocked_spawns: list[str] = []
+
+    def blocked_agent(*, prompt, schema, role, type_name, workspace, model):
+        agent_id = role.split()[-1].lower().replace("·", "-")
+        blocked_spawns.append(agent_id)
+
+        async def _run():
+            st = call_b("status", {"agent_id": agent_id})
+            tid = st["alerts"]["ready_task_ids"][0]
+            claimed = call_b("update", {"op": "claim", "agent_id": agent_id, "task_id": tid})
+            assert claimed["ok"], claimed
+            assert call_b(
+                "update",
+                {
+                    "op": "note",
+                    "agent_id": agent_id,
+                    "kind": "BLOCKED",
+                    "task_id": tid,
+                    "summary": "Missing system library libfoo.so",
+                },
+            )["ok"]
+            assert call_b(
+                "update",
+                {
+                    "op": "release",
+                    "agent_id": agent_id,
+                    "task_id": tid,
+                    "claim_version": claimed["task"]["claim_version"],
+                },
+            )["ok"]
+            assert call_b(
+                "update",
+                {
+                    "op": "retire",
+                    "agent_id": agent_id,
+                    "outcome": "blocked",
+                    "summary": "Environment missing libfoo.so",
+                },
+            )["ok"]
+            return {
+                "outcome": "blocked",
+                "completed_task_ids": [],
+                "merged_commits": [],
+                "summary": "Blocked",
+            }
+
+        return _run()
+
+    summary_b = asyncio.run(
+        hard_workflow.run_hard_workflow(
+            {
+                "kvasir_root": str(ROOT),
+                "project": str(proj_blocked),
+                "run_id": run_b,
+                "python": sys.executable,
+            },
+            agent=blocked_agent,
+            phase=lambda _name: None,
+            log=lambda _msg: None,
+            conversation_id="conv-blocked",
+            step_index=1,
+            wake_poll_seconds=0.05,
+        )
+    )
+    assert summary_b["ok"] is True, summary_b
+    assert len(blocked_spawns) < 12
+    assert any(s["stop_reason"] == "blocked_livelock" for s in summary_b["slot_results"])
+
+
+def test_landing_reviewer_includes_fact_publications_and_goal_hint_and_logs_needs_rebase(tmp_path):
+    hard_workflow = importlib.import_module("delphi.gestalt-work.hard_workflow")
+    git_integration = importlib.import_module("delphi.gestalt-work.git_integration")
+
+    project = tmp_path / "proj-landing-git"
+    _init_temp_git_repo(project, {".gitignore": ".work/\n.kvasir/\n", "app.py": "VALUE = 1\n"})
+    io_dir = tmp_path / "io-landing-git"
+    opened, call = _open_hard_session(
+        project,
+        io_dir,
+        {"worker_count": 2, "workspace_mode": "git"},
+        goal="Verify FACT landing visibility and needs_rebase event logging",
+    )
+    run_id = opened["run_id"]
+    w1 = call("prepare", agent_id="s1-g1")
+    w2 = call("prepare", agent_id="s2-g1")
+    assert w1["ok"] and w2["ok"]
+    assert call("record", agent_id="s1-g1", status="started", host_agent_id="h1")["ok"]
+    assert call("record", agent_id="s2-g1", status="started", host_agent_id="h2")["ok"]
+    fact = call(
+        "update",
+        {"op": "note", "agent_id": "s1-g1", "kind": "FACT", "summary": "Measured latency baseline 14.2ms"},
+    )
+    assert fact["ok"], fact
+
+    assert call("update", {"op": "set_phase", "agent_id": "parent", "phase": "landing", "reason": "Final check"})["ok"]
+    assert call("update", {"op": "retire", "agent_id": "s1-g1", "outcome": "completed_slice", "summary": "Done"})["ok"]
+    assert call("record", agent_id="s1-g1", status="ended")["ok"]
+    w3 = call("prepare", {"followup_of": "s1-g1"}, agent_id="s1-g2")
+    assert w3["ok"], w3
+    assert "verify the integration branch against the original goal" in w3["instructions"]
+
+    st = call("status")
+    index_data = json.loads(Path(st["index_path"]).read_text(encoding="utf-8"))
+    reviewer_prompt = hard_workflow.build_reviewer_prompt(
+        goal="Verify FACT landing visibility",
+        status_view=st,
+        index_data=index_data,
+        git_info=None,
+        project=project,
+        run_id=run_id,
+        workspace_mode="git",
+    )
+    assert "[FACT] `s1-g1`" in reviewer_prompt
+    assert "Measured latency baseline 14.2ms" in reviewer_prompt
+
+    wt1 = git_integration.create_worktree(project, run_id, "s1-g1")
+    wt2 = git_integration.create_worktree(project, run_id, "s2-g1")
+    r1 = Path(wt1["repo_dir"])
+    r2 = Path(wt2["repo_dir"])
+    (r1 / "a.txt").write_text("from-1\n", encoding="utf-8")
+    _git(r1, "add", "a.txt")
+    _git(r1, "commit", "-m", "Add a.txt")
+    m1 = git_integration.locked_merge(project, run_id, "s1-g1", r1)
+    assert m1["ok"] is True, m1
+
+    (r2 / "b.txt").write_text("from-2\n", encoding="utf-8")
+    _git(r2, "add", "b.txt")
+    _git(r2, "commit", "-m", "Add b.txt")
+    m2 = git_integration.locked_merge(project, run_id, "s2-g1", r2)
+    assert m2["ok"] is False and m2.get("needs_rebase") is True, m2
+
+    st_after = call("status", {"after_seq": 0}, limit=50)
+    assert any(
+        ev["kind"] == "merge_needs_rebase" and ev["agent_id"] == "s2-g1" and ev["remote_head"] == m1["commit"]
+        for ev in st_after["events"]
+    ), st_after["events"]
