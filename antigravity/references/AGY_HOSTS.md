@@ -10,7 +10,7 @@ Delphi supplies discussion/research state, policies, templates, and durable file
 | Define custom worker role (optional) | `define_subagent(Name=..., Description=..., SystemPrompt=..., EnableWriteTools=..., EnableMCPTools=...)` |
 | Launch a worker (`[AGY]`) | `invoke_subagent(TypeName="self" \| "research" \| <custom>, Role=..., Prompt=..., Model="inherit")` |
 | Launch hands-off workflow (`research-cycle` / Delphi) | `run_workflow(ScriptPath=opened["workflow_script_path"], Args=opened["workflow_args"], WaitMsBeforeAsync=0)` *(top-level host conversation only; see Section 4)* |
-| Bind `host_agent_id` | Store the `conversationId` returned by `invoke_subagent` (or deterministic `wf:...` handles inside `hard`/`relay_climb` workflows) |
+| Bind `host_agent_id` | Store the `conversationId` returned by `invoke_subagent` (or deterministic `wf:...` handles inside `run_workflow` automation) |
 | Serial follow-up or targeted message | `send_message(Recipient=<conversationId>, Message=...)` |
 | Wait for workers | Stop calling tools and let Antigravity reactive wakeup deliver subagent or workflow completions (**never poll in a loop**) |
 | List or cancel workers | `manage_subagents(Action="list" \| "kill", ConversationIds=[...])` |
