@@ -40,6 +40,10 @@ VALID_PIVOT_POLICIES = ["allow_alternatives", "fixed_method", "replication"]
 DEFAULT_MAX_PIVOTS = 1
 DEFAULT_MAX_SUPPLEMENTS_PER_DIRECTION = 1
 MAX_RECALLED_NEGATIVE_RESULTS = 10
+_CLEAN_RESET_HINT = (
+    "with an optional pure-numeric stretch_target, zero algorithmic prose, so the next Executor runs "
+    "in a clean incumbent workspace stripped of prior sweep scripts and narrative handovers"
+)
 _PATH_PROP = {"type": "string", "minLength": 1, "maxLength": 1024}
 _RECORD_PROPS = {
     "summary": {"type": "string", "minLength": 1, "maxLength": 500},
@@ -363,18 +367,15 @@ def _stagnation_warning(ledger: list[dict[str, Any]]) -> str | None:
     if same_dir_streak >= 2:
         return (
             f"Stagnation notice: {same_dir_streak} consecutive rounds stayed in direction '{last_dir}' without updating the "
-            "incumbent; prefer a discriminating experiment, structural pivot, clean-artifact reset (clean_reset=true "
-            "with an optional pure-numeric stretch_target, zero algorithmic prose, so the next Executor runs in a clean "
-            "incumbent workspace stripped of prior sweep scripts and narrative handovers), or calibrated stopping."
+            f"incumbent; prefer a discriminating experiment, structural pivot, clean-artifact reset (clean_reset=true {_CLEAN_RESET_HINT}), "
+            "or calibrated stopping."
         )
     if unimproved_streak >= 2:
         label = last_dir or "unspecified"
         return (
             f"Stagnation notice: {unimproved_streak} consecutive rounds made no original-target incumbent progress "
             f"(latest direction '{label}', without a counted pivot); avoid relabeling or scope narrowing — "
-            "run a decisive comparison, pivot within budget, trigger clean_reset=true (with an optional pure-numeric "
-            "stretch_target, zero algorithmic prose, so the next Executor runs in a clean incumbent workspace stripped "
-            "of prior sweep scripts and narrative handovers), or stop honestly."
+            f"run a decisive comparison, pivot within budget, trigger clean_reset=true ({_CLEAN_RESET_HINT}), or stop honestly."
         )
     return None
 
@@ -438,6 +439,14 @@ def _overlay_incumbent_candidate(project_path: Path, clean_work: Path, incumbent
         return
 
 
+def _format_negative_results_section(heading: str, negatives: list[dict[str, Any]]) -> str:
+    neg_lines = [
+        f"- `{item['record_id']}` ({item['title']}; runs={item['run_ids']}): {item['summary']}"
+        for item in negatives
+    ]
+    return f"## {heading}\n" + "\n".join(neg_lines)
+
+
 def _render_clean_brief(
     *,
     state: dict[str, Any],
@@ -469,11 +478,7 @@ def _render_clean_brief(
     if stretch_target:
         sections.append(f"Stretch target (pure quantitative target — zero prescribed method): {stretch_target}")
     if negatives:
-        neg_lines = [
-            f"- `{item['record_id']}` ({item['title']}; runs={item['run_ids']}): {item['summary']}"
-            for item in negatives
-        ]
-        sections.append("## Known Refuted Mechanisms (Negative Results — do not repeat)\n" + "\n".join(neg_lines))
+        sections.append(_format_negative_results_section("Known Refuted Mechanisms (Negative Results — do not repeat)", negatives))
     sections.append(
         "\n".join([
             "## Outputs",
@@ -540,9 +545,8 @@ def _meta_review_notice(state: dict[str, Any]) -> str | None:
     return (
         f"Meta-review notice ({'; '.join(reasons)}): audit whether recent moves are Tier-2 tweaks masking "
         "exploration collapse, whether any failed run left an unacted-on insight or untested Tier-1 structural "
-        f"hypothesis, and whether{challenge_hint} triggering clean_reset=true (with an optional pure-numeric stretch_target, zero "
-        "algorithmic prose, so the next Executor runs in a clean incumbent workspace stripped of prior sweep scripts "
-        "and narrative handovers), revisiting literature, or calibrated stopping beats another local iteration."
+        f"hypothesis, and whether{challenge_hint} triggering clean_reset=true ({_CLEAN_RESET_HINT}), "
+        "revisiting literature, or calibrated stopping beats another local iteration."
     )
 
 
@@ -1049,11 +1053,7 @@ def _action_prepare_round(
         ledger_md,
     ]
     if negatives:
-        neg_lines = [
-            f"- `{item['record_id']}` ({item['title']}; runs={item['run_ids']}): {item['summary']}"
-            for item in negatives
-        ]
-        obs_sections.append("## Known Refuted / Negative Results (Project Memory)\n" + "\n".join(neg_lines))
+        obs_sections.append(_format_negative_results_section("Known Refuted / Negative Results (Project Memory)", negatives))
     obs_sections.extend([
         f"## Read-Only Git Workspace Summary\n{git_summary}",
         f"## Tracked Managed Runs\n{json.dumps(receipts, indent=2, ensure_ascii=False)}",
@@ -1275,8 +1275,9 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
     rel_report = report_path.resolve().relative_to(Path(project).resolve()).as_posix()
     valid_run_ids = [r["run_id"] for r in receipts if isinstance(r.get("run_id"), str) and r["run_id"].strip()]
     inc = state.get("incumbent") if isinstance(state.get("incumbent"), dict) else None
+    entries = _ledger_entries(state)
     claim_entries: list[dict[str, Any]] = []
-    for entry in _ledger_entries(state):
+    for entry in entries:
         rnum = entry.get("round")
         matched_runs = [inc["runId"]] if inc and inc.get("round") == rnum and inc.get("runId") else []
         claim_entries.append({
@@ -1292,7 +1293,7 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
             "artifact": entry.get("artifact"),
             "result": entry.get("result"),
         })
-    last_entry = _ledger_entries(state)[-1] if _ledger_entries(state) else {}
+    last_entry = entries[-1] if entries else {}
     claim_entries.append({
         "claim_id": "FINAL",
         "location": f"{rel_report}#summary",
@@ -1365,23 +1366,20 @@ def call_research_cycle(args: dict[str, Any]) -> dict[str, Any]:
         if not cycle_id:
             raise EvidenceError("invalid_arguments", f"action={action} requires cycle_id.")
         directory, state = _load_cycle(project, cycle_id)
-        if action == "prepare_round":
-            return _action_prepare_round(project, directory, state, args)
-        if action == "stage_clean_reset":
-            return _action_stage_clean_reset(project, directory, state, args)
-        if action == "set_workflow_managed":
-            return _action_set_workflow_managed(directory, state, args)
-        if action == "record_round":
-            return _action_record_round(project, directory, state, args)
-        if action == "pause":
-            return _action_pause(directory, state)
-        if action == "resume":
-            return _action_resume(project, directory, state)
-        if action == "stop":
-            return _action_stop(project, directory, state, args)
-        if action == "finish":
-            return _action_finish(project, directory, state, args)
-        raise EvidenceError("invalid_arguments", f"Unsupported action: {action}")
+        handlers = {
+            "prepare_round": lambda: _action_prepare_round(project, directory, state, args),
+            "stage_clean_reset": lambda: _action_stage_clean_reset(project, directory, state, args),
+            "set_workflow_managed": lambda: _action_set_workflow_managed(directory, state, args),
+            "record_round": lambda: _action_record_round(project, directory, state, args),
+            "pause": lambda: _action_pause(directory, state),
+            "resume": lambda: _action_resume(project, directory, state),
+            "stop": lambda: _action_stop(project, directory, state, args),
+            "finish": lambda: _action_finish(project, directory, state, args),
+        }
+        handler = handlers.get(action)
+        if handler is None:
+            raise EvidenceError("invalid_arguments", f"Unsupported action: {action}")
+        return handler()
     except EvidenceError as exc:
         return {"ok": False, "error_type": exc.kind, "error": str(exc)[:240]}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
