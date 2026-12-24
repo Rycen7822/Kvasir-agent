@@ -1,0 +1,39 @@
+{
+  "kvasir-pdf-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./bin/kvasir_hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "kvasir-mcp-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./bin/kvasir_hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "kvasir-stop-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./bin/kvasir_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

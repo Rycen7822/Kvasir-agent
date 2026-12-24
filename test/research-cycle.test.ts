@@ -4,8 +4,9 @@ import { test, type TestContext } from 'node:test';
 import { access, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ExtensionAPI, ExtensionCommandContext, TurnEndEvent } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionCommandContext, ToolCallEvent, TurnEndEvent } from '@earendil-works/pi-coding-agent';
 import { Backend, type Payload } from '../src/backend.ts';
+import { registerKvasir } from '../src/extension.ts';
 import { ResearchCycle, stageCleanResetWorkspace } from '../src/research/cycle.ts';
 import { CycleStore, metaReviewNotice, stagnationNotice } from '../src/research/store.ts';
 import type { Worker } from '../src/research/worker.ts';
@@ -507,4 +508,42 @@ test('challenge_probe co-evolution notice, inconclusive outcome, and finish clai
   const {createHash}=await import('node:crypto');
   assert.equal(claimMap.report_sha256,createHash('sha256').update(reportText,'utf8').digest('hex'));
   assert.ok(claimMap.claims.some((c:any)=>c.claim_id==='FINAL'));
+});
+
+test('registerKvasir tool_call blocks raw read on *.pdf and points to .work/docling/ paper.md when present',async t=>{
+  const project=await mkdtemp(join(tmpdir(),'kvasir-pdf-guard-'));
+  t.after(async()=>{await rm(project,{recursive:true,force:true});});
+  const handlers=new Map<string,(event:any,ctx:any)=>any>();
+  const pi={
+    registerTool:()=>{},
+    registerCommand:()=>{},
+    on:(event:string,handler:(event:any,ctx:any)=>any)=>{handlers.set(event,handler);return()=>{};},
+    getAllTools:()=>[{name:'read'}],
+    getActiveTools:()=>['read'],
+    setActiveTools:()=>{},
+    sendMessage:()=>{},
+  } as unknown as ExtensionAPI;
+  const cycle=registerKvasir(pi);
+  t.after(async()=>{await cycle.shutdown();});
+
+  const onToolCall=handlers.get('tool_call');
+  assert.ok(onToolCall);
+  const ctx={cwd:project};
+
+  const blocked=await onToolCall({type:'tool_call',toolCallId:'tc1',toolName:'read',input:{path:'papers/Attention.pdf'}} as ToolCallEvent,ctx);
+  assert.equal(blocked?.block,true);
+  assert.ok(blocked?.reason?.includes('.work/docling/Attention/paper.md'));
+
+  const parsedMd=join(project,'.work','docling','NLP','Attention','paper.md');
+  await mkdir(join(project,'.work','docling','NLP','Attention'),{recursive:true});
+  await writeFile(parsedMd,'# Parsed Attention\n');
+  const blockedWithHint=await onToolCall({type:'tool_call',toolCallId:'tc2',toolName:'read',input:{path:'papers/ATTENTION.PDF'}} as ToolCallEvent,ctx);
+  assert.equal(blockedWithHint?.block,true);
+  assert.ok(blockedWithHint?.reason?.includes(parsedMd));
+
+  const allowedMd=await onToolCall({type:'tool_call',toolCallId:'tc3',toolName:'read',input:{path:'papers/notes.md'}} as ToolCallEvent,ctx);
+  assert.equal(allowedMd,undefined);
+
+  const allowedBash=await onToolCall({type:'tool_call',toolCallId:'tc4',toolName:'bash',input:{command:'ls papers/Attention.pdf'}} as ToolCallEvent,ctx);
+  assert.equal(allowedBash,undefined);
 });

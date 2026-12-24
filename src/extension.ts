@@ -1,10 +1,51 @@
-import { readFile, realpath } from "node:fs/promises";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { basename, extname, join } from "node:path";
+import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Backend, domainTools } from "./backend.ts";
 import { ResearchCycle } from "./research/cycle.ts";
 import { CycleStore, normalizeContract, safePath } from "./research/store.ts";
 import { sdkWorker } from "./research/worker.ts";
+
+async function findDoclingPaperMd(cwd: string, stem: string, maxDepth = 3, maxDirs = 200): Promise<string | undefined> {
+  if (!stem) return undefined;
+  const doclingRoot = join(cwd, ".work", "docling");
+  try {
+    if (!(await stat(doclingRoot)).isDirectory()) return undefined;
+  } catch {
+    return undefined;
+  }
+  const targetLower = stem.toLowerCase();
+  let fallback: string | undefined;
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: doclingRoot, depth: 0 }];
+  let visited = 0;
+  while (queue.length > 0 && visited < maxDirs) {
+    const current = queue.shift()!;
+    visited += 1;
+    let entries;
+    try {
+      entries = await readdir(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const entryPath = join(current.dir, entry.name);
+      if (entry.name === stem || entry.name.toLowerCase() === targetLower) {
+        const candidate = join(entryPath, "paper.md");
+        try {
+          if ((await stat(candidate)).isFile()) {
+            if (entry.name === stem) return candidate;
+            if (!fallback) fallback = candidate;
+          }
+        } catch {
+        }
+      }
+      if (current.depth + 1 < maxDepth) queue.push({ dir: entryPath, depth: current.depth + 1 });
+    }
+  }
+  return fallback;
+}
 
 export function registerKvasir(pi: ExtensionAPI) {
   const backend = new Backend();
@@ -133,6 +174,17 @@ export function registerKvasir(pi: ExtensionAPI) {
           remaining_ms: state.remaining_ms, directory: state.directory, result: state.result, error: state.error }), "info");
       } catch (error) { ctx.ui.notify(String(error), "error"); }
     },
+  });
+  pi.on("tool_call", async (event, ctx) => {
+    if (!isToolCallEventType("read", event)) return;
+    const rawPath = typeof event.input?.path === "string" ? event.input.path.trim() : "";
+    if (!rawPath || !rawPath.toLowerCase().endsWith(".pdf")) return;
+    const stem = basename(rawPath, extname(rawPath));
+    const parsed = ctx?.cwd ? await findDoclingPaperMd(ctx.cwd, stem) : undefined;
+    const reason = parsed
+      ? `Blocked direct read on raw PDF (${rawPath}). Parsed Docling Markdown already exists at: ${parsed} — read that paper.md (and sibling tables/*.md, figures/*.png) instead.`
+      : `Blocked direct read on raw PDF (${rawPath}) to protect context compaction. Parse it first with the Docling skill into .work/docling/${stem}/paper.md, then read the Markdown output.`;
+    return { block: true, reason };
   });
   pi.on("input", event => cycle.input(event));
   pi.on("before_agent_start", (event, ctx) => cycle.beforeStart(event, ctx));

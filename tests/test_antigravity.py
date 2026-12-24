@@ -755,3 +755,187 @@ def test_agy_challenge_probe_inconclusive_and_finish_claim_map(tmp_path):
     report_bytes = Path(fin["report_path"]).read_bytes()
     assert claim_map["report_sha256"] == hashlib.sha256(report_bytes).hexdigest()
     assert any(c["intent"] == "challenge_probe" and c["outcome"] == "inconclusive" for c in claim_map["claims"])
+
+
+def test_install_agy_hooks_default_and_no_hooks_flag(tmp_path):
+    plugin_dir = tmp_path / "agy-hooks-plugin"
+    base_env = {k: v for k, v in os.environ.items() if k not in {"ALPHAXIV_API_KEY", "HF_TOKEN", "AGY_PLUGIN_DIR"}}
+    base_env.update({"KVASIR_PYTHON": sys.executable, "PYTHONDONTWRITEBYTECODE": "1"})
+
+    def run_install(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(INSTALL_SH), "--plugin-dir", str(plugin_dir), "--plugin-only", "--no-remote-mcp", *args],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    dry = run_install("--no-hooks", "--dry-run")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert json.loads(dry.stdout)["hooks_installed"] is False
+    assert not plugin_dir.exists()
+
+    installed = run_install("--json")
+    assert installed.returncode == 0, installed.stdout + installed.stderr
+    summary = json.loads(installed.stdout)
+    assert summary["hooks_installed"] is True
+
+    hooks_path = plugin_dir / "hooks.json"
+    hook_bin = plugin_dir / "bin" / "kvasir_hook.py"
+    assert hooks_path.is_file() and stat.S_IMODE(hooks_path.stat().st_mode) == 0o644
+    assert hook_bin.is_file() and stat.S_IMODE(hook_bin.stat().st_mode) == 0o755
+    hooks_cfg = json.loads(hooks_path.read_text(encoding="utf-8"))
+    assert hooks_cfg["kvasir-pdf-guard"]["PreToolUse"][0]["matcher"] == "read_file"
+    assert hooks_cfg["kvasir-mcp-guard"]["PreToolUse"][0]["matcher"] == "call_mcp_tool"
+    assert isinstance(hooks_cfg["kvasir-stop-guard"]["Stop"], list)
+    assert hooks_cfg["kvasir-stop-guard"]["Stop"][0]["command"] == "./bin/kvasir_hook.py"
+
+    disabled = run_install("--no-hooks", "--json")
+    assert disabled.returncode == 0, disabled.stdout + disabled.stderr
+    assert json.loads(disabled.stdout)["hooks_installed"] is False
+    assert not hooks_path.exists()
+
+
+def test_kvasir_hook_pre_tool_use_and_stop_guards(tmp_path):
+    import sqlite3
+
+    hook_script = AGY_ROOT / "plugin" / "bin" / "kvasir_hook.py"
+    plugin_root = tmp_path / "installed-plugin"
+    plugin_root.mkdir()
+    project = tmp_path / "research-project"
+    project.mkdir()
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    base_env = {**os.environ, "PLUGIN_ROOT": str(plugin_root), "KVASIR_SOURCE_ROOT": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def run_hook(payload: dict | str, env: dict[str, str] | None = None) -> dict:
+        raw_in = payload if isinstance(payload, str) else json.dumps(payload)
+        proc = subprocess.run(
+            [str(hook_script)],
+            input=raw_in,
+            cwd=str(AGY_ROOT / "plugin"),
+            env=env or base_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    # Fail-safe on invalid JSON or unknown events.
+    assert run_hook("{not-json") == {}
+    assert run_hook({"hookEventName": "UnknownEvent"}) == {}
+
+    # PreToolUse read_file: allow non-PDF, block PDF with docling hint or existing paper.md.
+    assert run_hook({
+        "hookEventName": "PreToolUse", "cwd": str(project),
+        "toolCall": {"id": "t1", "name": "read_file", "args": {"Path": str(project / "notes.md")}},
+    }) == {}
+
+    pdf_deny = run_hook({
+        "hookEventName": "PreToolUse", "cwd": str(project),
+        "toolCall": {"id": "t2", "name": "read_file", "args": {"Path": str(project / "Attention.PDF")}},
+    })
+    assert pdf_deny["decision"] == "deny" and "read_paper.py" in pdf_deny["reason"]
+    assert ".work/docling/Attention" in pdf_deny["reason"]
+
+    parsed_md = project / ".work" / "docling" / "NLP" / "Attention" / "paper.md"
+    parsed_md.parent.mkdir(parents=True)
+    parsed_md.write_text("# Attention\n", encoding="utf-8")
+    pdf_deny_existing = run_hook({
+        "hookEventName": "PreToolUse", "cwd": str(project),
+        "toolCall": {"id": "t3", "name": "read_file", "args": {"Path": str(project / "Attention.pdf")}},
+    })
+    assert pdf_deny_existing["decision"] == "deny" and str(parsed_md) in pdf_deny_existing["reason"]
+
+    # PreToolUse call_mcp_tool: non-core ignored; invalid/plugin/source project denied.
+    assert run_hook({
+        "hookEventName": "PreToolUse", "cwd": str(project),
+        "toolCall": {"id": "t4", "name": "call_mcp_tool", "args": {"ServerName": "kvasir-agent_alphaxiv", "ToolName": "search", "Arguments": {}}},
+    }) == {}
+    for bad_project in ("relative/dir", str(project / "missing"), str(plugin_root), str(ROOT)):
+        denied = run_hook({
+            "hookEventName": "PreToolUse", "cwd": str(project),
+            "toolCall": {"id": "t5", "name": "call_mcp_tool", "args": {
+                "ServerName": "kvasir-agent_core", "ToolName": "ka_research_status", "Arguments": {"project": bad_project},
+            }},
+        })
+        assert denied["decision"] == "deny", f"Expected deny for project={bad_project}"
+
+    # PreToolUse call_mcp_tool: active research-cycle RunTracker (prefix, concurrency, budget, retry).
+    cid = "c_0123456789abcdef"
+    state_path = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
+    state_path.parent.mkdir(parents=True)
+    state_data = {
+        "version": 1, "id": cid, "project": str(project), "status": "active", "phase": "deciding",
+        "round": 1, "maxRounds": 4, "launches": 0, "maxLaunches": 1, "requests": [], "pauseRequested": False,
+    }
+    state_path.write_text(json.dumps(state_data), encoding="utf-8")
+
+    def mcp_run(key: str) -> dict:
+        return run_hook({
+            "hookEventName": "PreToolUse", "cwd": str(project),
+            "toolCall": {"id": "t6", "name": "call_mcp_tool", "args": {
+                "ServerName": "kvasir-agent_core", "ToolName": "ka_experiment",
+                "Arguments": {"project": str(project), "action": "run", "spec_path": "s.json", "idempotency_key": key},
+            }},
+        })
+
+    bad_prefix = mcp_run("wrong-prefix-1")
+    assert bad_prefix["decision"] == "deny" and f"{cid}-" in bad_prefix["reason"]
+    assert mcp_run(f"{cid}-r0001-exp1") == {}
+
+    run_file = project / "Kvasir-agent" / "runs" / "r_owned1" / "run.json"
+    run_file.parent.mkdir(parents=True)
+    run_file.write_text(json.dumps({"run_id": "r_owned1", "status": "running", "idempotency_key": f"{cid}-r0001-exp1"}), encoding="utf-8")
+    in_flight = mcp_run(f"{cid}-r0001-exp2")
+    assert in_flight["decision"] == "deny" and "r_owned1" in in_flight["reason"]
+    assert mcp_run(f"{cid}-r0001-exp1") == {}
+
+    run_file.write_text(json.dumps({"run_id": "r_owned1", "status": "completed", "idempotency_key": f"{cid}-r0001-exp1"}), encoding="utf-8")
+    exhausted = mcp_run(f"{cid}-r0001-exp2")
+    assert exhausted["decision"] == "deny" and "budget exhausted" in exhausted["reason"]
+    assert mcp_run(f"{cid}-r0001-exp1") == {}
+
+    # Stop hook: respects terminationReason, continuationActive, debounce, workflow_managed, and uncollected Delphi.
+    stop_base = {
+        "hookEventName": "Stop", "cwd": str(project), "workspacePaths": [str(project)],
+        "artifactDirectoryPath": str(artifacts), "conversationId": "conv-1",
+        "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+    }
+    assert run_hook({**stop_base, "terminationReason": "USER_CANCELED"}) == {}
+    assert run_hook({**stop_base, "continuationActive": True}) == {}
+
+    first_stop = run_hook(stop_base)
+    assert first_stop["decision"] == "continue" and cid in first_stop["reason"]
+    assert (artifacts / "scratch" / ".kvasir_stop_guard.json").is_file()
+    assert run_hook(stop_base) == {}
+
+    state_data["workflow_managed"] = True
+    state_path.write_text(json.dumps(state_data), encoding="utf-8")
+    assert run_hook(stop_base) == {}
+
+    delphi_db = project / ".kvasir" / "delphi" / "mcp" / "coordination.sqlite3"
+    delphi_db.parent.mkdir(parents=True)
+    deliverable = project / ".kvasir" / "delphi" / "out.md"
+    deliverable.write_text("deliverable body\n", encoding="utf-8")
+    with sqlite3.connect(delphi_db) as conn:
+        conn.executescript(
+            "create table deliveries(workflow text, scope text, delivery_id text, data_json text);"
+            "create table handoff_events(sequence integer primary key autoincrement, workflow text, scope text, kind text, delivery_id text, data_json text);"
+        )
+        conn.execute(
+            "insert into deliveries values(?,?,?,?)",
+            ("idea_spark", "room_1", "art_1", json.dumps({"collected": False, "native_status": "ended", "file_path": str(deliverable)})),
+        )
+    delphi_stop = run_hook(stop_base)
+    assert delphi_stop["decision"] == "continue" and "art_1" in delphi_stop["reason"] and "collect" in delphi_stop["reason"]
+    assert run_hook(stop_base) == {}
+
+    with sqlite3.connect(delphi_db) as conn:
+        conn.execute(
+            "update deliveries set data_json=? where delivery_id='art_1'",
+            (json.dumps({"collected": True, "native_status": "ended", "file_path": str(deliverable)}),),
+        )
+    assert run_hook(stop_base) == {}

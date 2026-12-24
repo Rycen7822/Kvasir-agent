@@ -299,6 +299,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--skip-alphaxiv", action="store_true", help="Omit the alphaXiv MCP server from mcp_config.json.")
     parser.add_argument("--no-remote-mcp", action="store_true", help="Configure only the local core MCP server.")
+    parser.add_argument("--no-hooks", action="store_true", help="Do not install Antigravity lifecycle hooks (removes hooks.json if present).")
     parser.add_argument("--setup-docling", action="store_true", help="Also create/update the isolated Docling uv environment.")
     parser.add_argument("--docling-env", default=None, help="Target directory for the isolated Docling uv env (used with --setup-docling).")
     parser.add_argument("--dry-run", action="store_true", help="Print planned actions without writing files.")
@@ -356,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
         "plugin_install_name": plugin_dir.name,
         "mcp_servers": list(mcp_config["mcpServers"].keys()),
         "auth_headers_configured": auth_configured,
+        "hooks_installed": not args.no_hooks,
         "skills_scope": skills_scope,
         "skills_target_root": str(skills_target_root) if skills_target_root else None,
         "skills": installed_skills,
@@ -366,8 +368,21 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
 
-    for rel, mode in (("plugin.json", 0o644), ("bin/kvasir_mcp.py", 0o755), ("bin/cycle_store.py", 0o644)):
+    plugin_files: list[tuple[str, int]] = [
+        ("plugin.json", 0o644),
+        ("bin/kvasir_mcp.py", 0o755),
+        ("bin/cycle_store.py", 0o644),
+        ("bin/kvasir_hook.py", 0o755),
+    ]
+    for rel, mode in (("bin/cycle_workflow.wf", 0o644), ("bin/cycle_workflow.py", 0o644)):
+        if (PLUGIN_SRC / rel).is_file():
+            plugin_files.append((rel, mode))
+    if not args.no_hooks:
+        plugin_files.append(("hooks.json", 0o644))
+    for rel, mode in plugin_files:
         _atomic_write(plugin_dir / rel, (PLUGIN_SRC / rel).read_text(encoding="utf-8"), mode)
+    if args.no_hooks:
+        (plugin_dir / "hooks.json").unlink(missing_ok=True)
     _atomic_write(mcp_config_path, json.dumps(mcp_config, indent=2, ensure_ascii=False) + "\n", 0o600)
 
     if skills_target_root is not None:
@@ -394,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"Installed Kvasir-agent Antigravity plugin at: {plugin_dir}")
     print(f"  MCP servers: {', '.join(summary['mcp_servers'])}")
+    print(f"  Lifecycle hooks: {'enabled (hooks.json)' if summary['hooks_installed'] else 'disabled (--no-hooks)'}")
     print(f"  Core tools verified ({len(summary['tools'])}): {', '.join(summary['tools'])}")
     if skills_target_root is not None:
         print(f"Installed {len(installed_skills)} AGY skills ({skills_scope}) at: {skills_target_root}")
