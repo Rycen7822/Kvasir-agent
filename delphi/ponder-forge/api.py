@@ -7,7 +7,7 @@ import sqlite3
 import uuid
 
 from delphi.api import check_fields, next_call, templates, text, worker_delivery, write_json
-from .claims import UPDATE_OPS, dispatch_update, evaluate_claim_trust
+from .claims import UPDATE_OPS, _is_verifier_role, dispatch_update, evaluate_claim_trust, parse_verifier_report
 from .delegation import prepare_delegations, record_dispatch, report_content
 from .planner import plan_run
 from .profiles import select_profile
@@ -197,6 +197,16 @@ def _status(args: dict) -> dict:
             "final_file_path": str(store.run_dir(args["run_id"]) / "final.md") if run.get("final_report_md") else None}
 
 
+def _verify_claim_map(project: str, claim_map_path: str | None) -> dict:
+    project_root = Path(project).resolve()
+    if not (project_root / "Kvasir-agent" / "research.yaml").is_file():
+        return {"checked": False, "reason": "kvasir_not_initialized"}
+    if not claim_map_path:
+        return {"checked": False, "reason": "claim_map_missing"}
+    from kvasir_agent.services.evidence import EvidenceService
+    return EvidenceService(str(project_root)).verify_claim_map_file(claim_map_path)
+
+
 def _collect(args: dict, payload: dict) -> dict:
     check_fields(payload, {"status", "title", "confidence", "evidence_kind", "outcome", "origins"})
     store = _store()
@@ -221,7 +231,14 @@ def _collect(args: dict, payload: dict) -> dict:
     path = store.state_dir / "reports" / (result["report_id"] + ".md")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
-    return {"ok": True, **result, "file_path": str(path), "next_call": next_call(args, "status")}
+    out = {"ok": True, **result, "file_path": str(path), "next_call": next_call(args, "status")}
+    task = store.get_task(args["task_id"])
+    role = task["role"] if task else ""
+    if _is_verifier_role(role):
+        lower = role.lower()
+        vmode = "check_report" if "report_checker" in lower else "local" if "local_verifier" in lower else "final"
+        out["parsed_verdict_suggestion"] = parse_verifier_report(content, mode=vmode)
+    return out
 
 
 def dispatch(args: dict, payload: dict, identities: dict) -> dict:
@@ -238,8 +255,16 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         policy.parent.mkdir(parents=True, exist_ok=True)
         policy.write_text(coordinator_prompt(run, tool_project=args["project"]), encoding="utf-8")
         paths = _contracts(run["run_id"])
-        return {"run_id": run["run_id"], "status": run["status"], "effort": team_effort(run), "profile": run["profile"],
+        effort = team_effort(run)
+        return {"run_id": run["run_id"], "status": run["status"], "effort": effort, "profile": run["profile"],
                 "instruction_path": str(policy), "input_templates": paths,
+                "workflow_script_path": str(Path(__file__).resolve().with_name("ponder_workflow.wf")),
+                "workflow_args": {
+                    "kvasir_root": str(Path(__file__).resolve().parents[2]),
+                    "project": str(Path(args["project"]).resolve()),
+                    "run_id": run["run_id"],
+                    "effort": effort,
+                },
                 "instruction": "Read the complete controller policy once, then edit the plan template and use next_call.",
                 "next_call": next_call(bound, "plan", input_path=paths["plan"])}
     if action == "status":
@@ -278,5 +303,9 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
             editorial_gaps=payload.get("editorial_gaps"),
             embedded_receipts=payload.get("embedded_receipts"),
         )
-        return {key: value for key, value in result.items() if key != "final_report_md"}
+        claim_map_path = result.get("claim_map_path") or (result.get("artifact_paths") or {}).get("claim-map.json")
+        return {
+            **{key: value for key, value in result.items() if key != "final_report_md"},
+            "claim_map_verification": _verify_claim_map(args["project"], claim_map_path),
+        }
     raise ValueError("unsupported Ponder action")

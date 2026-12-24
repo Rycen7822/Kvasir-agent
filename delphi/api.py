@@ -12,8 +12,22 @@ import sys
 import uuid
 
 
+_MAX_INLINE_INPUT_BYTES = 256 * 1024
+
+
 def read_input(args: dict) -> dict:
-    if not args.get("input_path"):
+    has_inline = "input" in args
+    has_path = bool(args.get("input_path"))
+    if has_inline and has_path:
+        raise ValueError("input and input_path are mutually exclusive")
+    if has_inline:
+        value = args["input"]
+        if not isinstance(value, dict):
+            raise ValueError("input must be a JSON object")
+        if len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")) > _MAX_INLINE_INPUT_BYTES:
+            raise ValueError("inline input exceeds 256 KiB; use input_path")
+        return value
+    if not has_path:
         return {}
     value = json.loads(Path(args["input_path"]).expanduser().read_text(encoding="utf-8"))
     if not isinstance(value, dict):
@@ -80,7 +94,9 @@ def allocated(args: dict, payload: dict, execute) -> dict:
     directory.mkdir(parents=True, exist_ok=True)
     scope = args.get("room_id", args.get("run_id", ""))
     key = (args["workflow"], args["action"], scope, args["request_id"])
-    signature = json.dumps({"arguments": args, "input": payload}, sort_keys=True, ensure_ascii=False)
+    normalized_args = {k: v for k, v in args.items() if k not in {"input_path", "input"}}
+    signature = json.dumps({"arguments": normalized_args, "input": payload}, sort_keys=True, ensure_ascii=False)
+    legacy_signature = json.dumps({"arguments": args, "input": payload}, sort_keys=True, ensure_ascii=False)
     with (directory / "allocations.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with sqlite3.connect(directory / "allocations.sqlite3") as conn:
@@ -91,7 +107,7 @@ def allocated(args: dict, payload: dict, execute) -> dict:
             row = conn.execute("select input_json, identities_json, result_json from allocations "
                                "where workflow=? and action=? and scope=? and request_id=?", key).fetchone()
             if row:
-                if row[0] != signature:
+                if row[0] not in {signature, legacy_signature}:
                     raise ValueError("request_id already belongs to a different allocation input; use a new request_id")
                 identities = json.loads(row[1])
                 if row[2]:

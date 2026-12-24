@@ -433,3 +433,66 @@ def test_gestalt_parent_collection_preserves_partial_batch_and_distinct_authors(
     final.write_text("# One assembled final result\n")
     finished = call("finish", file_path=str(final))
     assert finished["ok"] and Path(finished["file_path"]).read_text() == final.read_text()
+
+
+def test_delphi_inline_input_mutual_exclusion_size_cap_and_cross_idempotency(tmp_path):
+    for workflow in ("idea_spark", "ponder_forge"):
+        project = tmp_path / workflow
+        project.mkdir()
+        base = {"project": str(project), "workflow": workflow}
+        open_payload = {"title": "Inline test"} if workflow == "idea_spark" else {"constraints": "Inline test"}
+        opened = call_tool("ka_delphi", {**base, "action": "open", "goal": "Inline input check", "request_id": "open-1", "input": open_payload})
+        assert opened["ok"], opened
+        expected_wf = "ideaspark_workflow.wf" if workflow == "idea_spark" else "ponder_workflow.wf"
+        assert opened["workflow_script_path"].endswith(expected_wf)
+        assert opened["workflow_args"]["project"] == str(project.resolve())
+        identity = {key: opened[key] for key in ("room_id", "run_id") if key in opened}
+
+        payload = ({"task": "Check inline", "title": "Inline report", "artifact_type": "MetaReview"}
+                   if workflow == "idea_spark" else {"tasks": [{"agent": "r1", "prompt": "Check inline"}]})
+        prep_args = {**base, **identity, "action": "prepare", "request_id": "prep-inline"}
+        if workflow == "idea_spark":
+            prep_args["agent_id"] = "r1"
+
+        first = call_tool("ka_delphi", {**prep_args, "input": payload})
+        assert first["ok"], first
+        brief = project / "brief.json"
+        brief.write_text(json.dumps(payload), encoding="utf-8")
+        replay_via_path = call_tool("ka_delphi", {**prep_args, "input_path": str(brief)})
+        assert replay_via_path["ok"] and replay_via_path["idempotent"]
+        if workflow == "idea_spark":
+            assert replay_via_path["file_path"] == first["file_path"]
+        else:
+            assert replay_via_path["assignments"][0]["file_path"] == first["assignments"][0]["file_path"]
+
+        mutated = ({"task": "Different", "title": "Inline report", "artifact_type": "MetaReview"}
+                   if workflow == "idea_spark" else {"tasks": [{"agent": "r1", "prompt": "Different"}]})
+        assert not call_tool("ka_delphi", {**prep_args, "input": mutated})["ok"]
+
+        both = call_tool("ka_delphi", {**prep_args, "request_id": "prep-both", "input": payload, "input_path": str(brief)})
+        assert not both["ok"] and both["error_type"] == "invalid_arguments"
+
+        oversized = call_tool("ka_delphi", {**prep_args, "request_id": "prep-big", "input": {"blob": "x" * (260 * 1024)}})
+        assert not oversized["ok"] and oversized["error_type"] == "invalid_arguments"
+
+        if workflow == "ponder_forge":
+            bad_collect = call_tool("ka_delphi", {
+                **base, **identity, "action": "collect",
+                "receipt_paths": [first["assignments"][0]["receipt_path"]],
+                "input": {"status": "finished"},
+            })
+            assert not bad_collect["ok"] and bad_collect["error_type"] == "invalid_arguments"
+
+    gestalt_dir = tmp_path / "gestalt"
+    gestalt_dir.mkdir()
+    g_open = call_tool("ka_delphi", {
+        "project": str(gestalt_dir), "workflow": "gestalt_work", "action": "open",
+        "goal": "Inline gestalt", "request_id": "g-open", "input": {"worker_count": 2},
+    })
+    assert g_open["ok"], g_open
+    g_upd = call_tool("ka_delphi", {
+        "project": str(gestalt_dir), "workflow": "gestalt_work", "action": "update",
+        "run_id": g_open["run_id"], "request_id": "g-create",
+        "input": {"op": "create", "title": "Inline task"},
+    })
+    assert g_upd["ok"] and g_upd["task"]["title"] == "Inline task"

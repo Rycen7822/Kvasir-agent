@@ -39,21 +39,44 @@ _FIELDS = {
 }
 
 
+_MAX_INLINE_INPUT_BYTES = 256 * 1024
+
+
 def validate_arguments(args: dict) -> Path:
     workflow, action = args["workflow"], args["action"]
     if action not in _FIELDS[workflow]:
         raise ValueError(f"{workflow} supports: {', '.join(_FIELDS[workflow])}.")
     required, optional = _FIELDS[workflow][action]
-    missing = required - args.keys()
-    extra = args.keys() - required - optional - {"project", "workflow", "action"}
+    needs_input = "input_path" in required
+    accepts_input = needs_input or "input_path" in optional
+    effective_required = required - {"input_path"}
+    effective_optional = optional | ({"input_path", "input"} if accepts_input else set())
+    missing = effective_required - args.keys()
+    extra = args.keys() - effective_required - effective_optional - {"project", "workflow", "action"}
     if missing or extra:
         raise ValueError(f"Required: {', '.join(sorted(required))}. Unused: {', '.join(sorted(extra))}.")
+    if accepts_input:
+        has_path = "input_path" in args
+        has_inline = "input" in args
+        if has_path and has_inline:
+            raise ValueError("input and input_path are mutually exclusive.")
+        if needs_input and not (has_path or has_inline):
+            raise ValueError(f"Required: {', '.join(sorted(required))} (or input).")
+        if has_inline:
+            if not isinstance(args["input"], dict):
+                raise ValueError("input must be a JSON object.")
+            try:
+                encoded = json.dumps(args["input"], ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise ValueError("input must be a valid JSON object.") from exc
+            if len(encoded) > _MAX_INLINE_INPUT_BYTES:
+                raise ValueError("Inline input exceeds 256 KiB; use input_path.")
     if action == "collect" and workflow == "ponder_forge":
         batch = "receipt_paths" in args
-        if (batch and set(args) & {"task_id", "file_path", "input_path", "status"}) or (
+        if (batch and set(args) & {"task_id", "file_path", "input_path", "input", "status"}) or (
             not batch and not {"task_id", "file_path"}.issubset(args)
         ):
-            raise ValueError("Collect requires receipt_paths, or task_id + file_path with optional metadata input_path/status.")
+            raise ValueError("Collect requires receipt_paths, or task_id + file_path with optional metadata input/input_path/status.")
     project = Path(args["project"]).expanduser()
     if not project.is_absolute() or not project.is_dir():
         raise ValueError("project must be an existing absolute directory.")

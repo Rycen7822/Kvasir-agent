@@ -445,3 +445,113 @@ def test_original_idea_is_superseded_by_link_not_overwritten(temp_idea_spark_db)
     assert read_new["artifacts"][0]["outbound_links"] == [
         {"source_artifact_id": new["artifact_id"], "relation": "supersedes", "target_artifact_id": old["artifact_id"]}
     ]
+
+
+def test_idea_spark_prepare_auto_covered_sources_and_open_workflow_metadata(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from delphi.api import dispatch_call
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.setenv("DELPHI_HOME", str(tmp_path / "delphi_home"))
+
+    opened = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "open",
+        "mode": "breadth_exploration",
+        "goal": "Explore diverse directions",
+        "request_id": "open-breadth",
+    })
+    assert opened["ok"] is True
+    room_id = opened["room_id"]
+    assert opened["workflow_script_path"] == str(repo_root / "delphi" / "idea-spark" / "ideaspark_workflow.wf")
+    assert opened["workflow_args"] == {
+        "kvasir_root": str(repo_root),
+        "project": str(project.resolve()),
+        "room_id": room_id,
+        "mode": "breadth_exploration",
+    }
+
+    seed_prep = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": room_id,
+        "agent_id": "ideator-1",
+        "role": "Ideator",
+        "request_id": "prep-seed",
+        "input": {"task": "Seed idea", "title": "Seed Card", "artifact_type": "IdeaCard"},
+    })
+    assert seed_prep["ok"] is True
+    Path(seed_prep["file_path"]).write_text(
+        "# Seed Card\nPrior art: https://arxiv.org/abs/2612.24280v1 and https://example.org/prior-a.\n",
+        encoding="utf-8",
+    )
+    collected = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "collect",
+        "room_id": room_id,
+        "receipt_paths": [seed_prep["receipt_path"]],
+    })
+    assert collected["ok"] is True
+
+    auto_prep = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": room_id,
+        "agent_id": "ideator-2",
+        "role": "Ideator",
+        "request_id": "prep-auto",
+        "input": {"task": "Hunt blind spots", "title": "Card 2", "artifact_type": "IdeaCard"},
+    })
+    assert auto_prep["ok"] is True
+    covered_sources = {item["source"] for item in auto_prep.get("already_covered_sources", [])}
+    assert covered_sources == {"arxiv:2612.24280", "https://example.org/prior-a"}
+    assert "arxiv:2612.24280" in auto_prep["instructions"]
+
+    for idx, role in enumerate(("BreadthReviewer", "PortfolioWriter", "ProposalAuditor", "Gatekeeper")):
+        exempt = dispatch_call({
+            "project": str(project),
+            "workflow": "idea_spark",
+            "action": "prepare",
+            "room_id": room_id,
+            "agent_id": f"audit-{idx}",
+            "role": role,
+            "request_id": f"prep-exempt-{idx}",
+            "input": {"task": f"Run {role}", "title": role, "artifact_type": "MetaReview"},
+        })
+        assert exempt["ok"] is True
+        assert "already_covered_sources" not in exempt
+        assert "Already-Covered Sources" not in exempt["instructions"]
+
+    disabled = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": room_id,
+        "agent_id": "ideator-3",
+        "role": "Ideator",
+        "request_id": "prep-disabled",
+        "input": {"task": "No auto", "title": "Card 3", "artifact_type": "IdeaCard", "auto_covered_sources": False},
+    })
+    assert disabled["ok"] is True and "already_covered_sources" not in disabled
+
+    explicit_empty = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": room_id,
+        "agent_id": "ideator-4",
+        "role": "Ideator",
+        "request_id": "prep-empty",
+        "input": {"task": "Explicit empty", "title": "Card 4", "artifact_type": "IdeaCard", "already_covered_sources": []},
+    })
+    assert explicit_empty["ok"] is True and "already_covered_sources" not in explicit_empty

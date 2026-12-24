@@ -400,7 +400,8 @@ class EvidenceService:
             run_ids = [r for r in (claim.get("run_ids") or []) if isinstance(r, str) and r.strip()]
             record_ids = [r for r in (claim.get("record_ids") or []) if isinstance(r, str) and r.strip()]
             verdict_id = claim.get("verdict_id") if isinstance(claim.get("verdict_id"), str) and claim.get("verdict_id").strip() else None
-            if not (run_ids or record_ids or verdict_id):
+            verdict_ids = [v for v in (claim.get("confirmed_verdict_ids") or []) if isinstance(v, str) and v.strip()]
+            if not (run_ids or record_ids or verdict_id or verdict_ids):
                 issues.append(f"{cid}:bare_passed_label_without_evidence")
                 evidence.append({"claim_id": cid, "issues": ["bare_passed_label_without_evidence"]})
                 continue
@@ -428,6 +429,10 @@ class EvidenceService:
                 elif not item.get("verdict_id") and not item.get("sha256"):
                     issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
         return sorted(set(issues)), evidence
+
+    def verify_claim_map_file(self, claim_map_path):
+        issues, _ = self._check_claim_map(str(claim_map_path))
+        return {"checked": True, "ok": not issues, "issues": issues}
 
     def check(self, spec_path):
         self.ready()
