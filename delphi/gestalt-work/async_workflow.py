@@ -7,19 +7,18 @@ Main Agent for final code integration and `finish`.
 """
 from __future__ import annotations
 
-import asyncio
+from collections.abc import Callable
 import importlib.util
 import json
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any, Callable
+from typing import Any
 
 
 def _load_common() -> Any:
     key = "_gestalt_work_workflow_common"
-    cached = sys.modules.get(key)
-    if cached is not None:
+    if (cached := sys.modules.get(key)) is not None:
         return cached
     path = Path(__file__).resolve().with_name("_workflow_common.py")
     spec = importlib.util.spec_from_file_location(key, path)
@@ -36,35 +35,22 @@ def _load_common() -> Any:
 
 
 _common = _load_common()
+_base = _common._base
 
-ASYNC_WORKER_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "status": {"type": "string", "enum": ["completed", "partial", "blocked"]},
-        "file_path": {"type": "string"},
-        "summary": {"type": "string"},
-        "body": {"type": "string"},
-    },
-    "required": ["status", "file_path", "summary"],
-}
+ASYNC_WORKER_SCHEMA = _base.schema_obj(
+    {"status": _base.schema_enum(("completed", "partial", "blocked")), "file_path": _base.SCHEMA_STR, "summary": _base.SCHEMA_STR, "body": _base.SCHEMA_STR},
+    ("status", "file_path", "summary"),
+)
 
 
 class AsyncCliBridge(_common.BaseCliBridge):
     """Async subprocess client for `<kvasir_root>/delphi/cli.py gestalt-work`."""
 
     async def prepare_worker(self, agent_id: str, *, task: str | None = None) -> dict[str, Any]:
-        payload = {"task": task} if task else None
-        return await self.call("prepare", agent_id=agent_id, payload=payload)
+        return await self.call("prepare", agent_id=agent_id, payload={"task": task} if task else None)
 
     async def release_abandoned(self, owner_agent_id: str) -> dict[str, Any]:
-        return await self.call(
-            "update",
-            payload={
-                "op": "release_abandoned",
-                "agent_id": "parent",
-                "owner_agent_id": owner_agent_id,
-            },
-        )
+        return await self.call("update", payload={"op": "release_abandoned", "agent_id": "parent", "owner_agent_id": owner_agent_id})
 
     async def collect(self, receipt_paths: list[str]) -> dict[str, Any]:
         return await self.call("collect", receipt_paths=receipt_paths)
@@ -72,13 +58,8 @@ class AsyncCliBridge(_common.BaseCliBridge):
 
 def _worker_task_override(args: dict[str, Any], agent_id: str, index: int) -> str | None:
     raw = args.get("worker_tasks")
-    if isinstance(raw, dict):
-        val = raw.get(agent_id)
-        return val.strip() if isinstance(val, str) and val.strip() else None
-    if isinstance(raw, list) and 0 <= index < len(raw):
-        val = raw[index]
-        return val.strip() if isinstance(val, str) and val.strip() else None
-    return None
+    val = raw.get(agent_id) if isinstance(raw, dict) else (raw[index] if isinstance(raw, list) and 0 <= index < len(raw) else None)
+    return val.strip() if isinstance(val, str) and val.strip() else None
 
 
 def _build_worker_prompt(prep: dict[str, Any]) -> str:
@@ -94,29 +75,26 @@ def _build_worker_prompt(prep: dict[str, Any]) -> str:
 
 def _fallback_body(result: Any, agent_id: str) -> str:
     if isinstance(result, dict):
-        body = result.get("body")
-        if isinstance(body, str) and body.strip():
-            return body.rstrip() + "\n"
-        summary = result.get("summary")
-        if isinstance(summary, str) and summary.strip():
-            return f"# {agent_id} Contribution (Recovered from Final Reply)\n\n{summary.strip()}\n"
+        if isinstance(result.get("body"), str) and result["body"].strip():
+            return result["body"].rstrip() + "\n"
+        if isinstance(result.get("summary"), str) and result["summary"].strip():
+            return f"# {agent_id} Contribution (Recovered from Final Reply)\n\n{result['summary'].strip()}\n"
         return f"# {agent_id} Contribution (Recovered)\n\n```json\n{json.dumps(result, indent=2, ensure_ascii=False)}\n```\n"
     text = str(result or "").strip()
-    if text:
-        return text + "\n"
-    return f"# {agent_id} Contribution (Recovered)\n\nWorker finished without a written file or text body.\n"
+    return f"{text}\n" if text else f"# {agent_id} Contribution (Recovered)\n\nWorker finished without a written file or text body.\n"
 
 
-def _has_nonempty_file(path_str: str | None) -> bool:
-    if not path_str:
-        return False
-    path = Path(path_str)
-    if not path.is_file():
-        return False
-    try:
-        return bool(path.read_text(encoding="utf-8", errors="replace").strip())
-    except OSError:
-        return False
+def _worker_record(agent_id: str, status: str, src: dict[str, Any], *, fallback_written: bool = False, summary: str = "", **extra: Any) -> dict[str, Any]:
+    return {
+        "agent_id": agent_id,
+        "status": status,
+        "file_path": str(src.get("file_path") or ""),
+        "receipt_path": str(src.get("receipt_path") or ""),
+        "workspace": str(src.get("workspace") or ""),
+        "fallback_written": fallback_written,
+        "summary": summary,
+        **extra,
+    }
 
 
 async def run_async_workflow(
@@ -133,12 +111,7 @@ async def run_async_workflow(
 
     with tempfile.TemporaryDirectory(prefix=f"gestalt_async_{run_id}_") as tmp_str:
         bridge = AsyncCliBridge(
-            kvasir_root=kvasir_root,
-            project=project,
-            run_id=run_id,
-            state_dir=state_dir,
-            tmp_dir=Path(tmp_str),
-            python_bin=python_bin,
+            kvasir_root=kvasir_root, project=project, run_id=run_id, state_dir=state_dir, tmp_dir=Path(tmp_str), python_bin=python_bin
         )
 
         phase("Prepare")
@@ -150,31 +123,16 @@ async def run_async_workflow(
         if initial.get("status") != "active":
             raise RuntimeError(f"Run {run_id} is not active (status={initial.get('status')!r})")
 
-        worker_count = int(initial.get("worker_count") or 2)
-        existing_by_id = {
-            str(w.get("agent_id")): w for w in (initial.get("workers") or []) if isinstance(w, dict) and w.get("agent_id")
-        }
-
+        existing_by_id = {str(w["agent_id"]): w for w in (initial.get("workers") or []) if isinstance(w, dict) and w.get("agent_id")}
         prepared: list[dict[str, Any]] = []
         prior_records: list[dict[str, Any]] = []
-        for idx in range(worker_count):
+        for idx in range(int(initial.get("worker_count") or 2)):
             agent_id = f"worker-{idx + 1}"
             existing = existing_by_id.get(agent_id)
             if existing and existing.get("status") in {"ended", "failed", "cancelled", "not_started"}:
-                prior_records.append(
-                    {
-                        "agent_id": agent_id,
-                        "status": str(existing["status"]),
-                        "file_path": str(existing.get("file_path") or ""),
-                        "receipt_path": str(existing.get("receipt_path") or ""),
-                        "workspace": str(existing.get("workspace") or ""),
-                        "fallback_written": False,
-                        "summary": "Previously terminated before workflow run.",
-                    }
-                )
+                prior_records.append(_worker_record(agent_id, str(existing["status"]), existing, summary="Previously terminated before workflow run."))
                 continue
-            task_override = _worker_task_override(args, agent_id, idx)
-            prep = await bridge.prepare_worker(agent_id, task=task_override)
+            prep = await bridge.prepare_worker(agent_id, task=_worker_task_override(args, agent_id, idx))
             if not prep.get("ok"):
                 raise RuntimeError(f"prepare({agent_id}) failed: {prep.get('error')}")
             prepared.append(prep)
@@ -182,140 +140,71 @@ async def run_async_workflow(
         log(f"Prepared {len(prepared)} async_collaboration worker(s) for {run_id} (skipped {len(prior_records)} terminal)")
 
         async def _run_worker(prep: dict[str, Any]) -> dict[str, Any]:
-            agent_id = str(prep["agent_id"])
-            file_path = str(prep["file_path"])
-            receipt_path = str(prep["receipt_path"])
-            workspace = str(prep.get("workspace") or "")
-            host_agent_id = f"wf:{conversation_id}:{step_index}:{agent_id}"[:1024]
-
-            rec = await bridge.record(agent_id, "started", host_agent_id=host_agent_id)
+            agent_id, file_path = str(prep["agent_id"]), str(prep["file_path"])
+            rec = await bridge.record(agent_id, "started", host_agent_id=f"wf:{conversation_id}:{step_index}:{agent_id}"[:1024])
             if not rec.get("ok"):
                 await bridge.record(agent_id, "not_started")
-                return {
-                    "agent_id": agent_id,
-                    "status": "not_started",
-                    "file_path": file_path,
-                    "receipt_path": receipt_path,
-                    "workspace": workspace,
-                    "fallback_written": False,
-                    "summary": "",
-                    "error": str(rec.get("error") or "record(started) failed")[:300],
-                }
+                return _worker_record(agent_id, "not_started", prep, error=str(rec.get("error") or "record(started) failed")[:300])
 
             fallback_written = False
             try:
-                handle = agent(
-                    prompt=_build_worker_prompt(prep),
-                    schema=ASYNC_WORKER_SCHEMA,
-                    role=f"Gestalt {agent_id}",
-                    type_name="self",
-                    workspace="inherit",
-                    model=model,
+                worker_out = await _base.await_agent_handle(
+                    agent(prompt=_build_worker_prompt(prep), schema=ASYNC_WORKER_SCHEMA, role=f"Gestalt {agent_id}", type_name="self", workspace="inherit", model=model)
                 )
-                worker_out = await _common.await_agent_handle(handle)
-                if not _has_nonempty_file(file_path):
-                    _common.atomic_write_text(Path(file_path), _fallback_body(worker_out, agent_id))
+                if _base.ensure_delivery_file(file_path, worker_out, fallback_text=_fallback_body(worker_out, agent_id)):
                     fallback_written = True
                     log(f"[{agent_id}] wrote write-failure fallback deliverable to {file_path}")
                 await bridge.record(agent_id, "ended")
                 await bridge.release_abandoned(agent_id)
-                summary_text = (
-                    str(worker_out.get("summary") or "").strip()
-                    if isinstance(worker_out, dict)
-                    else str(worker_out or "").strip()[:300]
+                is_dict = isinstance(worker_out, dict)
+                return _worker_record(
+                    agent_id,
+                    "ended",
+                    prep,
+                    fallback_written=fallback_written,
+                    summary=str(worker_out.get("summary") or "").strip() if is_dict else str(worker_out or "").strip()[:300],
+                    worker_status=str(worker_out.get("status") or "completed") if is_dict else "completed",
                 )
-                return {
-                    "agent_id": agent_id,
-                    "status": "ended",
-                    "worker_status": str(worker_out.get("status") or "completed") if isinstance(worker_out, dict) else "completed",
-                    "file_path": file_path,
-                    "receipt_path": receipt_path,
-                    "workspace": workspace,
-                    "fallback_written": fallback_written,
-                    "summary": summary_text,
-                }
             except Exception as exc:
                 await bridge.record(agent_id, "failed")
                 await bridge.release_abandoned(agent_id)
                 log(f"[{agent_id}] failed: {exc}")
-                return {
-                    "agent_id": agent_id,
-                    "status": "failed",
-                    "file_path": file_path,
-                    "receipt_path": receipt_path,
-                    "workspace": workspace,
-                    "fallback_written": fallback_written,
-                    "summary": "",
-                    "error": str(exc)[:300],
-                }
+                return _worker_record(agent_id, "failed", prep, fallback_written=fallback_written, error=str(exc)[:300])
 
         phase("Collaborate")
-        ran_records: list[dict[str, Any]] = []
-        if prepared:
-            if parallel is not None:
-                ran_records = list(await parallel(prepared, _run_worker))
-            else:
-                ran_records = list(await asyncio.gather(*(_run_worker(item) for item in prepared)))
-
-        worker_records = prior_records + ran_records
+        worker_records = prior_records + await _base.run_parallel(parallel, prepared, _run_worker)
 
         phase("Collect")
-        refreshed = await bridge.status()
-        refreshed = await _common.cleanup_unfinished_workers(bridge, refreshed, release_abandoned=True)
-
+        refreshed = await _common.cleanup_unfinished_workers(bridge, await bridge.status(), release_abandoned=True)
         receipt_paths = [
             rec["receipt_path"]
             for rec in worker_records
-            if rec["status"] in {"ended", "failed", "cancelled"}
-            and rec.get("receipt_path")
-            and _has_nonempty_file(rec.get("file_path"))
+            if rec["status"] in {"ended", "failed", "cancelled"} and rec.get("receipt_path") and _base.has_nonempty_file(rec.get("file_path"))
         ]
-        if receipt_paths:
-            collection = await bridge.collect(receipt_paths)
-        else:
-            collection = {"ok": True, "success": True, "deliveries": []}
+        collection = await bridge.collect(receipt_paths) if receipt_paths else {"ok": True, "success": True, "deliveries": []}
+        post_status = st if (st := await bridge.status()).get("ok") else refreshed
 
-        post_status = await bridge.status()
-        if not post_status.get("ok"):
-            post_status = refreshed
-
-        deliveries_by_agent = {
-            str(item.get("agent_id")): item
-            for item in (collection.get("deliveries") or [])
-            if isinstance(item, dict) and item.get("agent_id")
-        }
-        deliverables = []
-        for rec in worker_records:
-            delivery = deliveries_by_agent.get(rec["agent_id"])
-            if delivery and delivery.get("success"):
-                deliverables.append(
-                    {
-                        "agent_id": rec["agent_id"],
-                        "publication_id": delivery.get("publication_id"),
-                        "file_path": rec["file_path"],
-                        "receipt_path": rec["receipt_path"],
-                        "workspace": rec["workspace"],
-                        "fallback_written": rec["fallback_written"],
-                        "summary": rec["summary"],
-                    }
-                )
+        deliveries_by_agent = {str(d["agent_id"]): d for d in (collection.get("deliveries") or []) if isinstance(d, dict) and d.get("agent_id")}
+        deliverables = [
+            {
+                "agent_id": rec["agent_id"],
+                "publication_id": d.get("publication_id"),
+                "file_path": rec["file_path"],
+                "receipt_path": rec["receipt_path"],
+                "workspace": rec["workspace"],
+                "fallback_written": rec["fallback_written"],
+                "summary": rec["summary"],
+            }
+            for rec in worker_records
+            if (d := deliveries_by_agent.get(rec["agent_id"])) and d.get("success")
+        ]
 
         tasks = [t for t in (post_status.get("tasks") or []) if isinstance(t, dict)]
-        completed_tasks = [
-            {"task_id": t.get("task_id"), "title": t.get("title"), "owner": t.get("owner")}
-            for t in tasks
-            if t.get("state") == "completed"
-        ]
-        open_tasks = [
-            {"task_id": t.get("task_id"), "title": t.get("title"), "state": t.get("state"), "owner": t.get("owner")}
-            for t in tasks
-            if t.get("state") != "completed"
-        ]
+        completed_tasks = [{k: t.get(k) for k in ("task_id", "title", "owner")} for t in tasks if t.get("state") == "completed"]
+        open_tasks = [{k: t.get(k) for k in ("task_id", "title", "state", "owner")} for t in tasks if t.get("state") != "completed"]
 
         handoff: dict[str, Any] = {
-            "ok": bool(collection.get("ok", True))
-            and bool(collection.get("success", True))
-            and all(rec["status"] == "ended" for rec in worker_records),
+            "ok": bool(collection.get("ok", True)) and bool(collection.get("success", True)) and all(r["status"] == "ended" for r in worker_records),
             "mode": "async_collaboration",
             "run_id": run_id,
             "project": str(project),
