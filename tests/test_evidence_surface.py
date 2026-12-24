@@ -1,6 +1,7 @@
 """Public protocol, packaging and manual-only entrypoint regression checks."""
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +29,11 @@ def test_active_skills_and_manual_is_outside_discovery():
         assert forbidden not in surface
     assert '"manual" = "manual"' in (ROOT / "pyproject.toml").read_text()
     assert all(len(path.read_text()) < 4500 for path in active)
+    for path in active:
+        for target in re.findall(r"\]\(([^)]+)\)", path.read_text()):
+            if not target.startswith(("http://", "https://", "file://", "customization://", "#")):
+                resolved = (path.parent / target).resolve()
+                assert resolved.is_file() and resolved.is_relative_to(ROOT), f"Broken skill link {target} in {path}"
 
 
 def test_versioned_file_schemas_and_examples_match():

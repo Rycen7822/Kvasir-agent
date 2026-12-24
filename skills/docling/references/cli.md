@@ -1,5 +1,15 @@
 # Docling CLI reference
 
+## Isolated uv-env shortcuts (Kvasir)
+
+```bash
+DOCLING="uv run --project $DOCLING_ENV docling"
+$DOCLING paper.pdf --to md --no-ocr --image-export-mode placeholder --page-range 1-3 --output .work/docling/out/
+$DOCLING paper.pdf --to md --to json --no-ocr --image-export-mode referenced --table-mode accurate --enrich-formula --output .work/docling/out/
+$DOCLING https://arxiv.org/pdf/2408.09869 --to md --no-ocr --image-export-mode placeholder --output .work/docling/out/
+$DOCLING scanned.pdf --pipeline vlm --page-range 1-4 --output .work/docling/out/
+```
+
 For Granite, Parakeet, and Nemotron ASR, select `--asr-model granite_speech_5_0_2b`
 (or another speech preset). Install `docling-slim[models-asr-inline]` for all engines,
 `docling-slim[feat-asr-transformers]` for Transformers, or

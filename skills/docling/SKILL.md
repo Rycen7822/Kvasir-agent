@@ -44,18 +44,15 @@ uv run --project "$DOCLING_ENV" python <SKILL_DIR>/scripts/read_paper.py <src> [
 | `--pipeline standard\|vlm\|native` / `--vlm-model` | `standard` | VLM or raw Native pipeline |
 | `--json` / `--device auto\|cpu\|cuda` | off / `auto` | Save `paper.json` / VRAM-aware GPU w/ CPU fallback |
 
-## 3. Direct `docling` CLI (Non-PDF / Custom Export)
-
-```bash
-DOCLING="uv run --project $DOCLING_ENV docling"
-$DOCLING paper.pdf --to md --no-ocr --image-export-mode placeholder --page-range 1-3 --output .work/docling/out/
-$DOCLING paper.pdf --to md --to json --no-ocr --image-export-mode referenced --table-mode accurate --enrich-formula --output .work/docling/out/
-$DOCLING https://arxiv.org/pdf/2408.09869 --to md --no-ocr --image-export-mode placeholder --output .work/docling/out/
-$DOCLING scanned.pdf --pipeline vlm --page-range 1-4 --output .work/docling/out/
-```
+## 3. Batch PDFs & Direct `docling` CLI
+- **Batch PDFs** *(sequential parse, `--device auto` 10 GiB VRAM guard, opt `--index-out`)*:
+  ```bash
+  uv run --project "$DOCLING_ENV" python <SKILL_DIR>/scripts/batch_read_papers.py <paths...> --out-root .work/docling/<Topic> --skip-existing --device auto
+  ```
+- **Non-PDFs / custom export**: run `uv run --project "$DOCLING_ENV" docling ...` (`--device cpu` if VRAM busy); flags & examples in [cli.md](references/cli.md).
 
 ## 4. References & Troubleshooting
 
-Load on demand: [read_paper.py](scripts/read_paper.py) · [setup_env.sh](scripts/setup_env.sh) · [cli.md](references/cli.md) · [python-sdk.md](references/python-sdk.md) · [extraction.md](references/extraction.md) · [rag.md](references/rag.md) · [service-client.md](references/service-client.md) · [slim-packaging.md](references/slim-packaging.md).
+Load on demand: [read_paper.py](scripts/read_paper.py) · [batch_read_papers.py](scripts/batch_read_papers.py) · [setup_env.sh](scripts/setup_env.sh) · [cli.md](references/cli.md) · [python-sdk.md](references/python-sdk.md) · [extraction.md](references/extraction.md) · [rag.md](references/rag.md) · [service-client.md](references/service-client.md) · [slim-packaging.md](references/slim-packaging.md).
 
 - **Report**: `status`, `device_used`, `page_count`. **Garbled/`U+FFFD`**: retry `--ocr`, `--replace-broken-text-layer`, or `--pipeline vlm`. **GPU**: `--device auto` checks `nvidia-smi` first (switches to CPU if free VRAM <10 GiB or ≥70% used, skipping CUDA init; `--min-free-vram-gb`/`--max-vram-ratio` override); direct `docling` CLI: pass `--device cpu` when VRAM busy.
