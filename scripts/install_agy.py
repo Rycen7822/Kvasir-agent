@@ -170,16 +170,28 @@ def _agy_binding_block(skill_name: str, source_root: Path, target_skill_dir: Pat
             "If `ka_research_status` reports `not_initialized` and the user explicitly asks to initialize research "
             f"state, run `bash {source_root}/scripts/init_project.sh /absolute/project/path`."
         )
-    extra = (
-        ' Launch `async_collaboration` workers via `TypeName="self"` or `define_subagent` with '
-        "`EnableWriteTools=true` and `EnableMCPTools=true`, passing the supplied `cli_command`. "
-        'For `mode="hard"` and `mode="relay_climb"`, launch `run_workflow(ScriptPath=opened["workflow_script_path"], '
-        'Args=opened["workflow_args"], WaitMsBeforeAsync=0)` strictly from the top-level host conversation '
-        "(never from a swarm worker) so the main chat stays free for `status`/`git-status`/`relay-status` "
-        "checks, `directive`, and `set_phase`."
-        if skill_name == "delphi-gestalt-work"
-        else ""
-    )
+    extra_by_skill = {
+        "delphi-idea-spark": (
+            ' For hands-off top-level automation, launch `run_workflow(ScriptPath=opened["workflow_script_path"], '
+            'Args=opened["workflow_args"], WaitMsBeforeAsync=0)` strictly from the top-level host conversation '
+            "(never from a swarm worker; pass optional `model_tiers`/`seeds`/`stage` in `Args`)."
+        ),
+        "delphi-ponder-forge": (
+            ' For hands-off top-level automation, launch `run_workflow(ScriptPath=opened["workflow_script_path"], '
+            'Args=opened["workflow_args"], WaitMsBeforeAsync=0)` strictly from the top-level host conversation '
+            "(never from a swarm worker; pass optional `model_tiers`/`max_waves`/`max_verify_rounds` in `Args`)."
+        ),
+        "delphi-gestalt-work": (
+            ' For hands-off top-level automation (`async_collaboration`, `hard`, or `relay_climb`), launch '
+            '`run_workflow(ScriptPath=opened["workflow_script_path"], Args=opened["workflow_args"], WaitMsBeforeAsync=0)` '
+            "strictly from the top-level host conversation (never from a swarm worker) so the main chat stays free "
+            "for `status`/`git-status`/`relay-status` checks, `directive`, and `set_phase` (`async_collaboration` "
+            "returns collected deliverables for Main Agent integration & `finish`; manual `async_collaboration` "
+            'workers use `TypeName="self"` or `define_subagent` with `EnableWriteTools=true`, `EnableMCPTools=true`, '
+            "and the supplied `cli_command`)."
+        ),
+    }
+    extra = extra_by_skill.get(skill_name, "")
     return (
         '> **Antigravity (AGY) Host Binding**: Invoke `[DELPHI]` (`ka_delphi`) via '
         '`call_mcp_tool(ServerName="kvasir-agent_core", ToolName="ka_delphi", Arguments=...)`. '
@@ -372,11 +384,10 @@ def main(argv: list[str] | None = None) -> int:
         ("plugin.json", 0o644),
         ("bin/kvasir_mcp.py", 0o755),
         ("bin/cycle_store.py", 0o644),
+        ("bin/cycle_workflow.wf", 0o644),
+        ("bin/cycle_workflow.py", 0o644),
         ("bin/kvasir_hook.py", 0o755),
     ]
-    for rel, mode in (("bin/cycle_workflow.wf", 0o644), ("bin/cycle_workflow.py", 0o644)):
-        if (PLUGIN_SRC / rel).is_file():
-            plugin_files.append((rel, mode))
     if not args.no_hooks:
         plugin_files.append(("hooks.json", 0o644))
     for rel, mode in plugin_files:

@@ -31,12 +31,12 @@
 
 与强绑定自定义 harness 或需要策略训练的研究框架不同，**Kvasir-agent** 让宿主（**Pi** 或 **Antigravity**）保留完整的交互体验、模型选择、文件权限与原生子智能体调度，由共享 Python 引擎提供严谨的研究、实验与多智能体治理能力：
 
-- **有界研究循环（`research-cycle`）**：显式启动的 Actor–Critic–Executor 迭代实验循环，支持受保护原范围 `incumbent` 与 `diagnostic_lead` 分离、跨轮自动重建 `ledger.md`、只读 Git 变更摘要、防问题越改越小护栏（按需冻结目标契约、pivot/supplement 上限、跨循环负结果召回）、确定性 `meta_review_notice` 告警，以及停滞/探索坍塌时可选的 `clean_reset` + 纯数值 `stretch_target` 洁净代码重置。
-- **Delphi 多智能体协作工作流（`ka_delphi`）**：基于文件交付与宿主原生子智能体的三大协作工作流：
+- **有界研究循环（`research-cycle`）**：显式启动的 Actor–Critic–Executor 迭代实验循环，支持受保护原范围 `incumbent` 与 `diagnostic_lead` 分离、跨轮自动重建 `ledger.md`、只读 Git 变更摘要、防问题越改越小护栏（按需冻结目标契约、pivot/supplement 上限、跨循环负结果召回）、确定性 `meta_review_notice` 告警、停滞/探索坍塌时可选的 `clean_reset` + 纯数值 `stretch_target` 洁净代码重置，以及 AGY 顶层一键 `run_workflow` 全自动闭环（`cycle_workflow.{wf,py}`，与 Pi 原生循环对齐）。
+- **Delphi 多智能体协作工作流（`ka_delphi`）**：基于文件交付与宿主原生子智能体的三大协作工作流（支持内联 `input` JSON 或 `input_path`，并在 AGY 顶层会话全面提供纯 stdlib `run_workflow` 全自动编排）：
   - **Idea-Spark**：采用 **Stage-1/Stage-2 解耦、反过度工程化/反硬凑数学堆叠** 与 **按认知角色分层推理**（`Reader`/`PortfolioWriter` 用 `low`–`medium`，Track B 盲抽发散用 `medium` + Track A 减法谱系/速筛用 `high`，Stage-2 深挖蓝图与终审门控用 `xhigh`）并附带非阻断式 `IdeaCard` 膨胀遥测：支持 `breadth_exploration`（低锚定双轨发散生成 ≤500 词无公式 `IdeaCard`、去光环单轮速筛 + 交换一致 `A↔B` 淘汰后 50%、精简 3 层 `IdeaPortfolio`）、`deep_exploration`（分代方法谱系树 `GapFinder` → 锁定单核机制 → 4 支柱反膨胀审计的固定机制 `ResearchProposal`）与 `open_discussion`（红队评审、非膨胀反驳与 `GateDecision`）；严格纯 ideation，不编造实验数据。
   - **Ponder-Forge**：面向数学、系统设计、复杂分析与编码难题，提供任务分解、独立取证、对抗评审/反证（默认 `effort="max"`，可选 `"high"`）、冲突仲裁与 `final_verifier` 终审复推。
   - **Gestalt-Work**：提供三种显式协作/优化模式 —— `mode="async_collaboration"` *(默认，`worker_count=2` 或 `4`)* 用于轻量/中等规模并行复现与耦合构建（父节点总装）；**`mode="hard"`** *(默认 `4` 槽、`2..8` 槽、无 LLM Parent 的多代自组织接力)*，内置确定性证据门禁、跨边界 `SUGGESTION`/`resolve_suggestion`、`BLOCKED` 与 `FAIL` 分离、主会话实时 `directive`/`set_phase` 纠偏与顺路 `alerts`、本地受锁 `integration.git` fast-forward 滚动合并、并发双门高原裁判（Two-Gate Plateau Referee）与每代独立临时主目录/OAuth 隔离；以及 **`mode="relay_climb"`** *(`1..8` 槽、无 LLM Parent、零群聊洁净代码接力集群)*，面向标量数值优化与 autoresearch 爬坡，提供宿主隔离 `relay-eval` 与局内即时晋升、字节级 `exact_keep_digest` 与只读 `relay/base/` 完整性保护、多档纯数值拉伸目标、Top-M 结构多样性池、Nelson 渐缩（Tapering）、带代码 Diff 的双门高原重置，以及实验性零旋钮 `swarm_mode="selective"`（耦合 `t=0` 槽位章程 + 只读 `migrant_ref/` 双代码融合，待 `ON-MVE` 实证转正；AGY 顶层主会话通过 `run_workflow(..., WaitMsBeforeAsync=0)` 全自动托管，Pi 端通过 `subagent-pi` + CLI 共享引擎）。
-- **托管实验与证据安全（`ka_experiment`、`ka_evidence`、`ka_research_status`）**：持久化的运行身份、环境/配置/种子/指标/产物追踪、可选 RunSpec v2 `clean_overlay` 洁净覆层验证（一次性洁净目录 + 独立 `TMPDIR`，详细回执输出 `clean_overlay_verified`）、超时与进程树清理、外部结果 `external_unverified` 溯源导入，严格区分进程退出状态与科学有效性。
+- **托管实验、物理护栏 Hook 与批处理脚本（`ka_experiment`、`ka_evidence`、`ka_research_status`）**：持久化的运行身份、环境/配置/种子/指标/产物追踪、可选 RunSpec v2 `clean_overlay` 洁净覆层验证（一次性洁净目录 + 独立 `TMPDIR`，详细回执输出 `clean_overlay_verified`）、超时与进程树清理、外部结果 `external_unverified` 溯源导入，严格区分进程退出状态与科学有效性；内置毫秒级生命周期 Hook 拦截误读原始 `.pdf`（AGY `hooks.json` + Pi `tool_call`）并补齐 AGY 研究循环启动硬锁，并提供顺序批处理 CLI（`scripts/ka_batch_experiment.py`、`skills/docling/scripts/batch_read_papers.py`）。
 - **文献检索与本地学术 PDF 解析（`research-search`、`docling`）**：内置 **Hugging Face Hub**、**Papers with Code** 与 **alphaXiv** 只读 MCP 检索，并附带独立 `uv` 环境的 **Docling** 技能（含 WSL2 NVIDIA 驱动兼容层），支持高精度 Markdown、表格（`TableFormer`）、LaTeX 公式与图表提取。
 
 ```mermaid
@@ -102,7 +102,7 @@ pi
 
 ### Antigravity / AGY 版本（stdio MCP 插件 + AGY 适配技能）
 
-需要 Antigravity、Linux/WSL2、Python 3.10+。支持 `--global-skills`、`--python`、`--skip-alphaxiv`、`--no-remote-mcp` 与 `ALPHAXIV_API_KEY`/`HF_TOKEN`，详见 [docs/INSTALL_AGY.md](docs/INSTALL_AGY.md)。
+需要 Antigravity、Linux/WSL2、Python 3.10+。支持 `--global-skills`、`--python`、`--no-hooks`、`--skip-alphaxiv`、`--no-remote-mcp` 与 `ALPHAXIV_API_KEY`/`HF_TOKEN`，详见 [docs/INSTALL_AGY.md](docs/INSTALL_AGY.md)。
 
 ```sh
 git clone https://github.com/Rycen7822/Kvasir-agent.git /absolute/Kvasir-agent
@@ -111,7 +111,7 @@ python3 -m pip install -e .
 bash scripts/install_agy.sh /absolute/existing/research-project
 ```
 
-默认情况下，`install_agy.sh` 会将 MCP 插件包安装到 `~/.gemini/config/plugins/kvasir-agent/`（`mcp_config.json` 权限为 `0600`，重复更新时自动保留已配置的鉴权 `headers`），并直接从根 `skills/`（单一事实源）打包适配 7 个共享技能（其中 `paper-draw` 为仅手动触发的自包含技能，脚本与资产仅安装到 `.agents/skills/paper-draw/` 子目录下，不安装到全局），连同 AGY 专属 `research-cycle` 与 `AGY_HOSTS.md` 一并安装到 `<project>/.agents/`（不影响项目内其他无关技能）。若希望技能随插件全局生效，可将项目路径替换为 `--global-skills`；若同时需要配置 Docling 独立 `uv` 环境，可附加 `--setup-docling`。
+默认情况下，`install_agy.sh` 会将 MCP 插件包与生命周期 Hook（`hooks.json` + `bin/kvasir_hook.py`，可用 `--no-hooks` 关闭）安装到 `~/.gemini/config/plugins/kvasir-agent/`（`mcp_config.json` 权限为 `0600`，重复更新时自动保留已配置的鉴权 `headers`），并直接从根 `skills/`（单一事实源）打包适配 7 个共享技能（其中 `paper-draw` 为仅手动触发的自包含技能，脚本与资产仅安装到 `.agents/skills/paper-draw/` 子目录下，不安装到全局），连同 AGY 专属 `research-cycle` 与 `AGY_HOSTS.md` 一并安装到 `<project>/.agents/`（不影响项目内其他无关技能）。若希望技能随插件全局生效，可将项目路径替换为 `--global-skills`；若同时需要配置 Docling 独立 `uv` 环境，可附加 `--setup-docling`。
 
 ### 可选：配置 Docling 本地 PDF 解析环境（Pi 与 AGY 通用）
 

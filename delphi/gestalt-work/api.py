@@ -17,6 +17,7 @@ from .store import GestaltStore
 
 
 POLICY = Path(__file__).with_name("policy.md")
+ASYNC_WORKFLOW = Path(__file__).with_name("async_workflow.wf")
 HARD_POLICY = Path(__file__).with_name("hard-policy.md")
 HARD_WORKFLOW = Path(__file__).with_name("hard_workflow.wf")
 RELAY_POLICY = Path(__file__).with_name("relay-policy.md")
@@ -758,10 +759,17 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
             }
         opened = store.open(args["request_id"], args["goal"], payload.get("worker_count", 2))
         call_args = {**args, "run_id": opened["run_id"]}
+        kvasir_root = str(Path(__file__).resolve().parents[2])
         return {
             **opened,
             "mode": "async_collaboration",
             "instruction_path": str(POLICY),
+            "workflow_script_path": str(ASYNC_WORKFLOW),
+            "workflow_args": {
+                "kvasir_root": kvasir_root,
+                "project": str(store.project),
+                "run_id": opened["run_id"],
+            },
             "next_call": next_call(call_args, "prepare", agent_id="worker-1", request_id="prepare_worker_1"),
         }
     run_id = args["run_id"]

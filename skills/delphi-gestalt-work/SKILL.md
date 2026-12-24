@@ -16,24 +16,24 @@ description: "Peer builds & climbs via ka_delphi: async_collaboration (2|4), har
 - **Integrity**: `request_id` (fresh=new; reuse=retry); <=1 claim/worker; `release`/`done` need `claim_version`; claim `ready` only; `apply`→fresh dir. `hard` rejects placeholder evidence (`done`/`SUGGESTION`), folds duplicate `FACT`/`FAIL` echoes (`echo_folded`), & injects a `Known Coverage Manifest`. `relay_climb` verifies ONLY self-contained `keep_files` on clean base & wipes leg scratch.
 - **Facts**: Record `started|ended|failed|cancelled|not_started` from outcomes (silence!=terminal); all terminal/`not_started` before `finish`; labels/collect!=approval.
 
-## 3. `ka_delphi` (`project,workflow:"gestalt_work"`; `run_id`!=`open`; mutations need `request_id`)
+## 3. `ka_delphi` (`project,workflow:"gestalt_work"`; `run_id`!=`open`; mutations need `request_id`; inline `input` alt to `input_path`)
 
-|Action|Args|Rules & `input_path`|
+|Action|Args|Rules & JSON payload (`input` or `input_path`)|
 |---|---|---|
-|`open`|`goal`;*`mode,input_path`*|`async_collaboration`:`worker_count(2\|4)`. `hard`:`worker_count(2..8),max_total_workers,stagger_seconds,quick_retire_seconds,workspace_mode(git\|files),verify_cmd,reviewer_on_landing,referee_enabled,referee_interval_seconds,plateau_threshold,worker_home_isolation`. `relay_climb`:req `keep_files,eval_cmd,direction`; opt `unit,worker_count(1..8),max_total_workers,swarm_mode(greedy|isolated|selective),hint_first_leg,targets,nelson_taper,taper_after_waves,taper_width,diversity_top_m,referee_*`.|
-|`prepare`|`agent_id`;*`input_path`*|ASCII `agent_id!=parent`; opt `followup_of,task,role_path`.|
+|`open`|`goal`;*`mode`,payload*|`async_collaboration`:`worker_count(2\|4)`. `hard`:`worker_count(2..8),max_total_workers,stagger_seconds,quick_retire_seconds,workspace_mode(git\|files),verify_cmd,reviewer_on_landing,referee_enabled,referee_interval_seconds,plateau_threshold,worker_home_isolation`. `relay_climb`:req `keep_files,eval_cmd,direction`; opt `unit,worker_count(1..8),max_total_workers,swarm_mode(greedy|isolated|selective),hint_first_leg,targets,nelson_taper,taper_after_waves,taper_width,diversity_top_m,referee_*`.|
+|`prepare`|`agent_id`;*payload*|ASCII `agent_id!=parent`; opt `followup_of,task,role_path`.|
 |`record`|`agent_id,status`;*`host_agent_id`*|`started` needs `host_agent_id`; terminal forbids it.|
-|`status`|*`limit(1..50),input_path`*|View(`git`/`relay_progress`); `{after_seq,task_offset,agent_id}`:cursor+`alerts`; `{publication_id,paths:["@details"]}`:expand; `{coordination:true,after_seq}`:handoffs.|
-|`update`|`input_path`;*`limit`*|Typed or coord op.|
+|`status`|*`limit(1..50)`,payload*|View(`git`/`relay_progress`); `{after_seq,task_offset,agent_id}`:cursor+`alerts`; `{publication_id,paths:["@details"]}`:expand; `{coordination:true,after_seq}`:handoffs.|
+|`update`|payload;*`limit`*|Typed or coord op.|
 |`collect`|`receipt_paths`;*`limit`*|Per-entry; retry list+`request_id` if missing.|
-|`finish`|`file_path`;*`status,input_path,limit`*|`completed|partial|stopped` (`reason` if non-`completed`).|
+|`finish`|`file_path`;*`status`,payload,`limit`*|`completed|partial|stopped` (`reason` if non-`completed`).|
 
 **Typed ops** *(templates:`prepare`; limits:`delphi/gestalt-work/README.md`)*:
 `create, reserve, batch(depends_on), dependencies, claim, release(claim_version), release_abandoned(parent)`, `note(FACT|FAIL|BLOCKED|SUGGESTION|DONE, target_task_id/evidence), resolve_suggestion(adopted|declined), done(claim_version, merge_commit), apply, retire(completed_slice|no_work|blocked|handoff)`, `directive(parent), set_phase(parent:exploring|landing|paused|stopping)`.
 
 ## 4. Flows
-- **`async_collaboration`**: `open`→`policy.md`→`prepare`→launch(`instructions`+`cli_command`)→`record(started+host_agent_id|not_started)`→terminal(no `host_agent_id`), release abandoned (write fail→`file_path`)→all terminal/`not_started`→`collect`→integrate & `finish`.
-- **`hard` & `relay_climb` (AGY hands-off)**: `open`→**top-level host conversation** only (never swarm worker): `run_workflow(ScriptPath=opened["workflow_script_path"], Args=opened["workflow_args"], WaitMsBeforeAsync=0)`→end turn (Pi:`subagent-pi`+CLI). Controls: `status`+`git-status`/`relay-status`; `directive`; `set_phase(landing|paused|stopping)`.
+- **`async_collaboration`**: `open`→AGY `run_workflow(opened["workflow_script_path"], opened["workflow_args"])` (or manual `prepare`/`record`/`release_abandoned`/`collect`)→Main integrates & `finish`.
+- **`hard` & `relay_climb` (AGY hands-off)**: `open`→**top-level chat** only: `run_workflow(opened["workflow_script_path"], opened["workflow_args"], WaitMsBeforeAsync=0)`→end turn (Pi:`subagent-pi`+CLI). Controls: `status`+`git-status`/`relay-status`; `directive`; `set_phase(landing|paused|stopping)`.
 
 ## 5. Refs
 - **Coord**: [COORDINATION.md](../../delphi/COORDINATION.md) (`batch_prepare,followup,record_delivery,message,recover_delivery`).

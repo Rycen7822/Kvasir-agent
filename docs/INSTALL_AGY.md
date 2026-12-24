@@ -4,7 +4,8 @@ Requires Antigravity (AGY), Linux (or WSL2), Python 3.10+, `PyYAML`, and `jsonsc
 
 Antigravity support ships two parts from `antigravity/`:
 1. **AGY MCP Plugin (`~/.gemini/config/plugins/kvasir-agent/` by default)**:
-   - `kvasir-agent_core` (stdio MCP server `bin/kvasir_mcp.py` + `bin/cycle_store.py`): exposes `ka_research_status`, `ka_experiment`, `ka_evidence`, `ka_delphi`, and `ka_research_cycle`.
+   - `kvasir-agent_core` (stdio MCP server `bin/kvasir_mcp.py` + `bin/cycle_store.py` + `bin/cycle_workflow.{wf,py}`): exposes `ka_research_status`, `ka_experiment`, `ka_evidence`, `ka_delphi`, and `ka_research_cycle` (plus top-level `run_workflow` automation for `research-cycle`, `delphi-idea-spark`, `delphi-ponder-forge`, and `delphi-gestalt-work`).
+   - **Lifecycle hooks (`hooks.json` + `bin/kvasir_hook.py`, enabled by default; disable with `--no-hooks`)**: millisecond-level `PreToolUse` guards blocking raw `.pdf` `read_file` calls (with Docling `paper.md` hints), invalid `kvasir-agent_core` `project` paths, and out-of-policy `ka_experiment(action="run")` launches during active cycles, plus a one-shot `Stop` reminder for uncollected Delphi deliverables or unmanaged active cycles.
    - `kvasir-agent_huggingface`: read-only Hugging Face Hub (`https://huggingface.co/mcp?bouquet=files`).
    - `kvasir-agent_paperswithcode`: read-only Papers with Code (`https://paperswithcode.co/mcp`).
    - `kvasir-agent_alphaxiv`: read-only alphaXiv (`https://api.alphaxiv.org/mcp/v1`, mutating tools disabled via `disabledTools`).
@@ -44,7 +45,7 @@ Follow these exact steps when a user asks you to install or update Kvasir-agent 
    - **Global skills (optional)**: pass `--global-skills` instead of `<ABS_PROJECT>` if the user wants all 8 Kvasir skills enabled globally inside `~/.gemini/config/plugins/kvasir-agent/`.
    - **Plugin-only update (optional)**: pass `--plugin-only` to refresh only the MCP plugin bundle.
    - **Optional auth tokens**: if the user provides `ALPHAXIV_API_KEY` or `HF_TOKEN` in the environment, `install_agy.sh` writes `Authorization: Bearer ...` into `mcp_config.json` (mode `0600`). Re-running the installer automatically preserves existing `headers` in `mcp_config.json`. Never invent, log, or commit tokens.
-   - **Offline / minimal MCP (optional)**: pass `--skip-alphaxiv` or `--no-remote-mcp` if requested.
+   - **Offline / minimal MCP / hooks (optional)**: pass `--skip-alphaxiv` or `--no-remote-mcp` to restrict remote MCP servers, or `--no-hooks` to skip installing `hooks.json` (and remove an existing one).
    - **Verify & optionally set up the isolated Docling `uv` environment** (required only if the user wants the `docling` skill for local PDF/document parsing):
      - Never install `docling` into the project's main Python env or Kvasir's Python env.
      - Target env path: reuse `<ABS_PROJECT>/.agents/envs/docling` if it already exists; otherwise use `${KVASIR_DOCLING_ENV:-$HOME/.cache/kvasir-agent/docling-env}` (or `--docling-env <PATH>`).
@@ -135,7 +136,7 @@ git pull
 bash scripts/install_agy.sh /absolute/existing/research-project
 ```
 
-Re-running updates `plugin.json`, `bin/{kvasir_mcp.py,cycle_store.py}`, and the 8 Kvasir skills + `AGY_HOSTS.md` while preserving existing `headers` in `mcp_config.json`, unrelated `.agents/skills/*`, local `paper-draw/.venv` & custom pool PNGs, and existing `<project>/Kvasir-agent/` or `<project>/.kvasir/` data.
+Re-running updates `plugin.json`, `hooks.json` (unless `--no-hooks`), `bin/{kvasir_mcp.py,cycle_store.py,cycle_workflow.wf,cycle_workflow.py,kvasir_hook.py}`, and the 8 Kvasir skills + `AGY_HOSTS.md` while preserving existing `headers` in `mcp_config.json`, unrelated `.agents/skills/*`, local `paper-draw/.venv` & custom pool PNGs, and existing `<project>/Kvasir-agent/` or `<project>/.kvasir/` data.
 
 ## Explicit Project Initialization
 

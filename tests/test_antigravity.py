@@ -127,6 +127,8 @@ def test_install_agy_project_scope_preserves_headers_and_unrelated_skills(tmp_pa
         if md_path.parent.name in {"kvasir-agent", "delphi-idea-spark", "delphi-ponder-forge", "delphi-gestalt-work"}:
             assert "Antigravity (AGY) Host Binding" in body
             assert 'ServerName="kvasir-agent_core"' in body
+            if md_path.parent.name.startswith("delphi-"):
+                assert 'run_workflow(ScriptPath=opened["workflow_script_path"]' in body
         elif md_path.parent.name == "research-search":
             assert "Antigravity (AGY) Host Binding" in body
             assert "kvasir-agent_alphaxiv" in body and "kvasir-agent_paperswithcode" in body and "kvasir-agent_huggingface" in body
@@ -785,6 +787,8 @@ def test_install_agy_hooks_default_and_no_hooks_flag(tmp_path):
     hook_bin = plugin_dir / "bin" / "kvasir_hook.py"
     assert hooks_path.is_file() and stat.S_IMODE(hooks_path.stat().st_mode) == 0o644
     assert hook_bin.is_file() and stat.S_IMODE(hook_bin.stat().st_mode) == 0o755
+    assert (plugin_dir / "bin" / "cycle_workflow.wf").is_file()
+    assert (plugin_dir / "bin" / "cycle_workflow.py").is_file()
     hooks_cfg = json.loads(hooks_path.read_text(encoding="utf-8"))
     assert hooks_cfg["kvasir-pdf-guard"]["PreToolUse"][0]["matcher"] == "read_file"
     assert hooks_cfg["kvasir-mcp-guard"]["PreToolUse"][0]["matcher"] == "call_mcp_tool"

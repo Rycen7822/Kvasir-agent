@@ -190,8 +190,7 @@ def _verify_claim_map(project: str, claim_map_path: Path) -> dict[str, Any]:
         if not service.state.manifest.is_file():
             return {"checked": False, "ok": False, "issues": [], "reason": "kvasir_not_initialized"}
         rel_claim_map = claim_map_path.resolve().relative_to(service.state.project).as_posix()
-        issues, _ = service._check_claim_map(rel_claim_map)
-        return {"checked": True, "ok": not issues, "issues": issues}
+        return service.verify_claim_map_file(rel_claim_map)
     except (EvidenceError, OSError, ValueError) as exc:
         return {"checked": False, "ok": False, "issues": [str(exc)[:200]]}
 
