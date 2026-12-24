@@ -35,6 +35,15 @@ _VISIBLE_CHECKPOINT_KEYS = {
     "coverage_complete", "termination_reason", "audit_blocked_artifact_ids",
 }
 _RELATIVE_DOC_LINKS = ("verification-policy.md", "parent-controller.md", "handoff-report.md")
+_NO_AUTO_COVERED_ROLES = frozenset({
+    "portfoliowriter",
+    "proposalwriter",
+    "proposalauditor",
+    "objectionvalidator",
+    "feedbackauditor",
+    "gatekeeper",
+    "breadthreviewer",
+})
 
 
 def _resolve_reference_links(content: str) -> str:
@@ -91,7 +100,7 @@ def validate(args: dict, payload: dict) -> None:
         check_fields(
             payload,
             {"task", "title", "artifact_type", "inputs", "phase", "round_id", "summary",
-             "role_path", "role_text", "already_covered_sources"},
+             "role_path", "role_text", "already_covered_sources", "auto_covered_sources"},
             {"task", "title", "artifact_type"},
         )
         for key in ("task", "title", "artifact_type"):
@@ -105,6 +114,8 @@ def validate(args: dict, payload: dict) -> None:
             or any(not isinstance(x, str) or not x.strip() for x in payload["already_covered_sources"])
         ):
             raise ValueError("already_covered_sources must be a list of nonempty strings")
+        if "auto_covered_sources" in payload and not isinstance(payload["auto_covered_sources"], bool):
+            raise ValueError("auto_covered_sources must be a boolean")
         for key in ("phase", "round_id", "summary"):
             if key in payload and not isinstance(payload[key], str):
                 raise ValueError(f"{key} must be text")
@@ -128,6 +139,15 @@ def _contracts(room_id: str, mode: str) -> dict:
         "update": {"checkpoint": {"phase": "review", "next_action": "Parent's next decision"}},
         "finish": finish,
     })
+
+
+def _room_artifacts(room_id: str) -> list[dict]:
+    db = IdeaSparkStore().db_path
+    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(x) for x in conn.execute(
+            "select artifact_id, artifact_type, producer_agent, title, file_path, status from artifacts "
+            "where room_id=? order by rowid desc", (room_id,))]
 
 
 def _status(args: dict) -> dict:
@@ -193,6 +213,13 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         worker = {"agent_id": "ideator-1", "role": "Ideator"} if args["mode"] == BREADTH_EXPLORATION else {"agent_id": "reviewer-1"}
         return {"room_id": room_id, "mode": args["mode"], "status": "open", "supported_modes": list(WORKFLOW_MODES), "default_mode": OPEN_DISCUSSION,
                 "instruction_path": str(policy), "input_templates": paths,
+                "workflow_script_path": str(Path(__file__).resolve().with_name("ideaspark_workflow.wf")),
+                "workflow_args": {
+                    "kvasir_root": str(Path(__file__).resolve().parents[2]),
+                    "project": str(Path(args["project"]).resolve()),
+                    "room_id": room_id,
+                    "mode": args["mode"],
+                },
                 "instruction": "Read instruction_path, edit the prepare template, then use next_call. Read only selected role references.",
                 "next_call": next_call(bound, "prepare", **worker, input_path=paths["prepare"], request_id="req_" + uuid.uuid4().hex)}
     if action == "status":
@@ -213,8 +240,15 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         if mode == BREADTH_EXPLORATION and not role_template.startswith(_BREADTH_BOUNDARY):
             role_template = _BREADTH_BOUNDARY + "\n\n" + role_template
         instructions = role_template + "\n\n" + instructions
+        exclude_auto = role_key in _NO_AUTO_COVERED_ROLES or (mode == BREADTH_EXPLORATION and role_key == "reviewer")
+        if "already_covered_sources" in payload:
+            raw_covered = payload.get("already_covered_sources") or []
+        elif payload.get("auto_covered_sources", True) and not exclude_auto:
+            raw_covered = [item["source"] for item in room_covered_sources(_room_artifacts(args["room_id"]), limit=30)["items"]]
+        else:
+            raw_covered = []
         canon_covered = list(dict.fromkeys(
-            canon for raw in (payload.get("already_covered_sources") or [])
+            canon for raw in raw_covered
             for canon in (canonicalize_source(raw),) if canon
         ))[:30]
         covered_manifest = [

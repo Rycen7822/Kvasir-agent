@@ -29,6 +29,193 @@ FORBIDDEN_CALLER_TRUST_FIELDS = frozenset({
 _NON_CORE_WS = re.compile(r"\s+")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _VERIFIER_ROLES = ("final_verifier", "local_verifier", "report_checker", "verifier")
+_FIELD_CONFIRMATION_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+\.)?\s*(?:\*\*|__)?confirmation[\s_-]*status(?:\*\*|__)?\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FIELD_VERDICT_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+\.)?\s*(?:\*\*|__)?verdict(?:\*\*|__)?\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FIELD_REPAIR_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+\.)?\s*(?:\*\*|__)?repair[\s_-]*kind(?:\*\*|__)?\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_INLINE_REPAIR_RE = re.compile(r"\brepair[\s_-]*kind\s*[:：]\s*([A-Za-z_-]+)", re.IGNORECASE)
+_FIELD_CONFIRMED_IDS_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+\.)?\s*(?:\*\*|__)?confirmed[\s_-]*claim[\s_-]*ids?(?:\*\*|__)?\s*[:：]\s*(.*)$",
+    re.IGNORECASE,
+)
+_SCOPE_FINDINGS_PREFIX_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+\.)?\s*(?:\*\*|__)?scope[\s_-]*tagged[\s_-]*findings?(?:\*\*|__)?\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_FINDING_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]|\d+\.)?\s*`?\[(record|application|draft)\]`?\s*"
+    r"`?\((error|gap|uncertain|note)\)`?\s*"
+    r"(?:`?\[([A-Za-z0-9_.:-]+)\]`?|([A-Za-z0-9_.:-]+))?\s*"
+    r"[:：]\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_HEADING_OR_FIELD_RE = re.compile(r"^\s*(?:#{1,6}\s|(?:[-*+]|\d+\.)?\s*(?:\*\*|__)[A-Za-z][^:*_]{1,40}(?:\*\*|__)\s*[:：]|[A-Za-z][A-Za-z\s_-]{1,30}\s*[:：])")
+_PLACEHOLDER_TOKENS = frozenset({"none", "n/a", "na", "null", "nil", "-", "[]"})
+
+
+def _clean_field_token(raw: str) -> str:
+    cleaned = raw.strip()
+    cleaned = re.split(r"\s*(?:—|--|\(|;|\|)\s*", cleaned, maxsplit=1)[0].strip()
+    return cleaned.strip("`*_'\"[]().,;:")
+
+
+def _normalize_verdict(raw: str) -> str | None:
+    token = _clean_field_token(raw).lower().replace("-", "_").replace(" ", "_")
+    token = re.sub(r"_+", "_", token).strip("_")
+    if token in {"pass", "confirmed", "confirm"}:
+        return "pass"
+    if token in {"revise", "needs_correction", "need_correction", "incomplete", "fail", "failed", "reject", "rejected"}:
+        return "revise"
+    if token == "inconclusive":
+        return "inconclusive"
+    return None
+
+
+def _normalize_repair_kind(raw: str) -> str | None:
+    token = _clean_field_token(raw).lower()
+    return token if token in REPAIR_KINDS else None
+
+
+def _normalize_confirmation_status(raw: str) -> str | None:
+    token = _clean_field_token(raw).lower().replace("-", "_").replace(" ", "_")
+    token = re.sub(r"_+", "_", token).strip("_")
+    if token in {"confirmed", "needs_correction"}:
+        return token
+    return None
+
+
+def _parse_confirmed_claim_ids(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def collect_tokens(segment: str) -> None:
+        stripped = segment.strip().strip("[]")
+        if not stripped or stripped.lower() in _PLACEHOLDER_TOKENS:
+            return
+        for part in re.split(r"[,;\s]+", stripped):
+            tok = part.strip("`*_'\"[]().,;:")
+            if tok and tok.lower() not in _PLACEHOLDER_TOKENS and _SAFE_ID.fullmatch(tok) and tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+
+    idx = 0
+    while idx < len(lines):
+        match = _FIELD_CONFIRMED_IDS_RE.match(lines[idx])
+        if match:
+            rest = match.group(1).strip()
+            if rest:
+                collect_tokens(rest)
+            else:
+                j = idx + 1
+                while j < len(lines):
+                    nxt = lines[j].strip()
+                    if not nxt or _HEADING_OR_FIELD_RE.match(nxt):
+                        break
+                    bullet = re.match(r"^(?:[-*+]|\d+\.)\s*(.+)$", nxt)
+                    if not bullet:
+                        break
+                    collect_tokens(bullet.group(1))
+                    j += 1
+                idx = j - 1
+        idx += 1
+    return out
+
+
+def parse_verifier_report(text: str, *, mode: str = "final") -> dict[str, Any]:
+    """Deterministically extract structured verdict fields and scope-tagged findings from a verifier report."""
+    warnings: list[str] = []
+    if not isinstance(text, str) or not text.strip():
+        return {
+            "parsed_ok": False,
+            "verdict": None,
+            "repair_kind": None,
+            "confirmation_status": None,
+            "findings": [],
+            "confirmed_claim_ids": [],
+            "parse_warnings": ["empty_report"],
+        }
+
+    confirmation_status: str | None = None
+    conf_matches = _FIELD_CONFIRMATION_RE.findall(text)
+    if conf_matches:
+        confirmation_status = _normalize_confirmation_status(conf_matches[-1])
+        if confirmation_status is None:
+            warnings.append(f"unrecognized_confirmation_status:{_clean_field_token(conf_matches[-1])}")
+
+    verdict: str | None = None
+    verdict_matches = _FIELD_VERDICT_RE.findall(text)
+    if verdict_matches:
+        verdict = _normalize_verdict(verdict_matches[-1])
+        if verdict is None:
+            warnings.append(f"unrecognized_verdict:{_clean_field_token(verdict_matches[-1])}")
+
+    repair_kind: str | None = None
+    repair_matches = _FIELD_REPAIR_RE.findall(text)
+    if repair_matches:
+        repair_kind = _normalize_repair_kind(repair_matches[-1])
+        if repair_kind is None:
+            warnings.append(f"unrecognized_repair_kind:{_clean_field_token(repair_matches[-1])}")
+    else:
+        inline_repairs = _INLINE_REPAIR_RE.findall(text)
+        if inline_repairs:
+            repair_kind = _normalize_repair_kind(inline_repairs[-1])
+
+    lines = text.splitlines()
+    findings: list[dict[str, Any]] = []
+    for raw_line in lines:
+        candidate = _SCOPE_FINDINGS_PREFIX_RE.sub("", raw_line)
+        fmatch = _FINDING_LINE_RE.match(candidate)
+        if not fmatch:
+            continue
+        scope = fmatch.group(1).lower()
+        severity = fmatch.group(2).lower()
+        target_raw = (fmatch.group(3) or fmatch.group(4) or "").strip()
+        target_claim_id = None if not target_raw or target_raw.lower() in _PLACEHOLDER_TOKENS else target_raw
+        reason = fmatch.group(5).strip()
+        if not reason:
+            continue
+        entry: dict[str, Any] = {"scope": scope, "severity": severity, "reason": reason}
+        if target_claim_id is not None:
+            entry["target_claim_id"] = target_claim_id
+        elif scope == "record" and severity in {"error", "gap"}:
+            warnings.append("record_finding_missing_target_claim_id")
+        findings.append(entry)
+
+    confirmed_claim_ids = _parse_confirmed_claim_ids(lines)
+
+    if mode == "check_report" and confirmation_status is None and not any(w.startswith("unrecognized_confirmation_status") for w in warnings):
+        warnings.append("missing_confirmation_status")
+    if verdict is None and not any(w.startswith("unrecognized_verdict") for w in warnings):
+        warnings.append("missing_verdict")
+    if repair_kind is None and not any(w.startswith("unrecognized_repair_kind") for w in warnings):
+        warnings.append("missing_repair_kind")
+
+    blocking = [f for f in findings if f["severity"] in {"error", "gap"}]
+    if verdict == "pass" and (repair_kind not in {None, "none"} or blocking):
+        warnings.append("verdict_pass_conflicts_with_repair_or_findings")
+
+    parsed_ok = (
+        verdict in VERDICTS
+        and repair_kind in REPAIR_KINDS
+        and (mode != "check_report" or confirmation_status in {"confirmed", "needs_correction"})
+    )
+    return {
+        "parsed_ok": parsed_ok,
+        "verdict": verdict,
+        "repair_kind": repair_kind,
+        "confirmation_status": confirmation_status,
+        "findings": findings,
+        "confirmed_claim_ids": confirmed_claim_ids,
+        "parse_warnings": list(dict.fromkeys(warnings)),
+    }
 _ARXIV_ID_RE = re.compile(r"(?:arxiv\.org/(?:abs|pdf|html)/|arxiv:\s*)(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?", re.I)
 _DOI_RE = re.compile(r"(?:(?:dx\.)?doi\.org/|doi:\s*)(10\.\d{4,9}/[^\s<>\"'`)\]]+)", re.I)
 _URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.I)

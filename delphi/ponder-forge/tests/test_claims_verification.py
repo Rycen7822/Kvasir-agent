@@ -11,6 +11,7 @@ import pytest
 from claims import (
     challenge_claim,
     evaluate_claim_trust,
+    parse_verifier_report,
     record_verdict,
     register_claims,
     resolve_challenge,
@@ -464,3 +465,144 @@ def test_independent_boundary_basis_non_promotion_and_unverified_claim_gate(stat
     })
     assert evaluate_gate(state, rid3, draft=draft3)["pass"] is True
     assert render_final_report(state, rid3, draft3)["status"] == "final"
+
+
+def test_parse_verifier_report_and_api_collect_finish_verification(tmp_path, monkeypatch):
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from delphi.api import dispatch_call
+    from kvasir_agent.services.research_state import ResearchState
+
+    final_report = """# Verification
+- **Verdict**: `revise`
+- **Repair Kind**: `research`
+- **Scope-Tagged Findings**:
+  - [record] (error) [C1]: Counterexample at x=0.5.
+  - [application] (gap) [C2]: Boundary condition omitted.
+  - [draft] (note): Clarify notation in Section 2.
+- **Confirmed Claim IDs**: C2, C3
+"""
+    parsed_final = parse_verifier_report(final_report, mode="final")
+    assert parsed_final["parsed_ok"] is True
+    assert parsed_final["verdict"] == "revise"
+    assert parsed_final["repair_kind"] == "research"
+    assert parsed_final["confirmed_claim_ids"] == ["C2", "C3"]
+    assert parsed_final["findings"] == [
+        {"scope": "record", "severity": "error", "reason": "Counterexample at x=0.5.", "target_claim_id": "C1"},
+        {"scope": "application", "severity": "gap", "reason": "Boundary condition omitted.", "target_claim_id": "C2"},
+        {"scope": "draft", "severity": "note", "reason": "Clarify notation in Section 2."},
+    ]
+
+    check_report_text = """- **Confirmation Status**: `confirmed`
+- **Verdict**: `pass`
+- **Repair Kind**: `none`
+- **Scope-Tagged Findings**: none
+- **Confirmed Claim IDs**: `C1`
+"""
+    parsed_check = parse_verifier_report(check_report_text, mode="check_report")
+    assert parsed_check["parsed_ok"] is True
+    assert parsed_check["confirmation_status"] == "confirmed"
+    assert parsed_check["verdict"] == "pass"
+    assert parsed_check["repair_kind"] == "none"
+    assert parsed_check["findings"] == []
+    assert parsed_check["confirmed_claim_ids"] == ["C1"]
+
+    incomplete = parse_verifier_report("- **Verdict**: `pass`\n- **Repair Kind**: `research`\n", mode="check_report")
+    assert incomplete["parsed_ok"] is False
+    assert "missing_confirmation_status" in incomplete["parse_warnings"]
+    assert "verdict_pass_conflicts_with_repair_or_findings" in incomplete["parse_warnings"]
+
+    def run_flow(project: Path, *, init_kvasir: bool) -> dict:
+        project.mkdir(parents=True, exist_ok=True)
+        if init_kvasir:
+            ResearchState(str(project)).initialize()
+        monkeypatch.setenv("DELPHI_HOME", str(project / ".kvasir" / "delphi"))
+        opened = dispatch_call({
+            "project": str(project),
+            "workflow": "ponder_forge",
+            "action": "open",
+            "goal": "Verify end-to-end claim map",
+            "effort": "high",
+            "request_id": "open-1",
+        })
+        assert opened["workflow_script_path"] == str(repo_root / "delphi" / "ponder-forge" / "ponder_workflow.wf")
+        assert opened["workflow_args"] == {
+            "kvasir_root": str(repo_root),
+            "project": str(project.resolve()),
+            "run_id": opened["run_id"],
+            "effort": "high",
+        }
+        run_id = opened["run_id"]
+        planned = dispatch_call({
+            "project": str(project), "workflow": "ponder_forge", "action": "plan", "run_id": run_id,
+            "input": {"tasks": [{"description": "Core lemma"}]},
+        })
+        board_id = planned["task_board"][0]["id"]
+        dispatch_call({
+            "project": str(project), "workflow": "ponder_forge", "action": "plan", "run_id": run_id,
+            "input": {"tasks": [{"id": board_id, "resolution": "resolved"}]},
+        })
+        worker_prep = dispatch_call({
+            "project": str(project), "workflow": "ponder_forge", "action": "prepare",
+            "run_id": run_id, "request_id": "prep-w1",
+            "input": {"tasks": [{"agent": "researcher", "prompt": "Prove C1"}]},
+        })
+        w_item = worker_prep["assignments"][0]
+        Path(w_item["file_path"]).write_text("Proof of C1 complete.\n", encoding="utf-8")
+        w_collected = dispatch_call({
+            "project": str(project), "workflow": "ponder_forge", "action": "collect",
+            "run_id": run_id, "receipt_paths": [w_item["receipt_path"]],
+        })
+        assert "parsed_verdict_suggestion" not in w_collected["deliveries"][0]
+
+        dispatch_call({
+            "project": str(project), "workflow": "ponder_forge", "action": "update",
+            "run_id": run_id, "request_id": "reg-c1",
+            "input": {"op": "register_claims", "claims": [{"claim_id": "C1", "statement": "Lemma holds.", "evidence_kind": "analytical"}]},
+        })
+        draft = project / "draft.md"
+        draft.write_text("# Answer\nLemma C1 holds.\n", encoding="utf-8")
+        ver_prep = dispatch_call({
+            "project": str(project), "workflow": "ponder_forge", "action": "verify",
+            "run_id": run_id, "request_id": "ver-1",
+            "input": {"mode": "final", "draft_path": str(draft)},
+        })
+        v_item = ver_prep["assignments"][0]
+        Path(v_item["file_path"]).write_text(
+            "- **Verdict**: `pass`\n- **Repair Kind**: `none`\n- **Confirmed Claim IDs**: C1\n",
+            encoding="utf-8",
+        )
+        v_collected = dispatch_call({
+            "project": str(project), "workflow": "ponder_forge", "action": "collect",
+            "run_id": run_id, "receipt_paths": [v_item["receipt_path"]],
+        })
+        suggestion = v_collected["deliveries"][0]["parsed_verdict_suggestion"]
+        assert suggestion["parsed_ok"] is True
+        assert suggestion["verdict"] == "pass"
+        assert suggestion["repair_kind"] == "none"
+        assert suggestion["confirmed_claim_ids"] == ["C1"]
+
+        dispatch_call({
+            "project": str(project), "workflow": "ponder_forge", "action": "update",
+            "run_id": run_id, "request_id": "rec-ver",
+            "input": {
+                "op": "record_verdict",
+                "verifier_mode": "final",
+                "verifier_task_id": v_item["task_id"],
+                "verdict": suggestion["verdict"],
+                "repair_kind": suggestion["repair_kind"],
+                "confirmed_claim_ids": suggestion["confirmed_claim_ids"],
+                "rationale": "Confirmed C1.",
+            },
+        })
+        return dispatch_call({
+            "project": str(project), "workflow": "ponder_forge", "action": "finish",
+            "run_id": run_id, "file_path": str(draft),
+        })
+
+    pure_delphi = run_flow(tmp_path / "pure_delphi", init_kvasir=False)
+    assert pure_delphi["claim_map_verification"] == {"checked": False, "reason": "kvasir_not_initialized"}
+
+    kvasir_proj = run_flow(tmp_path / "kvasir_proj", init_kvasir=True)
+    assert kvasir_proj["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
