@@ -1,0 +1,786 @@
+"""Deterministic end-to-end tests for Delphi Ponder-Forge AGY run_workflow supervisor."""
+from __future__ import annotations
+
+import ast
+import asyncio
+import importlib.util
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+DELPHI_CLI = ROOT / "delphi" / "cli.py"
+PONDER_WF_PY = ROOT / "delphi" / "ponder-forge" / "ponder_workflow.py"
+PONDER_WF_ENTRY = ROOT / "delphi" / "ponder-forge" / "ponder_workflow.wf"
+
+_FILE_PATH_RE = re.compile(r"Write the complete research report to ([^\s]+)\.")
+_DRAFT_PATH_RE = re.compile(r"^Target draft file path:\s*(.+)$", re.MULTILINE)
+
+
+def _load_ponder_workflow() -> Any:
+    key = "_test_ponder_forge_workflow"
+    spec = importlib.util.spec_from_file_location(key, PONDER_WF_PY)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _init_kvasir_project(project: Path) -> None:
+    project.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "ka_admin.py"), "init", "--project", str(project)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _delphi_call(project: Path, state_dir: Path, request: dict[str, Any]) -> dict[str, Any]:
+    tmp = state_dir / f"test_call_{uuid.uuid4().hex}.json"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(DELPHI_CLI), "--state-dir", str(state_dir), "call", "--json-file", str(tmp)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.stdout.strip(), f"Empty stdout; stderr={proc.stderr}"
+        return json.loads(proc.stdout)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _open_ponder_run(project: Path, *, goal: str, effort: str = "max") -> tuple[Path, dict[str, Any]]:
+    project.mkdir(parents=True, exist_ok=True)
+    state_dir = project / ".kvasir" / "delphi"
+    opened = _delphi_call(
+        project,
+        state_dir,
+        {
+            "project": str(project),
+            "workflow": "ponder_forge",
+            "action": "open",
+            "goal": goal,
+            "effort": effort,
+            "request_id": f"open_{uuid.uuid4().hex}",
+        },
+    )
+    assert opened["ok"] is True, opened
+    return state_dir, opened
+
+
+class _MockHandle:
+    def __init__(self, coro: Any, conv_id: str) -> None:
+        self._coro = coro
+        self._conv_id = conv_id
+        self.conversation_id: str | None = None
+
+    def __await__(self):
+        async def _run():
+            try:
+                return await self._coro
+            finally:
+                self.conversation_id = self._conv_id
+
+        return _run().__await__()
+
+
+async def _mock_parallel(items: list[Any], fn: Any) -> list[Any]:
+    return list(await asyncio.gather(*(fn(item) for item in items)))
+
+
+def _extract_output_path(prompt: str) -> Path:
+    match = _FILE_PATH_RE.search(prompt)
+    assert match is not None, f"Could not find output path in prompt:\n{prompt[:400]}"
+    return Path(match.group(1))
+
+
+def _extract_draft_path(prompt: str) -> Path:
+    match = _DRAFT_PATH_RE.search(prompt)
+    assert match is not None, f"Could not find draft path in prompt:\n{prompt[:400]}"
+    return Path(match.group(1).strip())
+
+
+def test_ponder_workflow_stdlib_only_no_home_paths_and_wf_syntax():
+    stdlib = sys.stdlib_module_names
+    src = PONDER_WF_PY.read_text(encoding="utf-8")
+    forbidden_prefix = "/" + "home/"
+    assert forbidden_prefix not in src
+    tree = ast.parse(src, filename=str(PONDER_WF_PY))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] in stdlib, f"Non-stdlib import {alias.name!r}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module is not None, "Relative import not allowed"
+            assert node.module.split(".")[0] in stdlib, f"Non-stdlib import {node.module!r}"
+
+    wf_src = PONDER_WF_ENTRY.read_text(encoding="utf-8")
+    assert forbidden_prefix not in wf_src
+    compile(wf_src, str(PONDER_WF_ENTRY), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+    mod = _load_ponder_workflow()
+    assert "_delphi_workflow_base" in sys.modules
+    assert mod._base is sys.modules["_delphi_workflow_base"]
+
+
+def test_ponder_workflow_full_loop_research_and_presentation_repair_with_stage2(tmp_path):
+    mod = _load_ponder_workflow()
+    project = tmp_path / "ponder-full"
+    _init_kvasir_project(project)
+    state_dir, opened = _open_ponder_run(
+        project,
+        goal="Prove stability bound and identify counterexample edge case",
+        effort="max",
+    )
+    run_id = opened["run_id"]
+    assert opened["workflow_script_path"] == str(PONDER_WF_ENTRY)
+
+    model_tiers = {
+        "coordinator": "pro",
+        "worker": "flash",
+        "local_verifier": "pro",
+        "final_verifier": "pro",
+        "report_checker": "inherit",
+    }
+    observed: dict[str, Any] = {
+        "roles_models": [],
+        "parallel_calls": 0,
+        "wave3_had_held_manifest": False,
+        "local_verifier_had_anti_echo": False,
+        "presentation_prompt_seen": False,
+        "coord_saw_research_repair": False,
+    }
+    coord_step = 0
+    synth_round = 0
+    final_ver_round = 0
+    checker_round = 0
+    conv_counter = 0
+
+    async def tracked_parallel(items, fn):
+        observed["parallel_calls"] += 1
+        return await _mock_parallel(items, fn)
+
+    def mock_agent(*, prompt, schema, role, type_name, workspace, model):
+        nonlocal coord_step, synth_round, final_ver_round, checker_round, conv_counter
+        assert isinstance(schema, dict)
+        assert type_name == "self"
+        assert workspace == "inherit"
+        observed["roles_models"].append((role, model))
+        conv_counter += 1
+        cid = f"conv-{conv_counter}"
+
+        async def _run():
+            nonlocal coord_step, synth_round, final_ver_round, checker_round
+
+            if role == "Wave 0 Planner":
+                return {
+                    "tasks": [
+                        {"description": "Prove core stability bound", "resolution": "open"},
+                        {"description": "Check boundary counterexamples", "resolution": "open"},
+                    ],
+                }
+
+            if role.startswith("Coordinator"):
+                coord_step += 1
+                status = _delphi_call(
+                    project,
+                    state_dir,
+                    {"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id},
+                )
+                board = status["task_board"]
+                reports = status["reports"]
+
+                if coord_step == 1:
+                    return {
+                        "action": "dispatch_wave",
+                        "board_updates": [{"id": board[0]["id"], "resolution": "in_progress"}],
+                        "tasks": [
+                            {
+                                "agent": "analyst_a",
+                                "system_prompt": "Analytical specialist",
+                                "prompt": "Derive core stability bound.",
+                                "task_ids": [board[0]["id"]],
+                            },
+                            {
+                                "agent": "scout_b",
+                                "system_prompt": "Counterexample scout",
+                                "prompt": "Check literature and boundary counterexamples.",
+                                "task_ids": [board[1]["id"]],
+                            },
+                        ],
+                    }
+
+                if coord_step == 2:
+                    worker_reports = [r["report_id"] for r in reports if "verifier" not in r["role"]]
+                    assert len(worker_reports) == 2
+                    return {
+                        "action": "local_verify",
+                        "conflict": "Reconcile shared paper claim vs lone-origin boundary case",
+                        "report_ids": worker_reports[:2],
+                        "task_ids": [board[1]["id"]],
+                    }
+
+                if coord_step == 3:
+                    return {
+                        "action": "draft_and_verify",
+                        "board_updates": [
+                            {"id": board[0]["id"], "resolution": "resolved"},
+                            {"id": board[1]["id"], "resolution": "resolved"},
+                        ],
+                    }
+
+                if coord_step == 4:
+                    observed["coord_saw_research_repair"] = "MANDATORY RESEARCH REPAIR CONTEXT" in prompt
+                    return {
+                        "action": "dispatch_wave",
+                        "tasks": [
+                            {
+                                "agent": "analyst_repair",
+                                "system_prompt": "Proof repair specialist",
+                                "prompt": 'Prove step 2 rigorously <attach agent="analyst_a"/>',
+                                "task_ids": [board[0]["id"]],
+                            },
+                        ],
+                    }
+
+                return {"action": "draft_and_verify"}
+
+            if role == "W1 analyst_a":
+                out_path = _extract_output_path(prompt)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(
+                    "# Stability Bound\nDerived from https://arxiv.org/abs/2612.24280v1.\n",
+                    encoding="utf-8",
+                )
+                return {
+                    "summary": "Initial stability derivation complete.",
+                    "evidence_kind": "analytical",
+                    "outcome": "supported",
+                    "confidence": 0.85,
+                    "evidence_origins": ["https://arxiv.org/abs/2612.24280v1"],
+                    "claims_extracted": [
+                        {
+                            "claim_id": "C1",
+                            "statement": "Stability bound holds for step size < 2/L.",
+                            "evidence_kind": "analytical",
+                            "evidence_origins": ["https://arxiv.org/abs/2612.24280v1"],
+                            "current_trust": "supported",
+                        },
+                    ],
+                }
+
+            if role == "W1 scout_b":
+                return {
+                    "summary": "Found boundary counterexample; file write simulated failure.",
+                    "body": (
+                        "# Boundary Findings\nEchoes https://arxiv.org/pdf/2612.24280v2.pdf and "
+                        "unique counterexample https://example.org/boundary-case.\n"
+                    ),
+                    "evidence_kind": "retrieved",
+                    "outcome": "supported",
+                    "evidence_origins": [
+                        "https://arxiv.org/pdf/2612.24280v2.pdf",
+                        "https://example.org/boundary-case",
+                    ],
+                    "claims_extracted": [
+                        {
+                            "claim_id": "C2",
+                            "statement": "Boundary failure occurs at exact threshold 2/L.",
+                            "evidence_kind": "retrieved",
+                            "evidence_origins": ["https://example.org/boundary-case"],
+                        },
+                    ],
+                }
+
+            if role.endswith("Local Verifier"):
+                observed["local_verifier_had_anti_echo"] = "# Origin Independence Breakdown (Anti-Echo)" in prompt
+                assert "Information Firewall" in prompt
+                return {
+                    "verdict": "pass",
+                    "repair_kind": "none",
+                    "rationale": "Boundary case is compatible with strict inequality < 2/L.",
+                    "confirmed_claim_ids": ["C2"],
+                }
+
+            if role == "W3 analyst_repair":
+                observed["wave3_had_held_manifest"] = "# Already-Held Sources Manifest" in prompt
+                assert "--- Full report from analyst_a" in prompt
+                out_path = _extract_output_path(prompt)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(
+                    "# Step 2 Proof\nComplete analytical proof of step 2 convergence.\n",
+                    encoding="utf-8",
+                )
+                return {
+                    "summary": "Completed step 2 proof.",
+                    "evidence_kind": "analytical",
+                    "outcome": "supported",
+                    "claims_extracted": [
+                        {
+                            "claim_id": "C3",
+                            "statement": "Step 2 Lyapunov descent closes the bound.",
+                            "evidence_kind": "analytical",
+                            "depends_on": ["C1"],
+                        },
+                    ],
+                }
+
+            if role.endswith("Synthesizer"):
+                synth_round += 1
+                draft_file = _extract_draft_path(prompt)
+                if synth_round == 1:
+                    draft_file.parent.mkdir(parents=True, exist_ok=True)
+                    draft_file.write_text("# Draft v1\nInitial bound C1 and boundary C2.\n", encoding="utf-8")
+                    return {"summary": "Draft v1 written."}
+                if synth_round == 2:
+                    draft_file.write_text(
+                        "# Draft v2\nComplete proof C1 + C3 and lone-origin boundary C2.\n",
+                        encoding="utf-8",
+                    )
+                    return {"summary": "Draft v2 written."}
+                observed["presentation_prompt_seen"] = "PRESENTATION-ONLY REVISION" in prompt
+                return {
+                    "summary": "Draft v3 presentation revision via fallback.",
+                    "draft_markdown": (
+                        "# Final Answer (v3)\n"
+                        "Stability bound C1 and step 2 Lyapunov proof C3 hold for step size < 2/L; "
+                        "lone-origin boundary counterexample C2 applies at equality 2/L.\n"
+                    ),
+                    "claim_map": [
+                        {"claim_id": "C1", "location": "Section 1"},
+                        {"claim_id": "C2", "location": "Section 2"},
+                        {"claim_id": "C3", "location": "Section 1"},
+                    ],
+                }
+
+            if role.endswith("Final Verifier"):
+                final_ver_round += 1
+                assert "Information Firewall" in prompt
+                out_path = _extract_output_path(prompt)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                if final_ver_round == 1:
+                    out_path.write_text(
+                        "- **Verdict**: `revise`\n"
+                        "- **Repair Kind**: `research`\n"
+                        "- **Scope-Tagged Findings**:\n"
+                        "  - [draft] (gap): Step 2 convergence proof is missing.\n",
+                        encoding="utf-8",
+                    )
+                    return {
+                        "verdict": "revise",
+                        "repair_kind": "research",
+                        "rationale": "Missing proof for step 2; dispatch worker research.",
+                        "findings": [{"scope": "draft", "severity": "gap", "reason": "Step 2 convergence proof is missing."}],
+                    }
+                if final_ver_round == 2:
+                    out_path.write_text(
+                        "- **Verdict**: `revise`\n"
+                        "- **Repair Kind**: `presentation`\n"
+                        "- **Scope-Tagged Findings**:\n"
+                        "  - [draft] (gap): Clarify strict inequality vs equality boundary citation.\n",
+                        encoding="utf-8",
+                    )
+                    return {
+                        "verdict": "revise",
+                        "repair_kind": "presentation",
+                        "rationale": "Proofs are sound; tighten wording around equality boundary.",
+                        "findings": [
+                            {"scope": "draft", "severity": "gap", "reason": "Clarify strict inequality vs equality boundary citation."}
+                        ],
+                        "confirmed_claim_ids": ["C1", "C2", "C3"],
+                    }
+                out_path.write_text(
+                    "- **Verdict**: `pass`\n"
+                    "- **Repair Kind**: `none`\n"
+                    "- **Scope-Tagged Findings**: none\n"
+                    "- **Confirmed Claim IDs**: C1, C2, C3\n",
+                    encoding="utf-8",
+                )
+                return {
+                    "verdict": "pass",
+                    "repair_kind": "none",
+                    "rationale": "All claims independently verified against frozen draft.",
+                    "findings": [],
+                    "confirmed_claim_ids": ["C1", "C2", "C3"],
+                }
+
+            if role.endswith("Report Checker"):
+                checker_round += 1
+                assert "Stage-1 verifier report" in prompt
+                if checker_round == 1:
+                    return {
+                        "confirmation_status": "confirmed",
+                        "verdict": "revise",
+                        "repair_kind": "research",
+                        "rationale": "Stage-1 research gap finding is accurate.",
+                        "findings": [],
+                    }
+                if checker_round == 2:
+                    return {
+                        "confirmation_status": "confirmed",
+                        "verdict": "revise",
+                        "repair_kind": "presentation",
+                        "rationale": "Stage-1 presentation finding is accurate.",
+                        "findings": [],
+                    }
+                return {
+                    "confirmation_status": "confirmed",
+                    "verdict": "pass",
+                    "repair_kind": "none",
+                    "rationale": "Stage-1 pass confirmed with zero omitted defects.",
+                    "findings": [],
+                    "confirmed_claim_ids": ["C1", "C2", "C3"],
+                }
+
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _MockHandle(_run(), cid)
+
+    phases: list[str] = []
+    logs: list[str] = []
+    result = asyncio.run(
+        mod.run_ponder_workflow(
+            {
+                **opened["workflow_args"],
+                "python": sys.executable,
+                "model_tiers": model_tiers,
+            },
+            agent=mock_agent,
+            parallel=tracked_parallel,
+            phase=phases.append,
+            log=lambda *parts: logs.append(" ".join(str(p) for p in parts)),
+            conversation_id="conv-root",
+            step_index=7,
+        )
+    )
+
+    assert result["ok"] is True
+    assert result["status"] == "completed"
+    assert result["effort"] == "max"
+    assert result["enable_stage2_check_report"] is True
+    assert result["waves_used"] == 3
+    assert result["verify_rounds_used"] == 3
+    assert result["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
+    assert Path(result["final_file_path"]).is_file()
+    assert "Final Answer (v3)" in Path(result["final_file_path"]).read_text(encoding="utf-8")
+
+    claim_map = json.loads(Path(result["claim_map_path"]).read_text(encoding="utf-8"))
+    mapped_ids = {c["claim_id"]: c for c in claim_map["claims"]}
+    assert set(mapped_ids) == {"C1", "C2", "C3"}
+    assert all(c["current_trust"] == "supported" for c in mapped_ids.values())
+    assert len(claim_map["embedded_receipts"]) >= 2
+
+    assert observed["parallel_calls"] == 2
+    assert observed["local_verifier_had_anti_echo"] is True
+    assert observed["coord_saw_research_repair"] is True
+    assert observed["wave3_had_held_manifest"] is True
+    assert observed["presentation_prompt_seen"] is True
+
+    tier_by_role = dict(observed["roles_models"])
+    assert tier_by_role["Wave 0 Planner"] == "pro"
+    assert tier_by_role["W1 analyst_a"] == "flash"
+    assert tier_by_role["W1 scout_b"] == "flash"
+    assert tier_by_role["W2 Local Verifier"] == "pro"
+    assert tier_by_role["V3 Final Verifier"] == "pro"
+    assert tier_by_role["V3 Report Checker"] == "inherit"
+
+    final_status = _delphi_call(
+        project,
+        state_dir,
+        {"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id},
+    )
+    host_ids = [a["host_agent_id"] for a in final_status["assignments"] if a.get("host_agent_id")]
+    assert host_ids and all(hid.startswith("wf:conv-") for hid in host_ids)
+    assert final_status["echo_summary"]["duplicate_origin_count"] == 1
+    assert final_status["echo_summary"]["unique_origin_count_single_report"] == 1
+
+
+def test_ponder_workflow_honest_inconclusive_high_effort_skips_stage2_and_planner(tmp_path):
+    mod = _load_ponder_workflow()
+    project = tmp_path / "ponder-inconclusive"
+    state_dir, opened = _open_ponder_run(
+        project,
+        goal="Compare noisy empirical measurements",
+        effort="high",
+    )
+    run_id = opened["run_id"]
+    planned = _delphi_call(
+        project,
+        state_dir,
+        {
+            "project": str(project),
+            "workflow": "ponder_forge",
+            "action": "plan",
+            "run_id": run_id,
+            "input": {"tasks": [{"description": "Measure signal-to-noise ratio", "resolution": "open"}]},
+        },
+    )
+    board_id = planned["task_board"][0]["id"]
+
+    seen_roles: list[str] = []
+    coord_calls = 0
+
+    def mock_agent(*, prompt, schema, role, type_name, workspace, model):
+        nonlocal coord_calls
+        assert schema and type_name == "self" and workspace == "inherit" and model == "inherit"
+        seen_roles.append(role)
+
+        async def _run():
+            nonlocal coord_calls
+            if role.startswith("Coordinator"):
+                coord_calls += 1
+                if coord_calls == 1:
+                    return {
+                        "action": "dispatch_wave",
+                        "tasks": [
+                            {"agent": "emp_worker", "prompt": "Measure SNR.", "task_ids": [board_id]},
+                        ],
+                    }
+                return {
+                    "action": "draft_and_verify",
+                    "board_updates": [{"id": board_id, "resolution": "resolved"}],
+                }
+            if role == "W1 emp_worker":
+                return {
+                    "summary": "Variance too high to separate hypotheses.",
+                    "body": "Empirical probe: variance exceeds effect size.",
+                    "evidence_kind": "empirical",
+                    "outcome": "inconclusive",
+                    "claims_extracted": [
+                        {
+                            "claim_id": "U1",
+                            "statement": "Hypotheses H1 and H2 remain empirically inseparable.",
+                            "evidence_kind": "empirical",
+                        },
+                    ],
+                }
+            if role.endswith("Synthesizer"):
+                return {
+                    "summary": "Honest inconclusive summary.",
+                    "draft_markdown": "# Inconclusive Result\nCurrent measurements cannot separate H1 and H2.\n",
+                }
+            if role.endswith("Final Verifier"):
+                return {
+                    "verdict": "inconclusive",
+                    "repair_kind": "none",
+                    "rationale": "Draft honestly reports insufficient statistical power.",
+                    "findings": [],
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _MockHandle(_run(), f"inc-{len(seen_roles)}")
+
+    result = asyncio.run(
+        mod.run_ponder_workflow(
+            {**opened["workflow_args"], "python": sys.executable},
+            agent=mock_agent,
+            parallel=_mock_parallel,
+        )
+    )
+
+    assert result["ok"] is True
+    assert result["status"] == "completed"
+    assert result["effort"] == "high"
+    assert result["enable_stage2_check_report"] is False
+    assert result["claim_map_verification"] == {"checked": False, "reason": "kvasir_not_initialized"}
+    assert "Wave 0 Planner" not in seen_roles
+    assert not any("Report Checker" in r for r in seen_roles)
+
+
+def test_ponder_workflow_cross_check_fail_closed_and_budget_exhaustion_partials(tmp_path):
+    mod = _load_ponder_workflow()
+
+    # Case A: Wave budget exhausted when Coordinator keeps requesting dispatch_wave.
+    proj_a = tmp_path / "ponder-wave-exhaust"
+    _, open_a = _open_ponder_run(proj_a, goal="Keep searching forever", effort="high")
+
+    def agent_wave_exhaust(*, prompt, schema, role, type_name, workspace, model):
+        async def _run():
+            if role == "Wave 0 Planner":
+                return {"tasks": [{"description": "Open-ended search"}]}
+            if role.startswith("Coordinator"):
+                return {
+                    "action": "dispatch_wave",
+                    "tasks": [{"agent": "searcher", "prompt": "Search more"}],
+                }
+            return {"summary": "Partial notes.", "body": "Found initial clues."}
+
+        return _MockHandle(_run(), "wa")
+
+    res_a = asyncio.run(
+        mod.run_ponder_workflow(
+            {**open_a["workflow_args"], "python": sys.executable, "max_waves": 1},
+            agent=agent_wave_exhaust,
+            parallel=_mock_parallel,
+        )
+    )
+    assert res_a["ok"] is True
+    assert res_a["status"] == "partial"
+    assert res_a["reason"] == "wave_budget_exhausted"
+    assert res_a["waves_used"] == 1
+    assert Path(res_a["final_file_path"]).is_file()
+
+    # Case B: Verifier cross-check fails closed (structured says pass, written report says revise/research)
+    # while wave budget is exhausted -> MUST NOT prose-patch, finishes partial honestly.
+    proj_b = tmp_path / "ponder-crosscheck-exhaust"
+    state_b, open_b = _open_ponder_run(proj_b, goal="Check cross-check fail-closed", effort="high")
+    coord_b = 0
+
+    def agent_crosscheck(*, prompt, schema, role, type_name, workspace, model):
+        nonlocal coord_b
+
+        async def _run():
+            nonlocal coord_b
+            if role == "Wave 0 Planner":
+                return {"tasks": [{"description": "Verify main lemma"}]}
+            if role.startswith("Coordinator"):
+                coord_b += 1
+                st = _delphi_call(
+                    proj_b,
+                    state_b,
+                    {"project": str(proj_b), "workflow": "ponder_forge", "action": "status", "run_id": open_b["run_id"]},
+                )
+                bid = st["task_board"][0]["id"]
+                if coord_b == 1:
+                    return {
+                        "action": "dispatch_wave",
+                        "tasks": [{"agent": "w1", "prompt": "Investigate", "task_ids": [bid]}],
+                    }
+                return {
+                    "action": "draft_and_verify",
+                    "board_updates": [{"id": bid, "resolution": "resolved"}],
+                }
+            if role == "W1 w1":
+                return {"summary": "Draft lemma.", "body": "Initial sketch."}
+            if role.endswith("Synthesizer"):
+                return {"summary": "Draft.", "draft_markdown": "# Draft\nSketch only.\n"}
+            if role.endswith("Final Verifier"):
+                out_path = _extract_output_path(prompt)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(
+                    "- **Verdict**: `revise`\n"
+                    "- **Repair Kind**: `research`\n"
+                    "- **Scope-Tagged Findings**:\n"
+                    "  - [draft] (error): Proof gap requires additional derivation.\n",
+                    encoding="utf-8",
+                )
+                return {
+                    "verdict": "pass",
+                    "repair_kind": "none",
+                    "rationale": "Optimistic structured field contradicted by written report.",
+                    "findings": [],
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _MockHandle(_run(), "wb")
+
+    res_b = asyncio.run(
+        mod.run_ponder_workflow(
+            {
+                **open_b["workflow_args"],
+                "python": sys.executable,
+                "max_waves": 1,
+                "max_verify_rounds": 2,
+                "enable_stage2_check_report": False,
+            },
+            agent=agent_crosscheck,
+            parallel=_mock_parallel,
+        )
+    )
+    assert res_b["ok"] is True
+    assert res_b["status"] == "partial"
+    assert res_b["reason"] == "budget_exhausted_during_research_repair"
+    assert res_b["verify_rounds_used"] == 1
+    assert any("cross_check_upgraded_verdict:pass->revise" in w for w in res_b["verdicts"][0]["cross_check_warnings"])
+    assert any("cross_check_upgraded_repair_kind:none->research" in w for w in res_b["verdicts"][0]["cross_check_warnings"])
+
+    # Case C: Presentation verify budget exhausted -> finishes partial with verify_budget_exhausted.
+    proj_c = tmp_path / "ponder-verify-exhaust"
+    state_c, open_c = _open_ponder_run(proj_c, goal="Verify budget cap", effort="high")
+
+    def agent_verify_exhaust(*, prompt, schema, role, type_name, workspace, model):
+        async def _run():
+            if role == "Wave 0 Planner":
+                return {"tasks": [{"description": "Check formatting"}]}
+            if role.startswith("Coordinator"):
+                st = _delphi_call(
+                    proj_c,
+                    state_c,
+                    {"project": str(proj_c), "workflow": "ponder_forge", "action": "status", "run_id": open_c["run_id"]},
+                )
+                bid = st["task_board"][0]["id"]
+                return {
+                    "action": "draft_and_verify",
+                    "board_updates": [{"id": bid, "resolution": "resolved"}],
+                }
+            if role.endswith("Synthesizer"):
+                return {"summary": "Draft.", "draft_markdown": "# Draft\nStill missing citation labels.\n"}
+            if role.endswith("Final Verifier"):
+                return {
+                    "verdict": "revise",
+                    "repair_kind": "presentation",
+                    "rationale": "Citation labels still missing.",
+                    "findings": [{"scope": "draft", "severity": "gap", "reason": "Missing citation labels."}],
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _MockHandle(_run(), "wc")
+
+    res_c = asyncio.run(
+        mod.run_ponder_workflow(
+            {
+                **open_c["workflow_args"],
+                "python": sys.executable,
+                "max_verify_rounds": 2,
+                "enable_stage2_check_report": False,
+            },
+            agent=agent_verify_exhaust,
+            parallel=_mock_parallel,
+        )
+    )
+    assert res_c["ok"] is True
+    assert res_c["status"] == "partial"
+    assert res_c["reason"] == "verify_budget_exhausted"
+    assert res_c["verify_rounds_used"] == 2
+
+    # Case D: Coordinator explicitly requests partial_finish before drafting.
+    proj_d = tmp_path / "ponder-explicit-partial"
+    _, open_d = _open_ponder_run(proj_d, goal="External data unavailable", effort="high")
+
+    def agent_explicit_partial(*, prompt, schema, role, type_name, workspace, model):
+        async def _run():
+            if role == "Wave 0 Planner":
+                return {"tasks": [{"description": "Inspect external benchmark"}]}
+            return {
+                "action": "partial_finish",
+                "reason": "upstream_dataset_missing",
+                "summary": "Benchmark archive is absent from workspace.",
+            }
+
+        return _MockHandle(_run(), "wd")
+
+    res_d = asyncio.run(
+        mod.run_ponder_workflow(
+            {**open_d["workflow_args"], "python": sys.executable},
+            agent=agent_explicit_partial,
+            parallel=_mock_parallel,
+        )
+    )
+    assert res_d["ok"] is True
+    assert res_d["status"] == "partial"
+    assert res_d["reason"] == "upstream_dataset_missing"
+    assert res_d["waves_used"] == 0
+    final_d = Path(res_d["final_file_path"]).read_text(encoding="utf-8")
+    assert "upstream_dataset_missing" in final_d
+    assert "Benchmark archive is absent from workspace." in final_d
