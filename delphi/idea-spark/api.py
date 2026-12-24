@@ -141,13 +141,17 @@ def _contracts(room_id: str, mode: str) -> dict:
     })
 
 
-def _room_artifacts(room_id: str) -> list[dict]:
+def _room_artifacts(room_id: str, conn: sqlite3.Connection | None = None) -> list[dict]:
+    query = (
+        "select artifact_id, artifact_type, producer_agent, title, file_path, status from artifacts "
+        "where room_id=? order by rowid desc"
+    )
+    if conn is not None:
+        return [dict(x) for x in conn.execute(query, (room_id,))]
     db = IdeaSparkStore().db_path
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
-        conn.row_factory = sqlite3.Row
-        return [dict(x) for x in conn.execute(
-            "select artifact_id, artifact_type, producer_agent, title, file_path, status from artifacts "
-            "where room_id=? order by rowid desc", (room_id,))]
+    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as ro_conn:
+        ro_conn.row_factory = sqlite3.Row
+        return [dict(x) for x in ro_conn.execute(query, (room_id,))]
 
 
 def _status(args: dict) -> dict:
@@ -158,9 +162,7 @@ def _status(args: dict) -> dict:
     db = IdeaSparkStore().db_path
     with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
         conn.row_factory = sqlite3.Row
-        artifacts = [dict(x) for x in conn.execute(
-            "select artifact_id, artifact_type, producer_agent, title, file_path, status from artifacts "
-            "where room_id=? order by rowid desc", (args["room_id"],))]
+        artifacts = _room_artifacts(args["room_id"], conn=conn)
         counts = {name: conn.execute(f"select count(*) from {name} where room_id=?", (args["room_id"],)).fetchone()[0]
                   for name in ("artifacts", "messages", "gates", "open_needs")}
         gate = conn.execute("select gate_id, gate_type, decision from gates where room_id=? order by rowid desc limit 1",
