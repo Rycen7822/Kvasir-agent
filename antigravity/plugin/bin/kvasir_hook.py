@@ -145,7 +145,7 @@ def handle_pre_read_file(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _is_forbidden_project_dir(project_dir: Path) -> bool:
+def _is_forbidden_project_dir(project_dir: Path, tool_name: str | None = None) -> bool:
     env_plugin = _resolve_path(os.environ.get("PLUGIN_ROOT"))
     if any(project_dir.is_relative_to(root) for root in (env_plugin, PLUGIN_DIR) if root is not None):
         return True
@@ -160,6 +160,8 @@ def _is_forbidden_project_dir(project_dir: Path) -> bool:
     except OSError:
         pass
     if project_dir == source_root:
+        if tool_name == "ka_delphi" and (source_root / ".agents" / "skills" / "delphi-idea-spark").is_dir():
+            return False
         return True
     return not any(part in {".work", "tmp", "temp"} for part in project_dir.relative_to(source_root).parts)
 
@@ -267,12 +269,13 @@ def handle_pre_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
         project_dir = project_path.resolve()
     except OSError:
         return _deny(f"kvasir-agent_core could not resolve `project` directory: {project_raw}.")
-    if _is_forbidden_project_dir(project_dir):
+    tool_name = args.get("ToolName") if isinstance(args.get("ToolName"), str) else None
+    if _is_forbidden_project_dir(project_dir, tool_name=tool_name):
         return _deny(
             f"Blocked kvasir-agent_core call: `project` ({project_dir}) points inside the Kvasir "
             "plugin/source installation directory. Pass the target research project directory instead."
         )
-    if args.get("ToolName") == "ka_experiment" and arguments.get("action") == "run":
+    if tool_name == "ka_experiment" and arguments.get("action") == "run":
         return _check_active_cycle_run_tracker(project_dir, arguments)
     return {}
 

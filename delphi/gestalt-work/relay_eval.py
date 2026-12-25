@@ -674,6 +674,7 @@ def evaluate_relay_candidate(
                 },
             )
 
+        gate_cfg = config.get("promotion_gate")
         snapshot_dir = relay_dir / "candidates" / keep_hash
         with _file_lock(relay_dir / "relay.lock"):
             rec = store.record_relay_eval(
@@ -689,6 +690,7 @@ def evaluate_relay_candidate(
                 snapshot_dir=str(snapshot_dir),
                 direction=direction,
                 diversity_top_m=diversity_top_m,
+                defer_promotion=bool(gate_cfg),
             )
             pruned_set = set(rec.get("pruned_snapshot_dirs") or [])
             if rec.get("updated_candidate_snapshot") or (
@@ -711,8 +713,44 @@ def evaluate_relay_candidate(
                 if old_dir not in protected_dirs and old_dir.is_relative_to((relay_dir / "candidates").resolve()):
                     force_rmtree(old_dir)
 
+        promotion_decision: dict[str, Any] | None = None
+        if gate_cfg and rec.get("deferred_promotion"):
+            confirm_results: list[dict[str, Any]] = []
+            if not store.relay_pair_deterministic(run_id, keep_hash, exact_keep_digest):
+                for _ in range(int(gate_cfg.get("confirm_runs", 2))):
+                    confirm_results.append(
+                        evaluate_clean_overlay(
+                            base_dir,
+                            cand_source,
+                            keep_files,
+                            eval_cmd,
+                            verify_scratch,
+                            timeout_seconds,
+                        )
+                    )
+            with _file_lock(relay_dir / "relay.lock"):
+                confirmed = store.confirm_relay_promotion(
+                    run_id,
+                    agent_id=agent_id,
+                    slot_idx=slot_idx,
+                    wave=wave,
+                    keep_hash=keep_hash,
+                    exact_keep_digest=exact_keep_digest,
+                    confirm_results=confirm_results,
+                    snapshot_dir=str(snapshot_dir),
+                    direction=direction,
+                )
+                if confirmed["promoted"]:
+                    best_dir.mkdir(parents=True, exist_ok=True)
+                    overlay_keep_files(cand_source, best_dir, keep_files)
+            rec["improved_global"] = bool(confirmed["promoted"])
+            rec["incumbent_score"] = confirmed["incumbent_score"]
+            rec["incumbent_hash"] = confirmed["incumbent_hash"]
+            rec["incumbent_agent_id"] = confirmed["incumbent_agent_id"]
+            promotion_decision = confirmed["decision"]
+
         store.refresh_index(run_id)
-        return {
+        out = {
             "ok": True,
             "eval_id": rec["eval_id"],
             "score": rec["score"],
@@ -726,6 +764,10 @@ def evaluate_relay_candidate(
             "duration_ms": duration_ms,
             "output_tail": eval_res["output_tail"],
         }
+        if promotion_decision is not None:
+            out["screening_lead"] = not rec["improved_global"]
+            out["promotion_decision"] = promotion_decision
+        return out
     finally:
         if temp_override_dir is not None:
             force_rmtree(temp_override_dir)

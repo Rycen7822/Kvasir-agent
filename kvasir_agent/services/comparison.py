@@ -5,7 +5,9 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import math
 
+from .apparatus import summarize_apparatus_drift
 from .evidence_contracts import EvidenceError, validate_document
+from .promotion import evaluate_promotion
 
 
 def file_reference(item):
@@ -21,7 +23,7 @@ def environment_settings(environment):
 
 def protocol_settings(protocol):
     return {**{key: value for key, value in protocol.items()
-              if key not in {"declared_at", "timing", "environment_digest"}},
+              if key not in {"declared_at", "timing", "environment_digest", "apparatus_amendment_reason"}},
             "datasets": [file_reference(item) for item in protocol["datasets"]],
             "evaluator": file_reference(protocol["evaluator"]),
             "method_inputs": {role: [file_reference(item) for item in items]
@@ -70,8 +72,10 @@ def protocol_issues(protocol, spec, environment):
 def compare(service, protocol):
     """Inspect all attempts under the declared protocol ID/version, including failures."""
     validate_document(protocol, "comparison")
+    eval_mode = protocol.get("evaluation_mode", "confirmatory")
+    replay_screening = eval_mode == "paired_replay_screening"
     key = (protocol["protocol_id"], protocol.get("version"))
-    attempts, issues, slots = [], [], defaultdict(list)
+    attempts, issues, slots, matched_records = [], [], defaultdict(list), []
     counts = Counter()
     for path in sorted(service.state.path("runs").glob("*/run.json")):
         try:
@@ -83,6 +87,7 @@ def compare(service, protocol):
         saved = record.get("protocol")
         if not isinstance(saved, dict) or (saved.get("protocol_id"), saved.get("version")) != key:
             continue
+        matched_records.append(record)
         spec = record["spec"]
         role = "baseline" if spec["purpose"] == "baseline" else "candidate"
         pair_id = spec["comparison"]["pair_id"]
@@ -90,14 +95,20 @@ def compare(service, protocol):
         if protocol_settings(saved) != protocol_settings(protocol):
             failures.append("protocol_snapshot_mismatch")
         origin = spec.get("result_origin", {"kind": "unknown"})
-        if origin["kind"] in {"cached", "replayed"}:
+        if origin["kind"] == "cached":
             failures.append("reused_result_not_independent")
+        elif origin["kind"] == "replayed":
+            if not replay_screening:
+                failures.append("reused_result_not_independent")
+            elif not origin.get("source_run_id"):
+                failures.append("replay_missing_source_run_id")
         failures += protocol_issues(protocol, spec, record["environment"])
         row = {"run_id": record["run_id"], "pair_id": pair_id, "role": role,
                "seed": spec["seed"], "seed_evidence": "declared", "status": record["status"],
                "metric": record.get("metric"), "issues": sorted(set(failures)),
                "idempotency_key": record.get("idempotency_key"), "result_origin": origin,
                "independence": "not_assessed",
+               "apparatus_digest": (record.get("apparatus") or {}).get("digest") if isinstance(record.get("apparatus"), dict) else None,
                "created_at": record["created_at"], "finished_at": record.get("finished_at"),
                "cost": service.observations(record)["cost"]}
         attempts.append(row)
@@ -108,7 +119,7 @@ def compare(service, protocol):
             counts["valid"] += 1
         else:
             counts["excluded"] += 1
-    deltas, paired = [], []
+    deltas, paired, cand_obs, base_obs = [], [], [], []
     for pair in protocol["pairs"]:
         baseline = slots[(pair["pair_id"], "baseline")]
         candidate = slots[(pair["pair_id"], "candidate")]
@@ -120,15 +131,27 @@ def compare(service, protocol):
         if c["spec"].get("baseline_run_id") != b["run_id"]:
             issues.append(f"{pair['pair_id']}:baseline_pair_mismatch")
             continue
+        if replay_screening:
+            b_src = (b["spec"].get("result_origin") or {}).get("source_run_id")
+            c_src = (c["spec"].get("result_origin") or {}).get("source_run_id")
+            if not b_src or not c_src or b_src != c_src:
+                issues.append(f"{pair['pair_id']}:replay_source_mismatch")
+                continue
         delta = c["metric"] - b["metric"]
         improvement = delta if protocol["metric"]["direction"] == "maximize" else -delta
         if not math.isfinite(improvement):
             issues.append(f"{pair['pair_id']}:nonfinite_difference")
             continue
         deltas.append(improvement)
-        paired.append({**pair, "baseline_run_id": b["run_id"], "candidate_run_id": c["run_id"],
-                       "baseline": b["metric"], "candidate": c["metric"], "difference": delta,
-                       "directional_improvement": improvement})
+        for rec, target in ((b, base_obs), (c, cand_obs)):
+            ov = rec.get("clean_overlay_result") if isinstance(rec.get("clean_overlay_result"), dict) else {}
+            target.append({"score": rec["metric"], "code_digest": ov.get("keep_hash_exact") or ov.get("keep_hash")})
+        pair_row = {**pair, "baseline_run_id": b["run_id"], "candidate_run_id": c["run_id"],
+                    "baseline": b["metric"], "candidate": c["metric"], "difference": delta,
+                    "directional_improvement": improvement}
+        if replay_screening:
+            pair_row["source_run_id"] = (c["spec"].get("result_origin") or {}).get("source_run_id")
+        paired.append(pair_row)
     if not attempts:
         issues.append("protocol_not_referenced")
     counts.update(expected_pairs=len(protocol["pairs"]), paired=len(paired),
@@ -152,21 +175,48 @@ def compare(service, protocol):
         "censored_attempts": censored_attempts,
         "censored_rate": (censored_attempts / counts["attempted"]) if counts["attempted"] else 0.0,
     }
-    validation_reuse_warning = (
-        "Retrospective protocol or reused/cached results risk validation-set contamination; "
-        "confirm on an untouched holdout or fresh runs."
-        if protocol["timing"] == "retrospective" or counts["declared_reused"] > 0
-        else None
-    )
+    if replay_screening:
+        validation_reuse_warning = (
+            "Paired replay screening reuses frozen upstream artifacts (non-confirmatory); "
+            "promotion to incumbent requires fresh confirmation runs."
+        )
+    elif protocol["timing"] == "retrospective" or counts["declared_reused"] > 0:
+        validation_reuse_warning = (
+            "Retrospective protocol or reused/cached results risk validation-set contamination; "
+            "confirm on an untouched holdout or fresh runs."
+        )
+    else:
+        validation_reuse_warning = None
     cost_separation = {
         "run_entries": scope_counts["run"],
         "search_entries": scope_counts["search"],
         "selected_candidate_entries": scope_counts["selected_candidate"],
         "search_cost_reported": scope_counts["search"] > 0,
     }
+    apparatus_diagnostics = summarize_apparatus_drift(matched_records, protocol=protocol)
+    promotion_diagnostics = (
+        evaluate_promotion(
+            cand_obs,
+            base_obs,
+            direction=protocol["metric"]["direction"],
+            paired_deltas=deltas,
+            min_se_multiple=float(protocol.get("min_se_multiple", 1.0)),
+            require_confirmation=replay_screening,
+            allow_deterministic_skip=not replay_screening,
+        )
+        if cand_obs and base_obs
+        else None
+    )
+    if replay_screening and isinstance(promotion_diagnostics, dict):
+        promotion_diagnostics["promotion_allowed"] = False
     evidence = {"protocol_id": protocol["protocol_id"], "protocol": protocol, "attempts": attempts,
                 "denominator": dict(counts), "pairs": paired,
                 "descriptive": {"mean_directional_improvement": sum(x / len(deltas) for x in deltas) if deltas else None},
+                "evaluation_mode": eval_mode,
+                "confirmatory_eligible": not replay_screening,
+                "promotion_allowed": not replay_screening,
+                "promotion_diagnostics": promotion_diagnostics,
+                "apparatus_diagnostics": apparatus_diagnostics,
                 "censoring": censoring,
                 "validation_reuse_warning": validation_reuse_warning,
                 "cost_separation": cost_separation,

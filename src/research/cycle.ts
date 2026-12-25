@@ -34,6 +34,7 @@ export interface DecisionOptions {
   scopeStatus?: CycleScopeStatus;
   prevOutcome?: string;
   incumbent?: Omit<CycleIncumbent, "round">;
+  screeningLead?: Omit<CycleIncumbent, "round">;
   diagnosticLead?: Omit<CycleDiagnosticLead, "round">;
   cleanReset?: boolean;
   stretchTarget?: string;
@@ -504,15 +505,35 @@ export class ResearchCycle {
       ledgerChanged = true;
     }
     if (options?.incumbent) {
+      const checkIds = [options.incumbent.runId, ...(options.incumbent.confirmationRunIds || [])].filter((id): id is string => Boolean(id));
+      for (const rid of checkIds) {
+        try {
+          const recPath = join(store.state.project, "Kvasir-agent", "runs", rid, "run.json");
+          const rec = JSON.parse(await readFile(recPath, "utf8")) as { spec?: { result_origin?: { kind?: string } } };
+          if (rec?.spec?.result_origin?.kind === "replayed") {
+            throw new Error(`Replayed run ${rid} cannot promote incumbent directly; record as screening_lead and confirm on fresh runs.`);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.includes("cannot promote incumbent directly")) throw err;
+        }
+      }
       store.state.incumbent = {
         round: store.state.round,
         ...options.incumbent,
         gitRef: options.incumbent.gitRef || await gitHead(store.state.project),
       };
+      store.state.screeningLead = undefined;
       if (prev) {
         prev.incumbent = true;
         if (options.incumbent.metric) prev.metric = options.incumbent.metric;
       }
+      ledgerChanged = true;
+    } else if (options?.screeningLead) {
+      store.state.screeningLead = {
+        round: store.state.round,
+        ...options.screeningLead,
+        gitRef: options.screeningLead.gitRef || await gitHead(store.state.project),
+      };
       ledgerChanged = true;
     }
     if (options?.diagnosticLead) {

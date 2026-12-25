@@ -28,6 +28,7 @@ export interface CycleIncumbent {
   summary: string;
   metric?: string;
   runId?: string;
+  confirmationRunIds?: string[];
   candidatePath?: string;
   gitRef?: string;
 }
@@ -61,6 +62,7 @@ export interface CycleState {
   pivotsUsed?: number;
   supplementsByDirection?: Record<string, number>;
   incumbent?: CycleIncumbent;
+  screeningLead?: CycleIncumbent;
   diagnosticLeads?: CycleDiagnosticLead[];
   ledger?: CycleLedgerEntry[];
 }
@@ -282,20 +284,24 @@ function cell(value: string | undefined, max = 90): string {
   return (value || "-").replace(/[\r\n|]+/g, " ").trim().slice(0, max) || "-";
 }
 
+function leadDetails(lead: CycleIncumbent, full = false): string {
+  return [
+    `round ${lead.round}`,
+    lead.metric ? `metric=${lead.metric}` : "",
+    lead.runId ? `run=${lead.runId}` : "",
+    ...(full ? [lead.gitRef ? `git=${lead.gitRef}` : "", lead.candidatePath ? `path=${lead.candidatePath}` : ""] : []),
+  ].filter(Boolean).join(", ");
+}
+
 export function renderLedger(state: CycleState): string {
   const lines = ["# Research Cycle Ledger", ""];
   if (state.incumbent) {
-    const inc = state.incumbent;
-    const details = [
-      `round ${inc.round}`,
-      inc.metric ? `metric=${inc.metric}` : "",
-      inc.runId ? `run=${inc.runId}` : "",
-      inc.gitRef ? `git=${inc.gitRef}` : "",
-      inc.candidatePath ? `path=${inc.candidatePath}` : "",
-    ].filter(Boolean).join(", ");
-    lines.push(`- **Current incumbent**: ${inc.summary} (${details})`);
+    lines.push(`- **Current incumbent**: ${state.incumbent.summary} (${leadDetails(state.incumbent, true)})`);
   } else {
     lines.push("- **Current incumbent**: none recorded");
+  }
+  if (state.screeningLead) {
+    lines.push(`- **Screening lead (unconfirmed)**: ${state.screeningLead.summary} (${leadDetails(state.screeningLead)})`);
   }
   const { policy, maxPivots, maxSupplementsPerDirection } = contractLimits(state);
   const pivotsUsed = state.pivotsUsed || 0;

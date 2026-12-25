@@ -16,6 +16,7 @@ import uuid
 
 from delphi.api import write_json
 from kvasir_agent.services.clean_overlay import validate_relative_keep_path
+from kvasir_agent.services.promotion import deduplicate_observations, evaluate_promotion, pooled_within_sd
 from .relay_engine import MIN_ABSOLUTE_SCORE_DELTA as _RELAY_SCORE_EPS, is_better as _is_better_score
 from .verifier import verify_publication
 
@@ -121,6 +122,47 @@ def _note_echo_fingerprint(
         "details": _norm_note_text(details),
     }
     return hashlib.sha256(canonical(payload).encode("utf-8")).hexdigest()[:16]
+
+
+def normalize_promotion_gate(raw: Any) -> dict | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("promotion_gate must be a JSON object")
+    allowed = {"confirm_runs", "min_se_multiple", "prior_spread", "se_floor", "must_not_regress_gates"}
+    extra = sorted(set(raw) - allowed)
+    if extra:
+        raise ValueError(f"Unsupported promotion_gate fields: {', '.join(extra)}")
+    confirm_runs = raw.get("confirm_runs", 2)
+    if type(confirm_runs) is not int or not 1 <= confirm_runs <= 5:
+        raise ValueError("promotion_gate.confirm_runs must be an integer from 1 to 5")
+    out: dict[str, Any] = {"confirm_runs": confirm_runs}
+    for key, low, high, default in (
+        ("min_se_multiple", 0.0, 10.0, 1.0),
+        ("prior_spread", 0.0, 1e9, 0.0),
+        ("se_floor", 0.0, 1e6, 1e-9),
+    ):
+        val = raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or not low <= float(val) <= high:
+            raise ValueError(f"promotion_gate.{key} must be a finite number in [{low}, {high}]")
+        out[key] = float(val)
+    raw_gates = raw.get("must_not_regress_gates")
+    if raw_gates is not None:
+        if not isinstance(raw_gates, dict) or len(raw_gates) > 20:
+            raise ValueError("promotion_gate.must_not_regress_gates must be an object with at most 20 gates")
+        norm_gates: dict[str, dict[str, Any]] = {}
+        for gname, gspec in raw_gates.items():
+            if not isinstance(gname, str) or not gname.strip() or not isinstance(gspec, dict):
+                raise ValueError("Each must_not_regress_gates entry must map a non-empty name to an object")
+            gdir = gspec.get("direction", "maximize")
+            if gdir not in {"maximize", "minimize"}:
+                raise ValueError(f"Gate {gname!r} direction must be maximize or minimize")
+            gthr = gspec.get("threshold")
+            if isinstance(gthr, bool) or not isinstance(gthr, (int, float)) or not math.isfinite(float(gthr)):
+                raise ValueError(f"Gate {gname!r} threshold must be a finite number")
+            norm_gates[gname.strip()] = {"direction": gdir, "threshold": float(gthr)}
+        out["must_not_regress_gates"] = norm_gates
+    return out
 
 
 class GestaltStore:
@@ -522,8 +564,9 @@ class GestaltStore:
         taper_width = _int_in(raw.get("taper_width", 1), "taper_width", 1, worker_count)
         diversity_top_m = _int_in(raw.get("diversity_top_m", 2), "diversity_top_m", 1, 4)
         stagger = _int_in(raw.get("stagger_seconds", 5), "stagger_seconds", 0, 120)
+        promotion_gate = normalize_promotion_gate(raw.get("promotion_gate"))
 
-        return {
+        normalized = {
             "keep_files": keep_files,
             "eval_cmd": eval_cmd,
             "direction": direction,
@@ -543,6 +586,9 @@ class GestaltStore:
             "diversity_top_m": diversity_top_m,
             "stagger_seconds": stagger,
         }
+        if promotion_gate is not None:
+            normalized["promotion_gate"] = promotion_gate
+        return normalized
 
     def open(
         self,
@@ -1897,6 +1943,7 @@ class GestaltStore:
         direction: str,
         diversity_top_m: int,
         exact_keep_digest: str | None = None,
+        defer_promotion: bool = False,
     ) -> dict:
         if isinstance(score, bool) or not math.isfinite(float(score)):
             raise ValueError("Relay evaluation score must be finite")
@@ -1925,7 +1972,8 @@ class GestaltStore:
                 improved_leg = _is_better_score(score_f, leg_best, eff_dir)
 
             incumbent_raw = config.get("incumbent_score", config.get("baseline_score"))
-            improved_global = incumbent_raw is None or _is_better_score(score_f, float(incumbent_raw), eff_dir)
+            beats_incumbent = incumbent_raw is None or _is_better_score(score_f, float(incumbent_raw), eff_dir)
+            improved_global = bool(beats_incumbent and not defer_promotion)
 
             conn.execute(
                 "insert into relay_evals("
@@ -1976,6 +2024,7 @@ class GestaltStore:
                 config["incumbent_agent_id"] = agent_id
                 config["incumbent_hash"] = keep_hash_s
                 config["pool_consecutive_stalls"] = 0
+                config.pop("screening_lead", None)
                 conn.execute(
                     "update runs set config_json=? where run_id=?",
                     (canonical(config), run_id),
@@ -1985,6 +2034,30 @@ class GestaltStore:
                     run_id,
                     agent_id,
                     "relay_incumbent",
+                    {
+                        "eval_id": eval_id,
+                        "agent_id": agent_id,
+                        "score": score_f,
+                        "keep_hash": keep_hash_s,
+                    },
+                )
+            elif beats_incumbent and defer_promotion:
+                config["screening_lead"] = {
+                    "eval_id": eval_id,
+                    "agent_id": agent_id,
+                    "score": score_f,
+                    "keep_hash": keep_hash_s,
+                    "exact_keep_digest": str(exact_keep_digest) if exact_keep_digest is not None else None,
+                }
+                conn.execute(
+                    "update runs set config_json=? where run_id=?",
+                    (canonical(config), run_id),
+                )
+                self._event(
+                    conn,
+                    run_id,
+                    agent_id,
+                    "relay_screening_lead",
                     {
                         "eval_id": eval_id,
                         "agent_id": agent_id,
@@ -2022,12 +2095,189 @@ class GestaltStore:
                 "score": score_f,
                 "keep_hash": keep_hash_s,
                 "improved_leg": bool(improved_leg),
+                "beats_incumbent": bool(beats_incumbent),
+                "deferred_promotion": bool(beats_incumbent and defer_promotion),
                 "improved_global": bool(improved_global),
                 "incumbent_score": config.get("incumbent_score"),
                 "incumbent_hash": config.get("incumbent_hash"),
                 "incumbent_agent_id": config.get("incumbent_agent_id"),
                 "pruned_snapshot_dirs": pruned_dirs,
                 "updated_candidate_snapshot": bool(updated_cand and str(snapshot_dir) not in pruned_dirs),
+            }
+
+    @staticmethod
+    def _relay_pair_observations(
+        conn: sqlite3.Connection,
+        run_id: str,
+        config: dict[str, Any],
+        keep_hash: str,
+        exact_keep_digest: str | None,
+    ) -> tuple[list[Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        rows = conn.execute(
+            "select score, keep_hash, exact_keep_digest from relay_evals where run_id=?",
+            (run_id,),
+        ).fetchall()
+        cand_obs = [
+            {"score": float(r[0]), "code_digest": str(r[2] or r[1])}
+            for r in rows
+            if (exact_keep_digest and r[2] == exact_keep_digest) or r[1] == keep_hash
+        ]
+        inc_hash = str(config.get("incumbent_hash") or config.get("baseline_hash") or "")
+        inc_obs = [
+            {"score": float(r[0]), "code_digest": str(r[2] or r[1])}
+            for r in rows
+            if inc_hash and r[1] == inc_hash
+        ]
+        if not inc_obs and (config.get("incumbent_score") is not None or config.get("baseline_score") is not None):
+            inc_score = float(config.get("incumbent_score", config.get("baseline_score", 0.0)))
+            inc_obs = [{"score": inc_score, "code_digest": str(config.get("baseline_exact_digest") or inc_hash or "baseline")}]
+        return rows, cand_obs, inc_obs
+
+    def relay_pair_deterministic(self, run_id: str, keep_hash: str, exact_keep_digest: str | None) -> bool:
+        """Check whether both candidate and incumbent already have >=2 identical deterministic evals."""
+        with self.connect() as conn:
+            run = self._run(conn, run_id)
+            config = json.loads(run.get("config_json") or "{}")
+            if not (config.get("incumbent_hash") or config.get("baseline_hash")):
+                return False
+            _, cand_obs, inc_obs = self._relay_pair_observations(conn, run_id, config, keep_hash, exact_keep_digest)
+            return deduplicate_observations(cand_obs)[1] and deduplicate_observations(inc_obs)[1]
+
+    def confirm_relay_promotion(
+        self,
+        run_id: str,
+        *,
+        agent_id: str,
+        slot_idx: int,
+        wave: int,
+        keep_hash: str,
+        exact_keep_digest: str | None,
+        confirm_results: list[dict[str, Any]],
+        snapshot_dir: str,
+        direction: str,
+    ) -> dict:
+        """Record fresh confirmation evals and decide screening_lead -> confirmed_incumbent promotion."""
+        keep_hash_s = str(keep_hash)
+        now_ns = time.time_ns()
+        with self.connect(write=True) as conn:
+            run = self._run(conn, run_id)
+            self._worker(conn, run_id, agent_id)
+            config = json.loads(run.get("config_json") or "{}")
+            eff_dir = direction or str(config.get("direction", "minimize"))
+            gate_cfg = config.get("promotion_gate") or {}
+            last_eval_id: str | None = None
+            fresh_obs: list[dict[str, Any]] = []
+            for idx, item in enumerate(confirm_results):
+                sc = float(item["score"])
+                eid = identity("eval")
+                last_eval_id = eid
+                conn.execute(
+                    "insert into relay_evals("
+                    "eval_id,run_id,agent_id,slot_idx,wave,score,keep_hash,exact_keep_digest,"
+                    "improved_leg,improved_global,duration_ms,candidate_dir,created_ns"
+                    ") values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        eid,
+                        run_id,
+                        agent_id,
+                        int(slot_idx),
+                        int(wave),
+                        sc,
+                        keep_hash_s,
+                        str(exact_keep_digest) if exact_keep_digest is not None else None,
+                        0,
+                        0,
+                        int(item.get("duration_ms", 0)),
+                        None,
+                        now_ns + idx + 1,
+                    ),
+                )
+                fresh_obs.append({"score": sc, "code_digest": str(exact_keep_digest or keep_hash_s)})
+
+            all_rows, cand_obs, inc_obs = self._relay_pair_observations(conn, run_id, config, keep_hash_s, exact_keep_digest)
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for r in all_rows:
+                key = str(r[2] or r[1])
+                grouped.setdefault(key, []).append({"score": float(r[0]), "code_digest": key})
+            sigma = pooled_within_sd([
+                [obs["score"] for obs in deduplicate_observations(items)[0]]
+                for items in grouped.values()
+            ])
+            if not inc_obs:
+                inc_obs = [{"score": 0.0, "code_digest": "baseline"}]
+
+            decision = evaluate_promotion(
+                cand_obs,
+                inc_obs,
+                direction=eff_dir,
+                pooled_sd=sigma,
+                prior_spread=float(gate_cfg.get("prior_spread", 0.0)),
+                se_floor=float(gate_cfg.get("se_floor", 1e-9)),
+                min_se_multiple=float(gate_cfg.get("min_se_multiple", 1.0)),
+                require_confirmation=True,
+                fresh_obs=fresh_obs if fresh_obs else None,
+                must_not_regress_gates=gate_cfg.get("must_not_regress_gates"),
+            )
+            promoted = decision["status"] == "promote"
+            config.pop("screening_lead", None)
+            config["last_promotion_decision"] = decision
+            if promoted:
+                confirmed_score = float(decision["candidate_mean"])
+                config["incumbent_score"] = confirmed_score
+                config["incumbent_agent_id"] = agent_id
+                config["incumbent_hash"] = keep_hash_s
+                config["pool_consecutive_stalls"] = 0
+                if last_eval_id is not None:
+                    conn.execute(
+                        "update relay_evals set improved_global=1 where run_id=? and eval_id=?",
+                        (run_id, last_eval_id),
+                    )
+                else:
+                    conn.execute(
+                        "update relay_evals set improved_global=1 where run_id=? and eval_id=("
+                        "select eval_id from relay_evals where run_id=? and keep_hash=? order by created_ns desc limit 1)",
+                        (run_id, run_id, keep_hash_s),
+                    )
+                conn.execute(
+                    "insert or replace into relay_candidates("
+                    "run_id,keep_hash,score,agent_id,slot_idx,wave,snapshot_dir,created_ns"
+                    ") values(?,?,?,?,?,?,?,?)",
+                    (run_id, keep_hash_s, confirmed_score, agent_id, int(slot_idx), int(wave), str(snapshot_dir), now_ns),
+                )
+                self._event(
+                    conn,
+                    run_id,
+                    agent_id,
+                    "relay_incumbent",
+                    {
+                        "agent_id": agent_id,
+                        "score": confirmed_score,
+                        "keep_hash": keep_hash_s,
+                        "promotion_decision": decision,
+                    },
+                )
+            else:
+                self._event(
+                    conn,
+                    run_id,
+                    agent_id,
+                    "relay_promotion_rejected",
+                    {
+                        "agent_id": agent_id,
+                        "keep_hash": keep_hash_s,
+                        "promotion_decision": decision,
+                    },
+                )
+            conn.execute(
+                "update runs set config_json=? where run_id=?",
+                (canonical(config), run_id),
+            )
+            return {
+                "promoted": promoted,
+                "decision": decision,
+                "incumbent_score": config.get("incumbent_score"),
+                "incumbent_hash": config.get("incumbent_hash"),
+                "incumbent_agent_id": config.get("incumbent_agent_id"),
             }
 
     def record_relay_leg_complete(
@@ -2177,6 +2427,16 @@ class GestaltStore:
                 "relay_dir": config.get("relay_dir"),
                 "base_dir": config.get("base_dir"),
                 "score_history": score_history,
+                **(
+                    {"screening_lead": config["screening_lead"]}
+                    if config.get("screening_lead") is not None
+                    else {}
+                ),
+                **(
+                    {"last_promotion_decision": config["last_promotion_decision"]}
+                    if config.get("last_promotion_decision") is not None
+                    else {}
+                ),
             }
 
     def refresh_index(self, run_id: str) -> None:

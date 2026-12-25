@@ -13,7 +13,7 @@ import uuid
 
 from delphi.api import check_fields, next_call, templates, text, write_json
 from kvasir_agent.services.clean_overlay import validate_relative_keep_path, verify_regular_keep_files
-from .store import GestaltStore
+from .store import GestaltStore, normalize_promotion_gate
 
 
 POLICY = Path(__file__).with_name("policy.md")
@@ -131,7 +131,7 @@ def _resolve_relay_config(project: str, payload: dict) -> dict:
     raw_targets = payload.get("targets", [])
     targets = [float(x) for x in raw_targets] if raw_targets else []
     unit = payload.get("unit", "")
-    return {
+    resolved = {
         "keep_files": keep_files,
         "eval_cmd": payload["eval_cmd"].strip(),
         "direction": payload["direction"],
@@ -151,6 +151,10 @@ def _resolve_relay_config(project: str, payload: dict) -> dict:
         "diversity_top_m": payload.get("diversity_top_m", 2),
         "stagger_seconds": payload.get("stagger_seconds", 5),
     }
+    promotion_gate = normalize_promotion_gate(payload.get("promotion_gate"))
+    if promotion_gate is not None:
+        resolved["promotion_gate"] = promotion_gate
+    return resolved
 
 
 def _validate_relay_open_payload(project: str, payload: dict) -> None:
@@ -175,6 +179,7 @@ def _validate_relay_open_payload(project: str, payload: dict) -> None:
             "taper_width",
             "diversity_top_m",
             "stagger_seconds",
+            "promotion_gate",
         },
         {"keep_files", "eval_cmd", "direction"},
     )
@@ -239,6 +244,7 @@ def _validate_relay_open_payload(project: str, payload: dict) -> None:
     _integer(payload.get("taper_width", 1), "taper_width", 1, worker_count)
     _integer(payload.get("diversity_top_m", 2), "diversity_top_m", 1, 4)
     _integer(payload.get("stagger_seconds", 5), "stagger_seconds", 0, 120)
+    normalize_promotion_gate(payload.get("promotion_gate"))
 
 
 def validate(args: dict, payload: dict) -> None:

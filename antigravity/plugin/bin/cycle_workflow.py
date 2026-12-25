@@ -75,6 +75,11 @@ def _obj_schema(str_fields: tuple[str, ...], extra: dict[str, Any] | None = None
 
 
 _RECORD_SCHEMA = _obj_schema(("summary", "metric", "run_id", "candidate_path", "git_ref"), required=["summary"])
+_INCUMBENT_SCHEMA = _obj_schema(
+    ("summary", "metric", "run_id", "candidate_path", "git_ref"),
+    {"confirmation_run_ids": _STR_ARRAY},
+    required=["summary"],
+)
 _DIAGNOSTIC_LEAD_SCHEMA = _obj_schema(
     ("summary", "metric", "run_id", "candidate_path", "git_ref", "scope"),
     required=["summary"],
@@ -85,7 +90,8 @@ _NEGATIVE_RESULT_SCHEMA = _obj_schema(
     required=["title", "observation", "scope", "explanation"],
 )
 _SHARED_RECORD_FIELDS = {
-    "incumbent": _RECORD_SCHEMA,
+    "incumbent": _INCUMBENT_SCHEMA,
+    "screening_lead": _RECORD_SCHEMA,
     "diagnostic_lead": _DIAGNOSTIC_LEAD_SCHEMA,
     "negative_result": _NEGATIVE_RESULT_SCHEMA,
 }
@@ -185,11 +191,16 @@ def _valid_choice(value: Any, allowed: set[str]) -> str | None:
     return text if text in allowed else None
 
 
-def _sanitize_record(raw: Any, *, allow_scope: bool = False) -> dict[str, Any] | None:
+def _sanitize_record(raw: Any, *, allow_scope: bool = False, allow_confirm_ids: bool = False) -> dict[str, Any] | None:
     if not isinstance(raw, dict) or not (summary := _clean_str(raw.get("summary"), max_len=500)):
         return None
     limits = (*_RECORD_FIELD_LIMITS, ("scope", 300)) if allow_scope else _RECORD_FIELD_LIMITS
-    return {"summary": summary, **{k: v for k, lim in limits if (v := _clean_str(raw.get(k), max_len=lim))}}
+    out: dict[str, Any] = {"summary": summary, **{k: v for k, lim in limits if (v := _clean_str(raw.get(k), max_len=lim))}}
+    if allow_confirm_ids and isinstance(raw.get("confirmation_run_ids"), list):
+        cids = list(dict.fromkeys(t for item in raw["confirmation_run_ids"] if isinstance(item, str) and _SAFE_ID_RE.fullmatch(t := item.strip())))[:20]
+        if cids:
+            out["confirmation_run_ids"] = cids
+    return out
 
 
 def _resolve_role_model(args: dict[str, Any], role: str) -> str:
@@ -693,7 +704,14 @@ class _CycleRunner:
             "artifact_path": str(artifact_path),
             "request_keys": request_keys or None,
             "run_ids": run_ids or None,
-            "incumbent": _sanitize_record(exec_result.get("incumbent")) or _sanitize_record(actor_decision.get("incumbent")),
+            "incumbent": (
+                _sanitize_record(exec_result.get("incumbent"), allow_confirm_ids=True)
+                or _sanitize_record(actor_decision.get("incumbent"), allow_confirm_ids=True)
+            ),
+            "screening_lead": (
+                _sanitize_record(exec_result.get("screening_lead"))
+                or _sanitize_record(actor_decision.get("screening_lead"))
+            ),
             "diagnostic_lead": (
                 _sanitize_record(exec_result.get("diagnostic_lead"), allow_scope=True)
                 or _sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True)

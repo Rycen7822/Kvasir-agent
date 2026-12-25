@@ -11,8 +11,10 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from .apparatus import compute_apparatus_digest
 from .clean_overlay import verify_regular_keep_files
 from .evidence_contracts import EvidenceError, read_json, validate_document
+from .leakage import audit_leakage_runs
 from .metric import extract_metric_value, validate_metric_result
 from .research_state import ResearchState, alive, now, process_identity, within
 from .comparison import compare, environment_settings, file_reference, protocol_issues
@@ -52,7 +54,14 @@ class EvidenceService:
             path = within(self.state.project, item["path"], exists=True)
             if not path.is_file():
                 raise EvidenceError("input_unavailable", "Declared input is not a file.")
-        return {"ok": True, "environment_id": env["env_id"], "byte_integrity": "not_assessed"}
+        apparatus = compute_apparatus_digest(self.state.project, env)
+        return {
+            "ok": True,
+            "environment_id": env["env_id"],
+            "byte_integrity": "not_assessed",
+            "apparatus_digest": apparatus["digest"],
+            "apparatus": apparatus,
+        }
 
     def receipt(self, record, *, detail=True):
         run_id = record["run_id"]
@@ -82,6 +91,15 @@ class EvidenceService:
             overlay_result = record["clean_overlay_result"]
             out["clean_overlay_verified"] = bool(overlay_result.get("verified"))
             out["clean_overlay"] = overlay_result
+        if detail and isinstance(record.get("apparatus"), dict):
+            out["apparatus_digest"] = record["apparatus"].get("digest")
+            finish_app = record.get("apparatus_at_finish")
+            if isinstance(finish_app, dict) and finish_app.get("digest") != out["apparatus_digest"]:
+                out["apparatus_drifted_mid_run"] = True
+        if detail and isinstance(record.get("replay_source"), dict):
+            out["replay_source"] = record["replay_source"]
+        if detail and isinstance(record.get("null_control_result"), dict):
+            out["null_control"] = record["null_control_result"]
         return out
 
     def observations(self, record):
@@ -129,7 +147,7 @@ class EvidenceService:
             env = self.document(spec["environment_path"], "environment")
             protocol = self.document(spec["comparison"]["protocol_path"], "comparison") if spec.get("comparison") else None
             candidate = self.document(spec["candidate_path"], "research") if spec.get("candidate_path") else None
-            self.validate_environment(env)
+            env_info = self.validate_environment(env)
             if candidate is not None:
                 self.validate_candidate(candidate, spec, protocol)
             if protocol is not None:
@@ -139,6 +157,16 @@ class EvidenceService:
             cwd = within(state.project, spec["cwd"], exists=True)
             if not cwd.is_dir():
                 raise EvidenceError("invalid_path", "Run cwd is not a directory.")
+            origin = spec.get("result_origin")
+            if isinstance(origin, dict) and origin.get("kind") == "replayed":
+                src_id = origin.get("source_run_id")
+                if not isinstance(src_id, str) or not src_id.strip():
+                    raise EvidenceError("invalid_replay_source", "result_origin.kind='replayed' requires source_run_id.")
+                src_rec = state.read_run(src_id)
+                if self.run_issues(src_rec):
+                    raise EvidenceError("invalid_replay_source", "Replay source_run_id must be a completed valid run.")
+                if (src_rec.get("spec", {}).get("result_origin") or {}).get("kind") == "replayed":
+                    raise EvidenceError("invalid_replay_source", "Chained replay from a replayed source_run_id is forbidden.")
             overlay = spec.get("clean_overlay")
             if isinstance(overlay, dict) and overlay.get("enabled"):
                 repo = within(state.project, env["baseline"]["repo_path"], exists=True)
@@ -151,6 +179,17 @@ class EvidenceService:
                 base_ref = overlay.get("base_ref")
                 if base_ref is not None and (base_ref.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._/~^-]{1,128}", base_ref)):
                     raise EvidenceError("invalid_overlay_base_ref", "Invalid clean_overlay.base_ref.")
+                static_audit = overlay.get("static_audit")
+                if isinstance(static_audit, dict) and static_audit.get("enabled"):
+                    for tsrc in static_audit.get("token_sources") or []:
+                        tpath = within(state.project, tsrc["path"], exists=True)
+                        if not tpath.is_file():
+                            raise EvidenceError("input_unavailable", "Static audit token_source is not a file.")
+            null_ctrl = spec.get("null_control")
+            if isinstance(null_ctrl, dict) and null_ctrl.get("enabled"):
+                nc_path = within(state.project, null_ctrl["train_csv_path"], exists=True)
+                if not nc_path.is_file():
+                    raise EvidenceError("input_unavailable", "null_control.train_csv_path is not a file.")
             if spec["purpose"] == "experiment":
                 baseline = state.read_run(spec["baseline_run_id"])
                 if (baseline.get("spec", {}).get("purpose") != "baseline"
@@ -163,14 +202,15 @@ class EvidenceService:
                            *[spec[key] for key in ("progress_path", "cost_path") if key in spec]]:
                 if Path(output).is_absolute() or output in {"run.json", "result.json", "stdout.log", "stderr.log", "worker.log"}:
                     raise EvidenceError("invalid_output", "Outputs must be relative run artifacts, not control files.")
-                if isinstance(overlay, dict) and overlay.get("enabled") and Path(output).parts and Path(output).parts[0] in {"overlay_work", "overlay_tmp"}:
-                    raise EvidenceError("invalid_output", "Outputs cannot use reserved overlay directories.")
+                if Path(output).parts and Path(output).parts[0] in {"overlay_work", "overlay_tmp", "replay_source", "null_control_tmp"}:
+                    raise EvidenceError("invalid_output", "Outputs cannot use reserved staging directories.")
                 target = within(run_dir, output)
                 if target == run_dir:
                     raise EvidenceError("invalid_output", "Output must name a file.")
             record = {"schema_version": 1, "run_id": run_id, "project_id": state.read_manifest()["project_id"],
                       "status": "starting", "created_at": now(), "idempotency_key": idempotency_key,
                       "spec": spec, "environment": env, "environment_id": env["env_id"],
+                      "apparatus": env_info["apparatus"],
                       "trust": "managed_local", "evidence_status": "pending"}
             if protocol is not None:
                 record.update(protocol=protocol, protocol_referenced_at=now())
@@ -465,6 +505,11 @@ class EvidenceService:
             integrity_check = "embedded_receipts"
             assessment["integrity"] = "embedded_receipts_verified" if not issues else "failed"
             assessment["execution"] = "verified_receipts" if not issues else "incomplete"
+        elif spec["target"] == "leakage_audit":
+            issues, evidence = audit_leakage_runs(self, spec)
+            integrity_check = "leakage_audit"
+            assessment["integrity"] = "leakage_audit_passed" if not issues else "failed"
+            assessment["execution"] = "completed" if not issues else "incomplete"
         elif spec["target"] == "import":
             import_id = spec["import_id"]
             try:

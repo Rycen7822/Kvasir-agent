@@ -547,3 +547,45 @@ test('registerKvasir tool_call blocks raw read on *.pdf and points to .work/docl
   const allowedBash=await onToolCall({type:'tool_call',toolCallId:'tc4',toolName:'bash',input:{command:'ls papers/Attention.pdf'}} as ToolCallEvent,ctx);
   assert.equal(allowedBash,undefined);
 });
+
+test('screening_lead stages without overwriting incumbent and replayed run cannot promote incumbent directly',async t=>{
+  const {project,cycle,ctx}=await setup(t,async role=>reply(role==='critic'?'Advisory critique.':'Completed work.'));
+  await cycle.start(ctx,'Decouple screening lead from confirmed incumbent',{rounds:4,minutes:60,launches:8});
+
+  const replayedRunDir=join(project,'Kvasir-agent','runs','r_replay_1');
+  await mkdir(replayedRunDir,{recursive:true});
+  await writeFile(join(replayedRunDir,'run.json'),JSON.stringify({
+    run_id:'r_replay_1',status:'completed',spec:{result_origin:{kind:'replayed',source_run_id:'r_up_1'}},
+  }));
+
+  // Direct incumbent promotion from a replayed run is rejected.
+  await assert.rejects(
+    cycle.decision('execute','Try promote replayed',ctx,undefined,{
+      incumbent:{summary:'Replayed mirage',runId:'r_replay_1'},
+    }),
+    /cannot promote incumbent directly/,
+  );
+
+  // Staging as screening_lead succeeds and renders in ledger without setting incumbent.
+  await cycle.decision('execute','Stage screening lead',ctx,undefined,{
+    direction:'d1',intent:'explore_new',screeningLead:{summary:'Candidate A',runId:'r_replay_1',metric:'0.91'},
+  });
+  await cycle.boundary(boundary(),ctx);
+  assert.equal(cycle.store!.state.incumbent,undefined);
+  assert.equal(cycle.store!.state.screeningLead?.runId,'r_replay_1');
+  const ledger1=await readFile(join(cycle.store!.directory,'ledger.md'),'utf8');
+  assert.ok(ledger1.includes('Screening lead (unconfirmed)'));
+
+  // Confirmed fresh incumbent clears screeningLead.
+  const freshRunDir=join(project,'Kvasir-agent','runs','r_fresh_1');
+  await mkdir(freshRunDir,{recursive:true});
+  await writeFile(join(freshRunDir,'run.json'),JSON.stringify({
+    run_id:'r_fresh_1',status:'completed',spec:{result_origin:{kind:'fresh'}},
+  }));
+  await cycle.decision('execute','Promote confirmed fresh run',ctx,undefined,{
+    direction:'d1',intent:'verify_robustness',incumbent:{summary:'Confirmed A',runId:'r_fresh_1',confirmationRunIds:['r_fresh_1'],metric:'0.90'},
+  });
+  const finalState=cycle.store!.state;
+  assert.equal(finalState.incumbent?.runId,'r_fresh_1');
+  assert.equal(finalState.screeningLead,undefined);
+});

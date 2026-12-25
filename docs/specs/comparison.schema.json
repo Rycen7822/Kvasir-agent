@@ -239,6 +239,22 @@
     },
     "statistics": {
       "const": "descriptive_only"
+    },
+    "evaluation_mode": {
+      "enum": [
+        "confirmatory",
+        "paired_replay_screening"
+      ]
+    },
+    "apparatus_amendment_reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "min_se_multiple": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 10
     }
   },
   "required": [

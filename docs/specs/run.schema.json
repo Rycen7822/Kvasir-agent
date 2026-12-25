@@ -264,6 +264,11 @@
           ],
           "additionalProperties": false
         },
+        "apparatus_amendment_reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
         "clean_overlay": {
           "type": "object",
           "properties": {
@@ -285,11 +290,92 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 128
+            },
+            "static_audit": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "token_sources": {
+                  "type": "array",
+                  "maxItems": 20,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024
+                      },
+                      "columns": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 4096
+                        },
+                        "minItems": 1,
+                        "maxItems": 20
+                      },
+                      "min_len": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "maximum": 32
+                      }
+                    },
+                    "required": [
+                      "path"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "ban_urls": {
+                  "type": "boolean"
+                },
+                "literal_cap": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100000
+                }
+              },
+              "required": [
+                "enabled"
+              ],
+              "additionalProperties": false
             }
           },
           "required": [
             "enabled",
             "keep_files"
+          ],
+          "additionalProperties": false
+        },
+        "null_control": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "train_csv_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "target_column": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "control_seed": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "enabled",
+            "train_csv_path",
+            "target_column",
+            "control_seed"
           ],
           "additionalProperties": false
         }

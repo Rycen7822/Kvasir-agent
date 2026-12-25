@@ -11,7 +11,7 @@ description: Advance a bounded research task in Pi with fresh decision contexts,
 
 ## 2. Hard Invariants
 - **Contracts (opt-in ONLY)**: Default=no contract. Freeze (`--contract`, `--max-pivots`, `--max-supplements`, `--pivot-policy`) ONLY if asked — NEVER auto-create. `--pivot-policy`: `allow_alternatives`|`fixed_method`|`replication`. Caps persist across `resume`.
-- **Incumbent, co-evolution & anti-collapse**: Separate original-scope `incumbent` from `diagnostic_lead`; NEVER promote `narrowed_diagnostic`/`secondary_only` as `incumbent`. Never relabel `direction`, dress Tier-2 tweaks as Tier-1, or promote greedy val blending. Periodically run `intent="challenge_probe"` (adversarial hard-case stress test on current incumbent) and cheap mechanism probes before sweeps; prefer surgical edits for local bugs.
+- **Incumbent, co-evolution & anti-collapse**: Separate confirmed original-scope `incumbent` (`confirmation_run_ids` opt; never directly from `replayed` runs), unconfirmed `screening_lead`, and narrowed `diagnostic_lead`; NEVER promote `narrowed_diagnostic`/`secondary_only` as `incumbent`. Never relabel `direction`, dress Tier-2 tweaks as Tier-1, or promote greedy val blending. Periodically run `intent="challenge_probe"` and cheap mechanism probes before sweeps; prefer surgical edits for local bugs.
 - **Clean-artifact reset**: On stagnation/collapse, pass `clean_reset: true` (+ opt pure-numeric `stretch_target <=160` chars, zero prose) to stage stripped `rounds/NNNN/clean-work` while keeping compact `negative_result` tombstones.
 - **Methodology & epistemic hygiene**: Separate completion, support, and improvement; guard validation-reuse contamination, verify estimand/quantifier order, keep censored/timed-out/failed runs in denominator, separate search vs eval compute, treat honest `inconclusive` as valid, and log refuted directions as `ka_evidence` `negative_result`. Smoke-test substantial edits & triage (`fixable_engineering|implementation_pivot|principled_abandon`).
 
@@ -24,7 +24,7 @@ description: Advance a bounded research task in Pi with fresh decision contexts,
 |`/research pause`|—|Stop after current step.|
 |`/research resume`|`ID`|Keep budget/caps; check saved runs first.|
 |`/research stop`|—|Cancel cycle & clean up owned runs.|
-|`ka_research_step`|`action="execute"`|Req:`work_order`; opt:`direction,intent(incl. challenge_probe),decision,scope_status,prev_outcome(incl. inconclusive),incumbent,diagnostic_lead,clean_reset,stretch_target`.|
+|`ka_research_step`|`action="execute"`|Req:`work_order`; opt:`direction,intent(incl. challenge_probe),decision,scope_status,prev_outcome(incl. inconclusive),incumbent(opt confirmation_run_ids),screening_lead,diagnostic_lead,clean_reset,stretch_target`.|
 |`ka_research_step`|`action="finish"`|Req:`summary` (honest result + scientific validity w/ literature & `file:line`); opt:`scope_status,incumbent,diagnostic_lead`. Writes `report.md` + `claim-map.json`.|
 
 ## 4. Execution Flow (`[EXT]`=Pi ext, `[CRITIC]`=read-only, `[ACTOR]`=main, `[EXEC]`=fresh worker)

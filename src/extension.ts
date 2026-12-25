@@ -58,8 +58,8 @@ export function registerKvasir(pi: ExtensionAPI) {
     candidate_path: Type.Optional(Type.String({ minLength: 1, maxLength: 1024 })),
     git_ref: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
   };
-  const mapRecord = <T extends { summary: string; metric?: string; run_id?: string; candidate_path?: string; git_ref?: string; scope?: string }>(raw?: T) =>
-    raw ? { summary: raw.summary, metric: raw.metric, runId: raw.run_id, candidatePath: raw.candidate_path, gitRef: raw.git_ref, ...(raw.scope ? { scope: raw.scope } : {}) } : undefined;
+  const mapRecord = <T extends { summary: string; metric?: string; run_id?: string; confirmation_run_ids?: string[]; candidate_path?: string; git_ref?: string; scope?: string }>(raw?: T) =>
+    raw ? { summary: raw.summary, metric: raw.metric, runId: raw.run_id, ...(raw.confirmation_run_ids ? { confirmationRunIds: raw.confirmation_run_ids } : {}), candidatePath: raw.candidate_path, gitRef: raw.git_ref, ...(raw.scope ? { scope: raw.scope } : {}) } : undefined;
   pi.registerTool({
     name: "ka_research_step", label: "Research decision", defaultActive: false,
     description: "Execute one bounded research work order in a fresh Pi session, or finish the active cycle. Available only in research mode.",
@@ -86,7 +86,11 @@ export function registerKvasir(pi: ExtensionAPI) {
         Type.Literal("inconclusive"), Type.Literal("refuted"), Type.Literal("stalled"),
         Type.Literal("failed"), Type.Literal("partial"),
       ])),
-      incumbent: Type.Optional(Type.Object(recordFields, { additionalProperties: false })),
+      incumbent: Type.Optional(Type.Object({
+        ...recordFields,
+        confirmation_run_ids: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 80 }), { maxItems: 20 })),
+      }, { additionalProperties: false })),
+      screening_lead: Type.Optional(Type.Object(recordFields, { additionalProperties: false })),
       diagnostic_lead: Type.Optional(Type.Object({
         ...recordFields,
         scope: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })),
@@ -107,6 +111,7 @@ export function registerKvasir(pi: ExtensionAPI) {
           scopeStatus: args.scope_status,
           prevOutcome: args.prev_outcome,
           incumbent: mapRecord(args.incumbent),
+          screeningLead: mapRecord(args.screening_lead),
           diagnosticLead: mapRecord(args.diagnostic_lead),
           cleanReset: args.clean_reset,
           stretchTarget: args.stretch_target,

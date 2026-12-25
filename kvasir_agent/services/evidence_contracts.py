@@ -55,10 +55,26 @@ RUN_V2 = obj({**RUN["properties"], "schema_version": {"const": 2},
     "candidate_path": PATH, "progress_path": PATH, "cost_path": PATH,
     "result_origin": obj({"kind": {"enum": ["fresh", "cached", "replayed", "unknown"]},
                           "source_run_id": ID, "reason": TEXT}, ["kind"]),
+    "apparatus_amendment_reason": TEXT,
     "clean_overlay": obj({"enabled": {"type": "boolean"},
                           "keep_files": {"type": "array", "items": PATH, "minItems": 1, "maxItems": 200, "uniqueItems": True},
-                          "base_ref": {"type": "string", "minLength": 1, "maxLength": 128}},
+                          "base_ref": {"type": "string", "minLength": 1, "maxLength": 128},
+                          "static_audit": obj({
+                              "enabled": {"type": "boolean"},
+                              "token_sources": {"type": "array", "maxItems": 20, "items": obj({
+                                  "path": PATH,
+                                  "columns": {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 20},
+                                  "min_len": {"type": "integer", "minimum": 2, "maximum": 32},
+                              }, ["path"])},
+                              "ban_urls": {"type": "boolean"},
+                              "literal_cap": {"type": "integer", "minimum": 0, "maximum": 100000},
+                          }, ["enabled"])},
                          ["enabled", "keep_files"]),
+    "null_control": obj({"enabled": {"type": "boolean"},
+                         "train_csv_path": PATH,
+                         "target_column": TEXT,
+                         "control_seed": {"type": "integer"}},
+                        ["enabled", "train_csv_path", "target_column", "control_seed"]),
 }, RUN["required"])
 RUN_V2["allOf"] = RUN["allOf"]
 RUN_CONTRACT = {"oneOf": [RUN, RUN_V2]}
@@ -80,9 +96,13 @@ COMPARISON = obj({
     "failure_policy": {"const": "require_all_pairs"},
     "selection_rule": {"const": "unique_valid_attempt"},
     "statistics": {"const": "descriptive_only"},
+    "evaluation_mode": {"enum": ["confirmatory", "paired_replay_screening"]},
+    "apparatus_amendment_reason": TEXT,
+    "min_se_multiple": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
 })
 COMPARISON["required"] = [key for key in COMPARISON["required"]
-                          if key not in {"environment_id", "version"}]
+                          if key not in {"environment_id", "version", "evaluation_mode",
+                                         "apparatus_amendment_reason", "min_se_multiple"}]
 CHECK = {"oneOf": [
     obj({"schema_version": VERSION, "target": {"const": "environment"}, "environment_path": PATH}),
     obj({"schema_version": VERSION, "target": {"const": "run"}, "run_id": ID}),
@@ -94,6 +114,11 @@ CHECK = {"oneOf": [
     obj({"schema_version": {"const": 2}, "target": {"const": "research"},
          "record_ids": {"type": "array", "items": ID, "minItems": 1, "maxItems": 100, "uniqueItems": True}}),
     obj({"schema_version": {"const": 2}, "target": {"const": "claim_map"}, "claim_map_path": PATH}),
+    obj({"schema_version": {"const": 2}, "target": {"const": "leakage_audit"}, "candidate_run_id": ID,
+         "null_run_ids": {"type": "array", "items": ID, "maxItems": 20, "uniqueItems": True},
+         "null_bound": {"type": "number"},
+         "direction": {"enum": ["maximize", "minimize"]}},
+        ["schema_version", "target", "candidate_run_id"]),
 ]}
 IMPORT = obj({
     "schema_version": VERSION,

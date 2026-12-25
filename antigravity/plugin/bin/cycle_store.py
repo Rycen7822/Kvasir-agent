@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
+from kvasir_agent.services.apparatus import compute_apparatus_digest, summarize_apparatus_drift
 from kvasir_agent.services.clean_overlay import (
     EXCLUDED_NAMES,
     overlay_keep_files,
@@ -22,6 +23,7 @@ from kvasir_agent.services.clean_overlay import (
 )
 from kvasir_agent.services.evidence import EvidenceService
 from kvasir_agent.services.evidence_contracts import EvidenceError
+from kvasir_agent.services.promotion import deduplicate_observations, evaluate_promotion, pooled_within_sd
 from kvasir_agent.services.research_records import negative_result_summary
 
 CYCLE_ID_RE = re.compile(r"^c_[a-f0-9]{16}$")
@@ -116,10 +118,25 @@ CYCLE_TOOL_DEFINITION: dict[str, Any] = {
             },
             "incumbent": {
                 "type": "object",
-                "properties": _RECORD_PROPS,
+                "properties": {
+                    **_RECORD_PROPS,
+                    "confirmation_run_ids": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"},
+                        "uniqueItems": True,
+                    },
+                },
                 "required": ["summary"],
                 "additionalProperties": False,
                 "description": "Explicitly record/promote the current validated incumbent under original scope (record_round or finish).",
+            },
+            "screening_lead": {
+                "type": "object",
+                "properties": _RECORD_PROPS,
+                "required": ["summary"],
+                "additionalProperties": False,
+                "description": "Stage an unconfirmed original-scope candidate without overwriting incumbent until fresh confirmation.",
             },
             "diagnostic_lead": {
                 "type": "object",
@@ -611,22 +628,30 @@ def _cell(value: Any, limit: int = 90) -> str:
     return text[:limit] or "-"
 
 
+def _lead_details(entry: dict[str, Any], *, full: bool = False) -> str:
+    parts = [
+        f"round {entry.get('round', 0)}",
+        f"metric={entry['metric']}" if entry.get("metric") else "",
+        f"run={entry['runId']}" if entry.get("runId") else "",
+    ]
+    if full:
+        parts.extend([
+            f"git={entry['gitRef']}" if entry.get("gitRef") else "",
+            f"path={entry['candidatePath']}" if entry.get("candidatePath") else "",
+        ])
+    return ", ".join(part for part in parts if part)
+
+
 def _render_ledger(state: dict[str, Any]) -> str:
     lines = ["# Research Cycle Ledger", ""]
     inc = state.get("incumbent")
     if isinstance(inc, dict) and inc.get("summary"):
-        details = ", ".join(
-            part for part in (
-                f"round {inc.get('round', 0)}",
-                f"metric={inc['metric']}" if inc.get("metric") else "",
-                f"run={inc['runId']}" if inc.get("runId") else "",
-                f"git={inc['gitRef']}" if inc.get("gitRef") else "",
-                f"path={inc['candidatePath']}" if inc.get("candidatePath") else "",
-            ) if part
-        )
-        lines.append(f"- **Current incumbent**: {inc['summary']} ({details})")
+        lines.append(f"- **Current incumbent**: {inc['summary']} ({_lead_details(inc, full=True)})")
     else:
         lines.append("- **Current incumbent**: none recorded")
+    slead = state.get("screeningLead")
+    if isinstance(slead, dict) and slead.get("summary"):
+        lines.append(f"- **Screening lead (unconfirmed)**: {slead['summary']} ({_lead_details(slead)})")
     policy, max_pivots, max_sup = _contract_limits(state)
     pivots_used = int(state.get("pivotsUsed", 0))
     sup_map = state.get("supplementsByDirection") or {}
@@ -695,7 +720,139 @@ def _build_record_entry(round_num: int, raw: dict[str, Any], git_ref: str | None
 
 def _apply_incumbent(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None) -> None:
     if isinstance(raw, dict):
-        state["incumbent"] = _build_record_entry(int(state["round"]), raw, git_ref)
+        entry = _build_record_entry(int(state["round"]), raw, git_ref)
+        if raw.get("confirmation_run_ids"):
+            entry["confirmationRunIds"] = list(raw["confirmation_run_ids"])
+        state["incumbent"] = entry
+        state["screeningLead"] = None
+
+
+def _apply_screening_lead(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None) -> None:
+    if isinstance(raw, dict):
+        state["screeningLead"] = _build_record_entry(int(state["round"]), raw, git_ref)
+
+
+def _validate_incumbent_not_replayed(project: str, raw: dict[str, Any] | None) -> None:
+    if not isinstance(raw, dict):
+        return
+    checks: list[tuple[str, str]] = []
+    if isinstance(raw.get("run_id"), str) and raw["run_id"].strip():
+        checks.append((
+            raw["run_id"].strip(),
+            "Replayed screening runs cannot promote incumbent directly; record as screening_lead and confirm on fresh runs.",
+        ))
+    for cid in raw.get("confirmation_run_ids") or []:
+        if isinstance(cid, str) and cid.strip():
+            checks.append((
+                cid.strip(),
+                f"Confirmation run {cid.strip()} has result_origin='replayed'; fresh managed runs are required.",
+            ))
+    if not checks:
+        return
+    service = EvidenceService(project)
+    for rid, message in checks:
+        try:
+            rec = service.state.read_run(rid)
+        except EvidenceError:
+            continue
+        if (rec.get("spec", {}).get("result_origin") or {}).get("kind") == "replayed":
+            raise EvidenceError("replayed_incumbent_forbidden", message)
+
+
+def _cycle_run_records(project: str, receipts: list[dict[str, Any]], extra_run_ids: list[str] | None = None) -> list[dict[str, Any]]:
+    service = EvidenceService(project)
+    ids = [r["run_id"] for r in receipts if isinstance(r.get("run_id"), str) and r["run_id"].strip()]
+    for rid in extra_run_ids or []:
+        if isinstance(rid, str) and rid.strip() and rid.strip() not in ids:
+            ids.append(rid.strip())
+    records: list[dict[str, Any]] = []
+    for rid in ids:
+        try:
+            records.append(service.state.read_run(rid))
+        except EvidenceError:
+            continue
+    return records
+
+
+def _cycle_apparatus_diagnostics(project: str, records: list[dict[str, Any]], *, check_current: bool = False) -> dict[str, Any] | None:
+    if not records:
+        return None
+    current_digest: str | None = None
+    if check_current:
+        for rec in reversed(records):
+            env = rec.get("environment")
+            if isinstance(env, dict):
+                try:
+                    current_digest = compute_apparatus_digest(project, env)["digest"]
+                    break
+                except (EvidenceError, OSError):
+                    continue
+    return summarize_apparatus_drift(records, current_digest=current_digest)
+
+
+def _cycle_promotion_diagnostics(
+    project: str,
+    prev_inc: dict[str, Any] | None,
+    new_inc: dict[str, Any] | None,
+    records: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not isinstance(prev_inc, dict) or not isinstance(new_inc, dict):
+        return None
+    prev_rid = prev_inc.get("runId")
+    new_rid = new_inc.get("runId")
+    if not isinstance(prev_rid, str) or not isinstance(new_rid, str):
+        return None
+    service = EvidenceService(project)
+    by_id = {r.get("run_id"): r for r in records if isinstance(r, dict)}
+
+    def _read(rid: str) -> dict[str, Any] | None:
+        if rid in by_id:
+            return by_id[rid]
+        try:
+            return service.state.read_run(rid)
+        except EvidenceError:
+            return None
+
+    def _is_metric(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+    prev_rec, new_rec = _read(prev_rid), _read(new_rid)
+    if not prev_rec or not new_rec or not _is_metric(prev_rec.get("metric")) or not _is_metric(new_rec.get("metric")):
+        return None
+    direction = (new_rec.get("environment") or {}).get("primary_metric", {}).get("direction", "maximize")
+
+    def _obs(rec: dict[str, Any]) -> dict[str, Any]:
+        ov = rec.get("clean_overlay_result") if isinstance(rec.get("clean_overlay_result"), dict) else {}
+        return {"score": float(rec["metric"]), "code_digest": ov.get("keep_hash_exact") or ov.get("keep_hash")}
+
+    def _confirm_obs(entry: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for cid in entry.get("confirmationRunIds") or []:
+            crec = _read(cid)
+            if crec and _is_metric(crec.get("metric")):
+                out.append(_obs(crec))
+        return out
+
+    fresh_obs = _confirm_obs(new_inc)
+    cand_obs = [_obs(new_rec), *fresh_obs]
+    inc_obs = [_obs(prev_rec), *_confirm_obs(prev_inc)]
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        if _is_metric(rec.get("metric")):
+            ov = rec.get("clean_overlay_result") if isinstance(rec.get("clean_overlay_result"), dict) else {}
+            key = str(ov.get("keep_hash_exact") or ov.get("keep_hash") or rec.get("spec", {}).get("method_id") or "")
+            if key:
+                grouped.setdefault(key, []).append(_obs(rec))
+    sigma = pooled_within_sd([[o["score"] for o in deduplicate_observations(v)[0]] for v in grouped.values()])
+    return evaluate_promotion(
+        cand_obs,
+        inc_obs,
+        direction=direction,
+        pooled_sd=sigma,
+        require_confirmation=True,
+        fresh_obs=fresh_obs if fresh_obs else None,
+    )
 
 
 def _apply_diagnostic_lead(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None) -> None:
@@ -820,6 +977,7 @@ def _budget_view(state: dict[str, Any], directory: Path) -> dict[str, Any]:
         "max_supplements_per_direction": max_sup,
         "supplements_by_direction": dict(state.get("supplementsByDirection") or {}),
         "incumbent": state.get("incumbent"),
+        "screening_lead": state.get("screeningLead"),
         "diagnostic_leads": list(state.get("diagnosticLeads") or []),
         "stagnation_warning": _stagnation_warning(entries),
         "meta_review_notice": _meta_review_notice(state),
@@ -1096,13 +1254,18 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
         scope_status=scope_status,
         incumbent=args.get("incumbent"),
     )
+    _validate_incumbent_not_replayed(project, args.get("incumbent"))
     cycle_id = state["id"]
     existing = {item["key"]: dict(item) for item in state.get("requests", []) if isinstance(item, dict) and item.get("key")}
     for key in args.get("request_keys") or []:
         if not key.startswith(f"{cycle_id}-"):
             raise EvidenceError("invalid_arguments", f"request_key must start with '{cycle_id}-'.")
         existing.setdefault(key, {"key": key})
-    run_ids = args.get("run_ids") or []
+    run_ids = list(args.get("run_ids") or [])
+    if isinstance(args.get("incumbent"), dict):
+        for extra_id in [args["incumbent"].get("run_id"), *(args["incumbent"].get("confirmation_run_ids") or [])]:
+            if isinstance(extra_id, str) and extra_id and extra_id not in run_ids:
+                run_ids.append(extra_id)
     if run_ids:
         service = EvidenceService(project)
         for rid in run_ids:
@@ -1120,9 +1283,15 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
     round_tag = f"{round_num:04d}"
     receipts = _lookup_requests(project, state["requests"])
     git_ref = _git_head(project)
+    prev_incumbent = state.get("incumbent") if isinstance(state.get("incumbent"), dict) else None
     promoted = isinstance(args.get("incumbent"), dict)
     _apply_incumbent(state, args.get("incumbent"), git_ref)
+    if not promoted:
+        _apply_screening_lead(state, args.get("screening_lead"), git_ref)
     _apply_diagnostic_lead(state, args.get("diagnostic_lead"), git_ref)
+    run_records = _cycle_run_records(project, receipts, run_ids)
+    apparatus_diag = _cycle_apparatus_diagnostics(project, run_records)
+    promotion_diag = _cycle_promotion_diagnostics(project, prev_incumbent, state.get("incumbent"), run_records) if promoted else None
 
     lines = [f"# Round {round_tag} Result", ""]
     if args.get("summary"):
@@ -1183,7 +1352,12 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
     elif _is_exhausted(state):
         state["status"] = "limited"
     _save_state(directory, state)
-    return _ok_view(state, directory, result_path=str(result_path), requests=receipts)
+    extra_out: dict[str, Any] = {"result_path": str(result_path), "requests": receipts}
+    if apparatus_diag is not None:
+        extra_out["apparatus_diagnostics"] = apparatus_diag
+    if promotion_diag is not None:
+        extra_out["promotion_diagnostics"] = promotion_diag
+    return _ok_view(state, directory, **extra_out)
 
 
 def _action_pause(directory: Path, state: dict[str, Any]) -> dict[str, Any]:
@@ -1205,12 +1379,13 @@ def _action_resume(project: str, directory: Path, state: dict[str, Any]) -> dict
         return _ok_view(state, directory, budget_exhausted=True)
     state["status"], state["pauseRequested"], state["phase"] = "active", False, "ready"
     _save_state(directory, state)
-    return _ok_view(
-        state,
-        directory,
-        requests=_lookup_requests(project, state.get("requests", [])),
-        **_workflow_launch_fields(state),
-    )
+    receipts = _lookup_requests(project, state.get("requests", []))
+    run_records = _cycle_run_records(project, receipts)
+    apparatus_diag = _cycle_apparatus_diagnostics(project, run_records, check_current=True)
+    extra_resume: dict[str, Any] = {"requests": receipts, **_workflow_launch_fields(state)}
+    if apparatus_diag is not None:
+        extra_resume["apparatus_diagnostics"] = apparatus_diag
+    return _ok_view(state, directory, **extra_resume)
 
 
 def _action_stop(project: str, directory: Path, state: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -1250,6 +1425,7 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
         scope_status=args.get("scope_status"),
         incumbent=args.get("incumbent"),
     )
+    _validate_incumbent_not_replayed(project, args.get("incumbent"))
     need_git = (
         (isinstance(args.get("incumbent"), dict) and not args["incumbent"].get("git_ref"))
         or (isinstance(args.get("diagnostic_lead"), dict) and not args["diagnostic_lead"].get("git_ref"))
