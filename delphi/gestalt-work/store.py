@@ -16,6 +16,7 @@ import uuid
 
 from delphi.api import write_json
 from kvasir_agent.services.clean_overlay import validate_relative_keep_path
+from kvasir_agent.services.effort import summarize_gestalt_effort
 from kvasir_agent.services.promotion import deduplicate_observations, evaluate_promotion, pooled_within_sd
 from .relay_engine import MIN_ABSOLUTE_SCORE_DELTA as _RELAY_SCORE_EPS, is_better as _is_better_score
 from .verifier import verify_publication
@@ -26,6 +27,19 @@ VALID_MODES = {"async_collaboration", "hard", "relay_climb"}
 VALID_PHASES = {"exploring", "landing", "paused", "stopping"}
 STALE_CLAIM_NS = 20 * 60 * 1_000_000_000
 _SLOT_GEN_RE = re.compile(r"^s(\d+)-g(\d+)$")
+_CURATABLE_PUBLICATION_KINDS = {"FACT", "BLOCKED"}
+_LOCKFILE_NAMES = {
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "uv.lock",
+    "poetry.lock",
+    "Cargo.lock",
+    "Gemfile.lock",
+    "composer.lock",
+}
+_CONTENTION_WINDOW_EVENTS = 30
+_CONTENTION_MIN_PEERS = 2
 
 _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "runs": [
@@ -53,6 +67,9 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("resolution_note", "TEXT"),
         ("resolution", "TEXT"),
         ("evidence", "TEXT"),
+        ("superseded_by", "TEXT"),
+        ("retracted_by", "TEXT"),
+        ("retraction_reason", "TEXT"),
     ],
     "relay_evals": [
         ("exact_keep_digest", "TEXT"),
@@ -79,6 +96,9 @@ _ROW_DEFAULTS: dict[str, dict] = {
         "resolution_note": None,
         "resolution": None,
         "evidence": None,
+        "superseded_by": None,
+        "retracted_by": None,
+        "retraction_reason": None,
     },
 }
 
@@ -204,6 +224,15 @@ class GestaltStore:
             "primary key(run_id, keep_hash))"
         )
         conn.execute("create index if not exists run_relay_candidates on relay_candidates(run_id, score)")
+        conn.execute(
+            "create table if not exists recruit_tickets ("
+            "ticket_id text primary key, run_id text not null, "
+            "recruiter_agent_id text not null, task_id text, "
+            "handoff_note text not null, priority text not null default 'normal', "
+            "state text not null default 'open', assigned_agent_id text, "
+            "created_ns integer not null, assigned_ns integer)"
+        )
+        conn.execute("create index if not exists run_recruit_tickets on recruit_tickets(run_id, state, created_ns)")
         for table, columns in _MIGRATIONS.items():
             existing = {row[1] for row in conn.execute(f"pragma table_info({table})")}
             if not existing:
@@ -263,7 +292,8 @@ class GestaltStore:
                     kind text not null, task_id text, summary text not null, limitations text not null,
                     detail_path text, files_json text not null, sequence integer not null,
                     target_task_id text, target_agent_id text,
-                    resolved_by text, resolution_note text, resolution text, evidence text)
+                    resolved_by text, resolution_note text, resolution text, evidence text,
+                    superseded_by text, retracted_by text, retraction_reason text)
             """)
             conn.execute("""
                 create table if not exists events (
@@ -468,6 +498,7 @@ class GestaltStore:
         worker_home_isolation = raw.get("worker_home_isolation", True)
         if type(worker_home_isolation) is not bool:
             raise ValueError("worker_home_isolation must be a boolean")
+        starting_workers = _int_in(raw.get("starting_workers", worker_count), "starting_workers", 1, worker_count)
         normalized = {
             "worker_count": worker_count,
             "max_total_workers": max_total,
@@ -486,6 +517,8 @@ class GestaltStore:
             normalized["plateau_threshold"] = plateau_threshold
         if worker_home_isolation is not True:
             normalized["worker_home_isolation"] = worker_home_isolation
+        if starting_workers != worker_count:
+            normalized["starting_workers"] = starting_workers
         return normalized
 
     def _normalize_relay_config(self, worker_count: int, config: dict | None) -> dict:
@@ -1152,7 +1185,8 @@ class GestaltStore:
             payload.get("details"),
         )
         prior_rows = conn.execute(
-            "select * from publications where run_id=? and kind=? order by sequence asc",
+            "select * from publications where run_id=? and kind=? "
+            "and superseded_by is null and retracted_by is null order by sequence asc",
             (run_id, kind),
         ).fetchall()
         for row in prior_rows:
@@ -1207,7 +1241,13 @@ class GestaltStore:
             (run_id,),
         ).fetchall()
         fact_count = conn.execute(
-            "select count(*) from publications where run_id=? and kind='FACT'",
+            "select count(*) from publications where run_id=? and kind='FACT' "
+            "and superseded_by is null and retracted_by is null",
+            (run_id,),
+        ).fetchone()[0]
+        curated_inactive = conn.execute(
+            "select count(*) from publications where run_id=? "
+            "and (superseded_by is not null or retracted_by is not null)",
             (run_id,),
         ).fetchone()[0]
         folded_echo_count = conn.execute(
@@ -1224,6 +1264,7 @@ class GestaltStore:
                 for r in fail_rows
             ],
             "fact_count": fact_count,
+            "curated_inactive_count": curated_inactive,
             "folded_echo_count": folded_echo_count,
         }
 
@@ -1275,11 +1316,50 @@ class GestaltStore:
                         payload["claim_version"],
                     ):
                         raise ValueError("Stale claim or another owner; completion was not saved")
-                if current_run.get("mode") == "hard" and payload["op"] == "note" and kind in {"FACT", "FAIL"}:
+                supersedes_id = payload.get("supersedes")
+                if supersedes_id is not None:
+                    if payload["op"] != "note" or kind not in _CURATABLE_PUBLICATION_KINDS:
+                        raise ValueError("supersedes is restricted to FACT and BLOCKED notes; FAIL/DONE are immutable tombstones")
+                    prior_row = conn.execute(
+                        "select * from publications where run_id=? and publication_id=?",
+                        (run_id, supersedes_id),
+                    ).fetchone()
+                    if not prior_row:
+                        raise ValueError("Unknown supersedes publication_id in this run")
+                    prior_pub = _normalize(prior_row, "publications")
+                    if prior_pub["kind"] not in _CURATABLE_PUBLICATION_KINDS:
+                        raise ValueError(f"Cannot supersede immutable {prior_pub['kind']} publication; post a new scoped FACT citing it instead")
+                    if prior_pub["kind"] != kind:
+                        raise ValueError(f"supersedes kind mismatch: cannot supersede {prior_pub['kind']} with {kind}")
+                    if prior_pub["superseded_by"] is not None or prior_pub["retracted_by"] is not None:
+                        raise ValueError("Target publication is already superseded or retracted")
+                if (
+                    current_run.get("mode") == "hard"
+                    and payload["op"] == "note"
+                    and kind in {"FACT", "FAIL"}
+                    and supersedes_id is None
+                ):
                     folded = self._fold_hard_note_echo(conn, run_id, kind, payload, frozen)
                     if folded is not None:
                         return folded
                 result = self._insert_publication(conn, run_id, publication_id, payload, frozen)
+                if supersedes_id is not None:
+                    conn.execute(
+                        "update publications set superseded_by=? where run_id=? and publication_id=?",
+                        (publication_id, run_id, supersedes_id),
+                    )
+                    self._event(
+                        conn,
+                        run_id,
+                        payload["agent_id"],
+                        "publication_superseded",
+                        {
+                            "superseded_publication_id": supersedes_id,
+                            "replaced_by_publication_id": publication_id,
+                            "kind": kind,
+                        },
+                    )
+                    result["superseded_publication_id"] = supersedes_id
                 if payload["op"] == "done":
                     conn.execute(
                         "update tasks set state='done', publication_id=?, "
@@ -1340,6 +1420,225 @@ class GestaltStore:
             }
 
         return self.mutate(run_id, request_id, "update", payload, execute)
+
+    def retract_publication(self, run_id: str, request_id: str, payload: dict) -> dict:
+        """Soft-retract an active FACT or BLOCKED note from default active views while keeping audit history immutable."""
+        def execute(conn):
+            worker = self._worker(conn, run_id, payload["agent_id"])
+            if worker["status"] in TERMINAL_WORKERS:
+                raise ValueError("Ended worker cannot retract publications")
+            row = conn.execute(
+                "select * from publications where run_id=? and publication_id=?",
+                (run_id, payload["publication_id"]),
+            ).fetchone()
+            if not row:
+                raise ValueError("Unknown publication_id in this run")
+            pub = _normalize(row, "publications")
+            if pub["kind"] not in _CURATABLE_PUBLICATION_KINDS:
+                raise ValueError(
+                    f"Cannot retract immutable {pub['kind']} publication; only FACT and BLOCKED notes can be retracted"
+                )
+            if pub["superseded_by"] is not None or pub["retracted_by"] is not None:
+                raise ValueError("Publication is already superseded or retracted")
+            reason = payload.get("reason", "")
+            conn.execute(
+                "update publications set retracted_by=?, retraction_reason=? where run_id=? and publication_id=?",
+                (payload["agent_id"], reason, run_id, payload["publication_id"]),
+            )
+            sequence = self._event(
+                conn,
+                run_id,
+                payload["agent_id"],
+                "publication_retracted",
+                {
+                    "publication_id": payload["publication_id"],
+                    "kind": pub["kind"],
+                    "reason": reason[:300],
+                },
+            )
+            return {
+                "publication_id": payload["publication_id"],
+                "kind": pub["kind"],
+                "retracted_by": payload["agent_id"],
+                "retraction_reason": reason,
+                "sequence": sequence,
+            }
+
+        return self.mutate(run_id, request_id, "update", payload, execute)
+
+    def request_recruit(self, run_id: str, request_id: str, payload: dict) -> dict:
+        """Record an idempotent peer recruitment ticket for deterministic supervisor draining."""
+        def execute(conn):
+            run = self._run(conn, run_id)
+            if run.get("phase", "exploring") != "exploring":
+                raise ValueError(f"Cannot recruit teammates while run phase is {run.get('phase')!r}")
+            worker = self._worker(conn, run_id, payload["agent_id"])
+            if worker["status"] in TERMINAL_WORKERS:
+                raise ValueError("Ended worker cannot recruit teammates")
+            task_id = payload.get("task_id")
+            if task_id is not None:
+                task = self._task(conn, run_id, task_id)
+                if task["state"] == "done":
+                    raise ValueError("Cannot recruit for a task that is already done")
+            priority = payload.get("priority", "normal")
+            ticket_id = identity("recruit")
+            now_ns = time.time_ns()
+            conn.execute(
+                "insert into recruit_tickets("
+                "ticket_id,run_id,recruiter_agent_id,task_id,handoff_note,priority,state,created_ns"
+                ") values(?,?,?,?,?,?,?,?)",
+                (ticket_id, run_id, payload["agent_id"], task_id, payload["handoff_note"], priority, "open", now_ns),
+            )
+            sequence = self._event(
+                conn,
+                run_id,
+                payload["agent_id"],
+                "recruit_requested",
+                {
+                    "ticket_id": ticket_id,
+                    "task_id": task_id,
+                    "priority": priority,
+                    "handoff_note": payload["handoff_note"][:300],
+                },
+            )
+            return {
+                "ticket_id": ticket_id,
+                "recruiter_agent_id": payload["agent_id"],
+                "task_id": task_id,
+                "priority": priority,
+                "state": "open",
+                "sequence": sequence,
+            }
+
+        return self.mutate(run_id, request_id, "update", payload, execute)
+
+    def claim_recruit(self, run_id: str, request_id: str, payload: dict) -> dict:
+        """Atomically expire stale recruit tickets and assign the next valid open ticket to assigned_agent_id."""
+        def execute(conn):
+            self._run(conn, run_id)
+            assigned_agent_id = payload["assigned_agent_id"]
+            now_ns = time.time_ns()
+            conn.execute(
+                "update recruit_tickets set state='expired' "
+                "where run_id=? and state='open' and task_id is not null and exists ("
+                "  select 1 from tasks t where t.run_id=recruit_tickets.run_id "
+                "  and t.task_id=recruit_tickets.task_id and t.state!='queued'"
+                ")",
+                (run_id,),
+            )
+            row = conn.execute(
+                "select * from recruit_tickets where run_id=? and state='open' "
+                "order by case when priority='urgent' then 0 else 1 end, created_ns asc limit 1",
+                (run_id,),
+            ).fetchone()
+            if not row:
+                return {"claimed": False, "ticket": None}
+            ticket = dict(row)
+            conn.execute(
+                "update recruit_tickets set state='assigned', assigned_agent_id=?, assigned_ns=? "
+                "where ticket_id=?",
+                (assigned_agent_id, now_ns, ticket["ticket_id"]),
+            )
+            sequence = self._event(
+                conn,
+                run_id,
+                "parent",
+                "recruit_assigned",
+                {
+                    "ticket_id": ticket["ticket_id"],
+                    "recruiter_agent_id": ticket["recruiter_agent_id"],
+                    "assigned_agent_id": assigned_agent_id,
+                    "task_id": ticket["task_id"],
+                },
+            )
+            ticket.update(state="assigned", assigned_agent_id=assigned_agent_id, assigned_ns=now_ns)
+            return {"claimed": True, "ticket": ticket, "sequence": sequence}
+
+        return self.mutate(run_id, request_id, "update", payload, execute)
+
+    @staticmethod
+    def _is_active_publication(pub: dict) -> bool:
+        kind = pub["kind"]
+        if kind in {"FAIL", "DONE"}:
+            return True
+        if kind == "SUGGESTION":
+            return pub.get("resolved_by") is None
+        return pub.get("superseded_by") is None and pub.get("retracted_by") is None
+
+    def search_publications(
+        self,
+        run_id: str,
+        *,
+        query: str | None = None,
+        kind: str | None = None,
+        limit: int = 20,
+        include_inactive: bool = False,
+    ) -> dict:
+        """Read-only KV-cache-safe publication search over active views plus immutable FAIL/DONE tombstones."""
+        tokens = [tok for tok in re.split(r"\s+", (query or "").strip().lower()) if tok]
+        with self.connect() as conn:
+            self._run(conn, run_id)
+            sql = "select * from publications where run_id=?"
+            params: list[Any] = [run_id]
+            if kind is not None:
+                sql += " and kind=?"
+                params.append(kind)
+            if not include_inactive:
+                sql += (
+                    " and ("
+                    "kind in ('FAIL', 'DONE') "
+                    "or (kind='SUGGESTION' and resolved_by is null) "
+                    "or (kind in ('FACT', 'BLOCKED') and superseded_by is null and retracted_by is null)"
+                    ")"
+                )
+            sql += " order by sequence desc"
+            rows = conn.execute(sql, params).fetchall()
+
+        matches: list[dict[str, Any]] = []
+        for row in rows:
+            pub = _normalize(row, "publications")
+            if tokens:
+                haystack_parts = [
+                    str(pub.get("summary") or ""),
+                    str(pub.get("limitations") or ""),
+                    str(pub.get("evidence") or ""),
+                    str(pub.get("task_id") or ""),
+                ]
+                detail_path = pub.get("detail_path")
+                if detail_path and Path(detail_path).is_file():
+                    try:
+                        with Path(detail_path).open("r", encoding="utf-8", errors="replace") as fh:
+                            haystack_parts.append(fh.read(16384))
+                    except OSError:
+                        pass
+                haystack = " ".join(haystack_parts).lower()
+                if not all(tok in haystack for tok in tokens):
+                    continue
+            files = json.loads(pub.get("files_json") or "[]")
+            matches.append({
+                "publication_id": pub["publication_id"],
+                "sequence": pub["sequence"],
+                "kind": pub["kind"],
+                "agent_id": pub["agent_id"],
+                "task_id": pub.get("task_id"),
+                "summary": pub["summary"],
+                "limitations": pub.get("limitations", ""),
+                "evidence": pub.get("evidence"),
+                "superseded_by": pub.get("superseded_by"),
+                "retracted_by": pub.get("retracted_by"),
+                "resolved_by": pub.get("resolved_by"),
+                "active": self._is_active_publication(pub),
+                "has_details": bool(pub.get("detail_path")),
+                "files": [f["name"] for f in files],
+            })
+        return {
+            "run_id": run_id,
+            "query": query or "",
+            "kind": kind,
+            "include_inactive": bool(include_inactive),
+            "total_matches": len(matches),
+            "matches": matches[:limit],
+        }
 
     def retire(self, run_id: str, request_id: str, payload: dict) -> dict:
         def execute(conn):
@@ -1668,6 +1967,105 @@ class GestaltStore:
         ).fetchone()
         return int(row[0]) if row else 0
 
+    def _open_recruit_tickets(self, conn, run_id: str) -> list[dict]:
+        if not self._table_exists(conn, "recruit_tickets"):
+            return []
+        rows = conn.execute(
+            "select rt.ticket_id, rt.recruiter_agent_id, rt.task_id, rt.handoff_note, rt.priority, rt.created_ns "
+            "from recruit_tickets rt "
+            "left join tasks t on t.task_id=rt.task_id and t.run_id=rt.run_id "
+            "where rt.run_id=? and rt.state='open' and (rt.task_id is null or t.state='queued') "
+            "order by case when rt.priority='urgent' then 0 else 1 end, rt.created_ns asc limit 20",
+            (run_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _contention_alerts(
+        self,
+        conn,
+        run_id: str,
+        *,
+        window_events: int = _CONTENTION_WINDOW_EVENTS,
+        min_colliding_peers: int = _CONTENTION_MIN_PEERS,
+    ) -> list[dict]:
+        max_seq = conn.execute(
+            "select coalesce(max(sequence), 0) from events where run_id=?",
+            (run_id,),
+        ).fetchone()[0]
+        if not max_seq:
+            return []
+        min_seq = max(1, max_seq - max(1, int(window_events)) + 1)
+        rows = conn.execute(
+            "select sequence, actor, payload_json from events "
+            "where run_id=? and kind='merge_needs_rebase' and sequence>=? order by sequence asc",
+            (run_id, min_seq),
+        ).fetchall()
+        by_path: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            data = _load_json_dict(row["payload_json"])
+            actor = str(data.get("agent_id") or row["actor"] or "")
+            conflicts = set(data.get("conflicting_files") or [])
+            overlaps = set(data.get("overlapping_files") or []) | conflicts
+            for path in overlaps:
+                if not isinstance(path, str) or not path.strip():
+                    continue
+                if Path(path).name in _LOCKFILE_NAMES:
+                    continue
+                entry = by_path.setdefault(
+                    path,
+                    {"peers": set(), "collisions": 0, "content_conflicts": 0, "last_seq": 0},
+                )
+                if actor:
+                    entry["peers"].add(actor)
+                entry["collisions"] += 1
+                if path in conflicts:
+                    entry["content_conflicts"] += 1
+                entry["last_seq"] = max(entry["last_seq"], int(row["sequence"]))
+        alerts: list[dict[str, Any]] = []
+        for path, info in sorted(by_path.items(), key=lambda kv: (-kv[1]["content_conflicts"], -kv[1]["collisions"], kv[0])):
+            if len(info["peers"]) < min_colliding_peers:
+                continue
+            peers = sorted(info["peers"])
+            alerts.append({
+                "path": path,
+                "colliding_peers": peers,
+                "collision_count": info["collisions"],
+                "content_conflict_count": info["content_conflicts"],
+                "last_seq": info["last_seq"],
+                "recommendation": (
+                    f"Hot-file contention on `{path}` ({len(peers)} colliding peers). "
+                    "Check if it is an extensible hub—if so, reserve one dedicated refactor task via op='reserve' "
+                    "to extract a decoupled seam/plugin interface so teammates can add extensions in parallel; "
+                    "if it is an indivisible core file, coordinate edits sequentially."
+                ),
+            })
+        return alerts[:10]
+
+    def _effort_summary(self, conn, run_id: str, run: dict) -> dict:
+        workers = [
+            _normalize(row, "workers")
+            for row in conn.execute("select * from workers where run_id=? order by rowid", (run_id,))
+        ]
+        events = [
+            dict(row)
+            for row in conn.execute(
+                "select sequence, actor, kind, payload_json, created_ns from events where run_id=? order by sequence",
+                (run_id,),
+            )
+        ]
+        run_end_ns = (
+            max((ev["created_ns"] for ev in events if isinstance(ev.get("created_ns"), int)), default=None)
+            if run.get("status") != "active"
+            else None
+        )
+        return summarize_gestalt_effort(
+            workers,
+            events,
+            run_created_ns=run.get("created_ns"),
+            run_end_ns=run_end_ns,
+            worker_count=run.get("worker_count"),
+        )
+
     def _build_alerts(self, conn, run_id: str, agent_id: str) -> dict:
         run = self._run(conn, run_id)
         worker = self._worker(conn, run_id, agent_id)
@@ -1722,6 +2120,7 @@ class GestaltStore:
             "suggestions_for_me": suggestions_for_me,
             "ready_task_ids": ready_task_ids,
             "open_suggestion_count": len(open_suggestions),
+            "contention_alerts": self._contention_alerts(conn, run_id),
         }
 
     def alerts(self, run_id: str, agent_id: str) -> dict:
@@ -1839,6 +2238,7 @@ class GestaltStore:
                 "select count(*) from events where run_id=? and kind='code_merged'",
                 (run_id,),
             ).fetchone()[0]
+            open_recruits = self._open_recruit_tickets(conn, run_id) if run.get("mode") == "hard" else []
             generation_stats = {
                 "worker_count": run["worker_count"],
                 "active_slots": active_slots,
@@ -1848,6 +2248,7 @@ class GestaltStore:
                 "open_tasks": counts.get("queued", 0) + counts.get("claimed", 0),
                 "ready_tasks": self._ready_task_count(conn, run_id),
                 "merged_commits": max(merged_from_tasks, merged_from_events),
+                "open_recruit_count": len(open_recruits),
             }
             result = {
                 "run_id": run_id,
@@ -1879,6 +2280,13 @@ class GestaltStore:
                 result["alerts"] = worker_alerts
             if run.get("mode") == "hard":
                 result["known_coverage"] = self._known_coverage(conn, run_id)
+                result["contention_alerts"] = (
+                    worker_alerts["contention_alerts"]
+                    if worker_alerts is not None
+                    else self._contention_alerts(conn, run_id)
+                )
+                result["open_recruit_tickets"] = open_recruits
+                result["effort_summary"] = self._effort_summary(conn, run_id, run)
             return result
 
     def expand(self, run_id: str, publication_id: str, *, paths: list[str] | None = None,
@@ -2465,6 +2873,7 @@ class GestaltStore:
                     if self._table_exists(conn, "directives")
                     else []
                 )
+                effort = self._effort_summary(conn, run_id, run)
             for publication in publications:
                 publication["files"] = json.loads(publication.pop("files_json"))
             write_json(
@@ -2475,5 +2884,6 @@ class GestaltStore:
                     "tasks": tasks,
                     "publications": publications,
                     "directives": directives,
+                    "effort_summary": effort,
                 },
             )

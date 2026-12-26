@@ -6,8 +6,10 @@ from datetime import datetime, timezone
 import math
 
 from .apparatus import summarize_apparatus_drift
-from .evidence_contracts import EvidenceError, validate_document
+from .effort import evaluate_collective_bar, normalize_test_outcomes
+from .evidence_contracts import EvidenceError, read_json, validate_document
 from .promotion import evaluate_promotion
+from .research_state import within
 
 
 def file_reference(item):
@@ -23,7 +25,8 @@ def environment_settings(environment):
 
 def protocol_settings(protocol):
     return {**{key: value for key, value in protocol.items()
-              if key not in {"declared_at", "timing", "environment_digest", "apparatus_amendment_reason"}},
+              if key not in {"declared_at", "timing", "environment_digest", "apparatus_amendment_reason",
+                             "gestalt_run_summary_path", "collective_bar"}},
             "datasets": [file_reference(item) for item in protocol["datasets"]],
             "evaluator": file_reference(protocol["evaluator"]),
             "method_inputs": {role: [file_reference(item) for item in items]
@@ -67,6 +70,45 @@ def protocol_issues(protocol, spec, environment):
     if spec["resources"]["timeout_seconds"] != protocol["budget"]["timeout_seconds"]:
         issues.append("protocol_budget_mismatch")
     return sorted(set(issues))
+
+
+def _build_effort_diagnostics(service, protocol, issues):
+    """Read-only deterministic ingestion of optional gestalt-work effort summaries and collective-bar outcomes."""
+    summary_rel = protocol.get("gestalt_run_summary_path")
+    bar_cfg = protocol.get("collective_bar")
+    if not summary_rel and not bar_cfg:
+        return None
+    out = {}
+    effort_summary = None
+    if summary_rel:
+        try:
+            summary_path = within(service.state.project, summary_rel, exists=True)
+            data = read_json(summary_path)
+            effort_summary = data.get("effort_summary") if isinstance(data, dict) else None
+            if not isinstance(effort_summary, dict):
+                issues.append("gestalt_run_summary_missing_effort_summary")
+                effort_summary = None
+            else:
+                out["gestalt_run_summary_path"] = summary_rel
+                out["slot_accounting"] = effort_summary
+        except (EvidenceError, OSError, ValueError):
+            issues.append("gestalt_run_summary_unreadable")
+    if isinstance(bar_cfg, dict):
+        try:
+            team_path = within(service.state.project, bar_cfg["team_test_outcomes_path"], exists=True)
+            team_outcomes = normalize_test_outcomes(read_json(team_path))
+            ind_runs = [
+                normalize_test_outcomes(read_json(within(service.state.project, rel, exists=True)))
+                for rel in bar_cfg["independent_test_outcomes_paths"]
+            ]
+            out["collective_bar"] = evaluate_collective_bar(
+                team_outcomes,
+                ind_runs,
+                effort_summary=effort_summary,
+            )
+        except (EvidenceError, OSError, ValueError):
+            issues.append("collective_bar_unreadable")
+    return out if out else None
 
 
 def compare(service, protocol):
@@ -209,6 +251,7 @@ def compare(service, protocol):
     )
     if replay_screening and isinstance(promotion_diagnostics, dict):
         promotion_diagnostics["promotion_allowed"] = False
+    effort_diagnostics = _build_effort_diagnostics(service, protocol, issues)
     evidence = {"protocol_id": protocol["protocol_id"], "protocol": protocol, "attempts": attempts,
                 "denominator": dict(counts), "pairs": paired,
                 "descriptive": {"mean_directional_improvement": sum(x / len(deltas) for x in deltas) if deltas else None},
@@ -217,6 +260,7 @@ def compare(service, protocol):
                 "promotion_allowed": not replay_screening,
                 "promotion_diagnostics": promotion_diagnostics,
                 "apparatus_diagnostics": apparatus_diagnostics,
+                **({"effort_diagnostics": effort_diagnostics} if effort_diagnostics is not None else {}),
                 "censoring": censoring,
                 "validation_reuse_warning": validation_reuse_warning,
                 "cost_separation": cost_separation,

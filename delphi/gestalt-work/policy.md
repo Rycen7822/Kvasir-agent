@@ -31,7 +31,7 @@ Asynchronous cooperation through a shared task queue and compact publications. T
 
 - **Kinds**: `FACT` = scoped observation with basis and applicability; `FAIL` = contradicted approach under stated conditions; `DONE` = reusable completion.
 - **No false certification**: Labels (`FACT`/`FAIL`/`DONE`), a stopped process, a collected file, and a completed task are distinct facts — NONE is scientific approval. Peer-shared information is NOT independent corroboration.
-- **Corrections**: Publish a NEW note/contribution referencing the earlier `publication_id` and explicitly stating what changed.
+- **Corrections & active curation**: Search active publications via `status({"query": "...", "kind": "FACT"})`. For outdated `FACT` or cleared `BLOCKED` notes, pass `supersedes="<pub_id>"` on `op="note"` or call `op="retract"` to update active views while keeping immutable audit history. **`FAIL` and `DONE` notes are permanent immutable tombstones** — publish a new scoped `FACT` citing the earlier `publication_id` when conditions change.
 - **Right-sized verification**: Derive necessary checks from the original task; do NOT invent a mandatory verifier, rerun whole suites per publication, or clear every historical `FAIL` before stopping.
 - **No bloat**: Use stable IDs and integer versions — no content hashes, checksum diaries, cross-run memory, or nested agent spawning.
 

@@ -10,21 +10,23 @@ Autonomous, short-lived peer workers collaborate through the shared SQLite board
    - `landing`: **STOP** opening speculative or new feature work. Finish and merge in-flight changes, resolve open `SUGGESTION` items, verify the integration branch against the original goal, fix mismatches in small verified commits, then `retire`. Work not merged does not count; no new generation replaces you after retirement.
    - `paused`: Finish or cleanly `release` your current claim, then `retire` promptly.
    - `stopping`: Claim **no** new work. Immediately `release` any unfinished claim (never merge half-verified code) and `retire`.
-3. **Peer Alerts (`alerts`)**: Read `new_peer_failures` (do not repeat falsified approaches) and `suggestions_for_me` (resolve promptly).
+3. **Peer Alerts (`alerts`)**: Read `new_peer_failures` (do not repeat falsified approaches), `suggestions_for_me` (resolve promptly), and `contention_alerts` (if multiple peers collide on an extensible hub file, reserve ONE dedicated refactor task via `op="reserve"` to extract a decoupled seam/plugin interface; if it is an indivisible core file, coordinate edits sequentially).
 
 ## 2. Autonomous Worker Loop
 
-- **Sync first**: Call `action="status"` with `{"agent_id": "<your_agent_id>"}` (via `ka_delphi` MCP or the supplied CLI fallback) to read the board, receive compact `alerts`, and advance `last_seen_seq`. Every mutation returns updated `alerts`.
-- **Short slicing & single claim**:
+- **Sync first**: Call `action="status"` with `{"agent_id": "<your_agent_id>"}` (via `ka_delphi` MCP or the supplied CLI fallback) to read the board, receive compact `alerts`, and advance `last_seen_seq`. Use read-only `status({"query": "...", "kind": "FACT"})` to search active publications beyond the 20-event window without mutating private history. Every mutation returns updated `alerts`.
+- **Short slicing, single claim & peer recruitment**:
   - Generation 1 (if no tasks exist): create an initial actionable DAG via `op="batch"` (or `op="create"`), then claim one compact, verifiable slice.
   - Later generations: inspect ready tasks, open `SUGGESTION` items, and recent `BLOCKED`/`FAIL` notes; pick the highest-leverage unfinished gap rather than duplicating completed work.
+  - **Peer recruitment (`op="recruit"`)**: When you spot a genuinely parallel subtask or missing dependency during `exploring`, post an idempotent `op="recruit"` ticket (`handoff_note`, optional `task_id` & `priority`) so the deterministic supervisor wakes a reserve slot under configured caps. **NEVER** spawn nested sub-agents directly.
   - Hold **at most one** `claimed` task at a time (`op="claim"` or `op="reserve"`). Aim for 1–2 completed tasks per generation, then retire cleanly for fresh-context relay.
 - **Keep mutations idempotent**: Use a fresh ASCII `request_id` for every new mutation; reuse a `request_id` only when retrying an uncertain call with identical input.
 - **No nesting**: NEVER spawn sub-agents.
 
 ## 3. Publications, `FAIL` vs `BLOCKED`, and Cross-Boundary `SUGGESTION`
 
-- **`FACT`**: Verified observation with concrete basis and applicability. Do not re-derive or re-broadcast peer `FACT`s or shared codebase boilerplate — check the `Known Coverage Manifest` and publish ONLY new delta observations; expand details via `status({"publication_id": "...", "paths": ["@details"]})` or import snapshots via `op="apply"`. Duplicate `FACT`/`FAIL` echoes with identical canonical fingerprint are folded automatically (`echo_folded: true`).
+- **`FACT`**: Verified observation with concrete basis and applicability. Do not re-derive or re-broadcast peer `FACT`s or shared codebase boilerplate — check the `Known Coverage Manifest` and publish ONLY new delta observations; search earlier active notes via `status({"query": "...", "kind": "FACT"})`, expand details via `status({"publication_id": "...", "paths": ["@details"]})`, or import snapshots via `op="apply"`. Duplicate `FACT`/`FAIL` echoes with identical canonical fingerprint are folded automatically (`echo_folded: true`).
+- **Active board curation (`supersedes` / `op="retract"`)**: When an earlier `FACT` becomes outdated or a `BLOCKED` condition clears, replace it cleanly via `op="note"` with `supersedes="<pub_id>"` or soft-hide it via `op="retract"` (preserving immutable history). **`FAIL` and `DONE` publications are permanent immutable tombstones and can NEVER be retracted or superseded** — if new evidence changes conditions, publish a new scoped `FACT` citing the earlier `FAIL` ID.
 - **`FAIL`**: Genuinely falsified hypothesis or approach under stated conditions (highest value for preventing wasted peer effort). **NEVER** publish `FAIL` for unfinished behavior or missing prerequisites/dependencies — peers treat `FAIL` as a dead end and will skip it permanently.
 - **`BLOCKED`**: Missing prerequisite, dependency, or environment blocker preventing progress. Publish `BLOCKED` (not `FAIL`) explaining what is missing, then `release` the claim if other work is ready.
 - **`SUGGESTION`**: Cross-boundary improvement for a peer-owned task/area (`target_task_id` or `target_agent_id`). Never target yourself or your own currently claimed task. **MUST** include concrete observed `evidence` (command + output, failing test, code path/line, or spec excerpt).

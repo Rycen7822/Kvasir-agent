@@ -85,6 +85,16 @@ class CliBridge(_common.BaseCliBridge):
             },
         )
 
+    async def claim_recruit(self, assigned_agent_id: str) -> dict[str, Any]:
+        return await self.call(
+            "update",
+            payload={
+                "op": "claim_recruit",
+                "agent_id": "parent",
+                "assigned_agent_id": assigned_agent_id,
+            },
+        )
+
     async def _worktree(self, action: str, agent_id: str) -> dict[str, Any]:
         return await self._exec(
             ["worktree", action, "--project", str(self.project), "--run-id", self.run_id, "--agent-id", agent_id],
@@ -186,6 +196,32 @@ def _format_known_coverage(known_coverage: dict[str, Any] | None) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _format_contention_alerts(alerts: list[dict[str, Any]] | None) -> str:
+    if not alerts:
+        return ""
+    lines = ["\n### Hot-File Contention Alerts (Pre-Rebase Collision Signal)"]
+    for item in alerts[:5]:
+        peers = ", ".join(item.get("colliding_peers") or [])
+        lines.append(
+            f"- `{item.get('path', '')}` (peers: {peers}; collisions={item.get('collision_count', 0)}, "
+            f"content_conflicts={item.get('content_conflict_count', 0)}): {item.get('recommendation', '')}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _format_recruit_handoff(ticket: dict[str, Any] | None) -> str:
+    if not isinstance(ticket, dict):
+        return ""
+    task_line = f"- Target `task_id`: `{ticket['task_id']}`\n" if ticket.get("task_id") else ""
+    return (
+        f"\n### Peer Recruitment Handoff (Recruited by `{ticket.get('recruiter_agent_id', 'peer')}` "
+        f"· priority=`{ticket.get('priority', 'normal')}`)\n"
+        f"{task_line}"
+        f"- Focused handoff note: {ticket.get('handoff_note', '')}\n"
+        "- Treat this as an equal-authority starting direction; verify live board state before editing.\n"
+    )
+
+
 def build_worker_prompt(
     prep: dict[str, Any],
     status_view: dict[str, Any],
@@ -198,6 +234,7 @@ def build_worker_prompt(
     verify_cmd: str | None,
     integration_branch: str | None,
     isolated_home: Any | None = None,
+    recruit_ticket: dict[str, Any] | None = None,
 ) -> str:
     """Combine prepared Gestalt-Work instructions with runtime slot/workspace/retire bindings."""
     agent_id = str(prep["agent_id"])
@@ -207,6 +244,8 @@ def build_worker_prompt(
     ready_ids = status_view.get("ready_task_ids") or []
     open_sugs = status_view.get("open_suggestions") or []
     coverage_block = _format_known_coverage(status_view.get("known_coverage"))
+    contention_block = _format_contention_alerts(status_view.get("contention_alerts"))
+    recruit_block = _format_recruit_handoff(recruit_ticket)
 
     cli_cmd = prep.get("cli_command") or []
     cli_cmd_str = " ".join(shlex.quote(str(x)) for x in cli_cmd) if cli_cmd else ""
@@ -264,7 +303,7 @@ def build_worker_prompt(
         f"- Progress: completed={gen_stats.get('completed_tasks', 0)}, open={gen_stats.get('open_tasks', 0)}, "
         f"ready={len(ready_ids)} ({', '.join(ready_ids[:8]) if ready_ids else 'none'}), "
         f"open_suggestions={len(open_sugs)}\n"
-        f"- Pinned active directives:\n{_format_directives(directives)}\n{coverage_block}\n"
+        f"- Pinned active directives:\n{_format_directives(directives)}\n{coverage_block}{contention_block}{recruit_block}\n"
         f"### Workspace & Integration Binding\n{ws_block}{home_block}\n\n"
         f"### Board Tool Access\n"
         f"- For board `status` / `update`, use `ka_delphi` MCP (`call_mcp_tool(ServerName=\"kvasir-agent_core\", ToolName=\"ka_delphi\", ...)`) "
@@ -421,10 +460,25 @@ def render_hard_final_md(
         f"- **Open Suggestions**: {len(open_suggestions)}",
         f"- **Plateau Referee Resets**: {total_referee_resets}",
         "",
+    ]
+    effort = index_data.get("effort_summary") or status_view.get("effort_summary")
+    if isinstance(effort, dict):
+        mean_fix = effort.get("mean_conflict_fix_seconds")
+        fix_str = f"{mean_fix:.1f}s" if isinstance(mean_fix, (int, float)) else "-"
+        lines.extend([
+            "## Effort & Slot Accounting",
+            f"- **Wall / Capacity Hours**: {effort.get('wall_hours', 0.0):.4f}h / {effort.get('slot_capacity_hours', 0.0):.4f}h",
+            f"- **Working / Parked Idle Hours**: {effort.get('working_agent_hours', 0.0):.4f}h / {effort.get('parked_idle_hours', 0.0):.4f}h",
+            f"- **Coarse Rework Proxy / Net Retired Work**: {effort.get('rework_proxy_hours', 0.0):.4f}h / {effort.get('net_retired_work_hours', 0.0):.4f}h",
+            f"- **Merge Conflicts / Rate / Mean Fix**: {effort.get('merge_conflicts', 0)} / {effort.get('merge_conflict_rate', 0.0):.1%} / {fix_str}",
+            f"- **Verify Failures / Empty-or-Reset Gens**: {effort.get('verify_failed_count', 0)} / {effort.get('empty_or_reset_generations', 0)}",
+            "",
+        ])
+    lines.extend([
         "### Slot Summary",
         "| Slot | Generations | Failed | Referee Resets | Stop Reason |",
         "| ---: | ---: | ---: | ---: | --- |",
-    ]
+    ])
     for slot in sorted(slot_results, key=lambda item: int(item.get("slot", 0))):
         reason = str(slot.get("stop_reason", "-"))
         if slot.get("error"):
@@ -771,6 +825,7 @@ async def run_hard_workflow(
 
         worker_count = int(init_status["worker_count"])
         config = init_status.get("config") or {}
+        starting_workers = max(1, min(worker_count, int(config.get("starting_workers", worker_count))))
         max_total_workers = int(config.get("max_total_workers", min(32, worker_count * 4)))
         stagger_seconds = int(config.get("stagger_seconds", 20))
         quick_retire_seconds = int(config.get("quick_retire_seconds", 300))
@@ -791,7 +846,10 @@ async def run_hard_workflow(
         dispatch_lock = asyncio.Lock()
         wake_state: dict[str, Any] = {"event": asyncio.Event()}
         active_agent_by_slot: dict[int, str] = {}
-        fleet_state: dict[str, Any] = {"any_gen_started": bool(initial_gen_by_slot)}
+        fleet_state: dict[str, Any] = {
+            "any_gen_started": bool(initial_gen_by_slot),
+            "base_slots_alive": starting_workers,
+        }
 
         def _notify_wake() -> None:
             prev = wake_state["event"]
@@ -804,14 +862,25 @@ async def run_hard_workflow(
                 _notify_wake()
 
         async def slot_loop(slot_idx: int) -> dict[str, Any]:
-            early_stop = await _common.wait_stagger(
-                bridge,
-                slot_idx=slot_idx,
-                stagger_seconds=stagger_seconds,
-                slice_seconds=stagger_slice_seconds,
-            )
-            if early_stop is not None:
-                return _slot_result(slot_idx, stop_reason=early_stop)
+            is_reserve = slot_idx > starting_workers
+            try:
+                return await _run_slot_loop(slot_idx, is_reserve)
+            finally:
+                if not is_reserve:
+                    async with dispatch_lock:
+                        fleet_state["base_slots_alive"] = max(0, int(fleet_state["base_slots_alive"]) - 1)
+                        _notify_wake()
+
+        async def _run_slot_loop(slot_idx: int, is_reserve: bool) -> dict[str, Any]:
+            if not is_reserve:
+                early_stop = await _common.wait_stagger(
+                    bridge,
+                    slot_idx=slot_idx,
+                    stagger_seconds=stagger_seconds,
+                    slice_seconds=stagger_slice_seconds,
+                )
+                if early_stop is not None:
+                    return _slot_result(slot_idx, stop_reason=early_stop)
 
             prev_agent_id: str | None = None
             gen = initial_gen_by_slot.get(slot_idx, 0)
@@ -827,6 +896,7 @@ async def run_hard_workflow(
             while True:
                 wait_event: asyncio.Event | None = None
                 sleep_seconds: float | None = None
+                claimed_ticket: dict[str, Any] | None = None
 
                 async with dispatch_lock:
                     st = await bridge.status()
@@ -859,12 +929,38 @@ async def run_hard_workflow(
                                 any_gen_started=bool(fleet_state["any_gen_started"]),
                             )
                             effective_demand = max(0, demand - _count_unclaimed_active_slots(st, active_agent_by_slot))
+                            open_recruit_count = int(gen_stats.get("open_recruit_count", 0))
                             peers_running = bool(active_agent_by_slot) or int(gen_stats.get("active_slots", 0)) > 0
+                            next_agent_id = f"s{slot_idx}-g{gen + 1}"
 
-                            if effective_demand > 0:
-                                active_agent_by_slot[slot_idx] = f"s{slot_idx}-g{gen + 1}"
+                            should_claim_recruit = open_recruit_count > 0 and (is_reserve or effective_demand == 0)
+                            if should_claim_recruit:
+                                rec_claim = await bridge.claim_recruit(next_agent_id)
+                                if rec_claim.get("ok") and rec_claim.get("claimed"):
+                                    claimed_ticket = rec_claim.get("ticket")
+                                    active_agent_by_slot[slot_idx] = next_agent_id
+                                    fleet_state["any_gen_started"] = True
+                                elif not peers_running and demand == 0:
+                                    stop_reason = "quiescent"
+                                    _notify_wake()
+                                    break
+                                else:
+                                    wait_event = wake_state["event"]
+                            elif not is_reserve and effective_demand > 0:
+                                active_agent_by_slot[slot_idx] = next_agent_id
                                 fleet_state["any_gen_started"] = True
-                            elif not peers_running and demand == 0:
+                            elif (
+                                not peers_running
+                                and open_recruit_count == 0
+                                and (
+                                    (not is_reserve and demand == 0)
+                                    or (
+                                        is_reserve
+                                        and bool(fleet_state["any_gen_started"])
+                                        and (demand == 0 or int(fleet_state["base_slots_alive"]) == 0)
+                                    )
+                                )
+                            ):
                                 stop_reason = "quiescent"
                                 _notify_wake()
                                 break
@@ -939,6 +1035,7 @@ async def run_hard_workflow(
                         verify_cmd=verify_cmd,
                         integration_branch=integration_branch,
                         isolated_home=isolated_home,
+                        recruit_ticket=claimed_ticket,
                     )
                     worker_agent = agent(
                         prompt=prompt,

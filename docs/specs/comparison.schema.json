@@ -255,6 +255,37 @@
       "type": "number",
       "exclusiveMinimum": 0,
       "maximum": 10
+    },
+    "gestalt_run_summary_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "collective_bar": {
+      "type": "object",
+      "properties": {
+        "team_test_outcomes_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "independent_test_outcomes_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "team_test_outcomes_path",
+        "independent_test_outcomes_paths"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [

@@ -99,10 +99,16 @@ COMPARISON = obj({
     "evaluation_mode": {"enum": ["confirmatory", "paired_replay_screening"]},
     "apparatus_amendment_reason": TEXT,
     "min_se_multiple": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
+    "gestalt_run_summary_path": PATH,
+    "collective_bar": obj({
+        "team_test_outcomes_path": PATH,
+        "independent_test_outcomes_paths": {"type": "array", "items": PATH, "minItems": 1, "maxItems": 64, "uniqueItems": True},
+    }, ["team_test_outcomes_path", "independent_test_outcomes_paths"]),
 })
 COMPARISON["required"] = [key for key in COMPARISON["required"]
                           if key not in {"environment_id", "version", "evaluation_mode",
-                                         "apparatus_amendment_reason", "min_se_multiple"}]
+                                         "apparatus_amendment_reason", "min_se_multiple",
+                                         "gestalt_run_summary_path", "collective_bar"}]
 CHECK = {"oneOf": [
     obj({"schema_version": VERSION, "target": {"const": "environment"}, "environment_path": PATH}),
     obj({"schema_version": VERSION, "target": {"const": "run"}, "run_id": ID}),

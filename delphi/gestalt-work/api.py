@@ -33,14 +33,17 @@ _OPERATIONS = {
     "release_abandoned": ({"op"}, {"agent_id", "owner_agent_id", "task_id"}),
     "note": (
         {"op", "agent_id", "kind", "summary"},
-        {"task_id", "details", "paths", "limitations", "target_task_id", "target_agent_id", "evidence"},
+        {"task_id", "details", "paths", "limitations", "target_task_id", "target_agent_id", "evidence", "supersedes"},
     ),
+    "retract": ({"op", "agent_id", "publication_id"}, {"reason"}),
     "done": (
         {"op", "agent_id", "task_id", "claim_version", "summary"},
         {"details", "paths", "limitations", "merge_commit"},
     ),
     "apply": ({"op", "agent_id", "publication_id"}, {"paths"}),
     "resolve_suggestion": ({"op", "agent_id", "publication_id", "resolution", "note"}, set()),
+    "recruit": ({"op", "agent_id", "handoff_note"}, {"task_id", "priority"}),
+    "claim_recruit": ({"op", "assigned_agent_id"}, {"agent_id"}),
     "retire": ({"op", "agent_id", "outcome", "summary"}, set()),
     "directive": ({"op"}, {"agent_id", "body", "priority", "directive_id", "status"}),
     "set_phase": ({"op", "phase"}, {"agent_id", "reason"}),
@@ -110,7 +113,7 @@ def _resolve_hard_config(project: str, payload: dict) -> dict:
     verify_cmd = payload.get("verify_cmd")
     if isinstance(verify_cmd, str):
         verify_cmd = verify_cmd.strip() or None
-    return {
+    resolved = {
         "worker_count": worker_count,
         "max_total_workers": payload.get("max_total_workers", min(32, worker_count * 4)),
         "stagger_seconds": payload.get("stagger_seconds", 20),
@@ -123,6 +126,9 @@ def _resolve_hard_config(project: str, payload: dict) -> dict:
         "plateau_threshold": payload.get("plateau_threshold", 80),
         "worker_home_isolation": payload.get("worker_home_isolation", True),
     }
+    if "starting_workers" in payload:
+        resolved["starting_workers"] = payload["starting_workers"]
+    return resolved
 
 
 def _resolve_relay_config(project: str, payload: dict) -> dict:
@@ -262,6 +268,7 @@ def validate(args: dict, payload: dict) -> None:
                 payload,
                 {
                     "worker_count",
+                    "starting_workers",
                     "max_total_workers",
                     "stagger_seconds",
                     "quick_retire_seconds",
@@ -276,6 +283,7 @@ def validate(args: dict, payload: dict) -> None:
             )
             worker_count = payload.get("worker_count", 4)
             _integer(worker_count, "worker_count", 2, 8)
+            _integer(payload.get("starting_workers", worker_count), "starting_workers", 1, worker_count)
             _integer(
                 payload.get("max_total_workers", min(32, worker_count * 4)),
                 "max_total_workers",
@@ -336,6 +344,14 @@ def validate(args: dict, payload: dict) -> None:
                 _strings(payload["paths"], "paths")
             _integer(payload.get("offset", 0), "offset", 0, 2**63 - 1)
             _integer(payload.get("max_bytes", 8192), "max_bytes", 1, 32768)
+        elif any(k in payload for k in ("query", "kind", "include_inactive")):
+            check_fields(payload, {"query", "kind", "include_inactive"})
+            if "query" in payload and (not isinstance(payload["query"], str) or len(payload["query"]) > 200):
+                raise ValueError("query must be text of at most 200 characters")
+            if "kind" in payload and payload["kind"] not in _VALID_KINDS:
+                raise ValueError("Publication kind is FACT, FAIL, BLOCKED, SUGGESTION or DONE")
+            if "include_inactive" in payload and type(payload["include_inactive"]) is not bool:
+                raise ValueError("include_inactive must be a boolean")
         else:
             check_fields(payload, {"after_seq", "task_offset", "agent_id"})
             for key in ("after_seq", "task_offset"):
@@ -369,9 +385,11 @@ def validate(args: dict, payload: dict) -> None:
             "agent_id",
             "task_id",
             "publication_id",
+            "supersedes",
             "target_task_id",
             "target_agent_id",
             "owner_agent_id",
+            "assigned_agent_id",
             "directive_id",
             "merge_commit",
         ):
@@ -387,12 +405,13 @@ def validate(args: dict, payload: dict) -> None:
             ("limitations", 2000),
             ("evidence", 2000),
             ("note", 1600),
+            ("handoff_note", 1600),
             ("body", 2000),
             ("reason", 1600),
         ):
             if key in payload and (not isinstance(payload[key], str) or len(payload[key]) > bound):
                 raise ValueError(f"{key} must be text of at most {bound} characters")
-        for key in ("title", "summary", "note", "body"):
+        for key in ("title", "summary", "note", "handoff_note", "body"):
             if key in payload:
                 text(payload[key], key)
         if "kind" in payload and payload["kind"] not in _VALID_KINDS:
@@ -415,7 +434,10 @@ def validate(args: dict, payload: dict) -> None:
         elif operation == "release_abandoned":
             if payload.get("agent_id", "parent") != "parent":
                 raise ValueError("release_abandoned is restricted to parent")
-        elif operation in {"note", "done", "resolve_suggestion", "retire"}:
+        elif operation == "claim_recruit":
+            if payload.get("agent_id", "parent") != "parent":
+                raise ValueError("claim_recruit is restricted to parent")
+        elif operation in {"note", "retract", "done", "resolve_suggestion", "recruit", "retire"}:
             if payload["agent_id"] == "parent":
                 raise ValueError("parent is reserved; use an execution worker identity")
             if operation == "done":
@@ -423,6 +445,9 @@ def validate(args: dict, payload: dict) -> None:
             elif operation == "resolve_suggestion":
                 if payload["resolution"] not in {"adopted", "declined"}:
                     raise ValueError("resolution must be adopted or declined")
+            elif operation == "recruit":
+                if "priority" in payload and payload["priority"] not in {"normal", "urgent"}:
+                    raise ValueError("recruit priority must be normal or urgent")
             elif operation == "retire":
                 if payload["outcome"] not in _VALID_RETIRE_OUTCOMES:
                     raise ValueError("retire outcome must be completed_slice, no_work, blocked or handoff")
@@ -489,6 +514,19 @@ def _contracts(store: GestaltStore, run_id: str, agent_id: str, mode: str = "asy
             "resolution": "adopted",
             "note": "Summary of what changed or why declined",
         }
+        examples["retract"] = {
+            "op": "retract",
+            **base,
+            "publication_id": "PUBLICATION_ID",
+            "reason": "Cleared blocker or superseded FACT (FAIL/DONE are immutable)",
+        }
+        examples["recruit"] = {
+            "op": "recruit",
+            **base,
+            "handoff_note": "Focused parallel subtask and interface boundary for the new peer",
+            "priority": "normal",
+        }
+        examples["search"] = {"query": "keyword", "kind": "FACT"}
         examples["retire"] = {
             "op": "retire",
             **base,
@@ -851,6 +889,8 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
     if action == "status":
         if "publication_id" in payload:
             return store.expand(run_id, **payload)
+        if any(k in payload for k in ("query", "kind", "include_inactive")):
+            return store.search_publications(run_id, limit=args.get("limit", 20), **payload)
         view = store.status(run_id, limit=args.get("limit", 20), **payload)
         if view.get("mode") == "hard" and view.get("config", {}).get("workspace_mode") == "git":
             git_mod = _load_git_integration()
@@ -876,6 +916,12 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         op = payload["op"]
         if op in {"note", "done"}:
             result = store.publish(run_id, args["request_id"], payload)
+        elif op == "retract":
+            result = store.retract_publication(run_id, args["request_id"], payload)
+        elif op == "recruit":
+            result = store.request_recruit(run_id, args["request_id"], payload)
+        elif op == "claim_recruit":
+            result = store.claim_recruit(run_id, args["request_id"], payload)
         elif op == "apply":
             result = store.apply(run_id, args["request_id"], payload)
         elif op == "resolve_suggestion":
