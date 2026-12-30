@@ -10,11 +10,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 try:
     from .schemas import ARTIFACT_TYPES
-    from .store import IdeaSparkStore, canonical_json
+    from .store import IdeaSparkStore, canonical_json, delivery_file_path, validate_room_id
     from .tools import idea_spark_artifact_create
 except ImportError:
     from schemas import ARTIFACT_TYPES
-    from store import IdeaSparkStore, canonical_json
+    from store import IdeaSparkStore, canonical_json, delivery_file_path, validate_room_id
     from tools import idea_spark_artifact_create
 
 
@@ -22,6 +22,7 @@ def prepare_file(args, *, artifact_id: str | None = None) -> dict:
     for field in ("room_id", "agent_id", "title"):
         if not getattr(args, field).strip():
             raise ValueError(f"{field} must be nonempty")
+    validate_room_id(args.room_id)
     store = IdeaSparkStore()
     store.initialize()
     if args.artifact_type not in ARTIFACT_TYPES:
@@ -30,8 +31,10 @@ def prepare_file(args, *, artifact_id: str | None = None) -> dict:
         if not conn.execute("select 1 from rooms where room_id = ?", (args.room_id,)).fetchone():
             raise ValueError("unknown room_id")
     artifact_id = artifact_id or "artifact_" + uuid.uuid4().hex
-    if not artifact_id.replace("_", "").replace("-", "").isalnum():
-        raise ValueError("invalid delivery identity")
+    try:
+        validate_room_id(artifact_id)
+    except ValueError as exc:
+        raise ValueError("invalid delivery identity") from exc
     directory = store.db_path.resolve().parent / "deliveries" / artifact_id
     directory.mkdir(parents=True, exist_ok=True)
     metadata = {key: getattr(args, key) for key in ("role", "phase", "round_id") if getattr(args, key)}
@@ -165,7 +168,8 @@ def _ideacard_bloat_metrics(text: str) -> dict:
 def collect_files(paths: list[str]) -> dict:
     """Each receipt is independent so one missing worker cannot lose other results."""
     results = []
-    db_path = str(IdeaSparkStore().db_path.resolve())
+    store_db = IdeaSparkStore().db_path.resolve()
+    db_path = str(store_db)
     for name in paths:
         result = {"receipt_path": str(Path(name).resolve())}
         try:
@@ -177,12 +181,14 @@ def collect_files(paths: list[str]) -> dict:
             for field in ("artifact_id", "room_id", "artifact_type", "producer_agent", "file_path"):
                 if not isinstance(receipt.get(field), str) or not receipt[field].strip():
                     raise ValueError(f"receipt missing {field}")
+            validate_room_id(receipt["room_id"])
+            resolved_path = delivery_file_path(store_db, receipt["artifact_id"], receipt["file_path"])
             payload = dict(receipt)
+            payload["file_path"] = str(resolved_path)
             bloat_metrics = None
-            file_path = Path(receipt["file_path"])
-            if receipt.get("artifact_type") == "IdeaCard" and file_path.is_file():
-                bloat_metrics = _ideacard_bloat_metrics(file_path.read_text(encoding="utf-8", errors="replace"))
-                content = dict(receipt.get("content") or {})
+            if receipt.get("artifact_type") == "IdeaCard":
+                bloat_metrics = _ideacard_bloat_metrics(resolved_path.read_text(encoding="utf-8", errors="replace"))
+                content = dict(receipt.get("content") or {}) if isinstance(receipt.get("content"), dict) else {}
                 content["bloat_metrics"] = bloat_metrics
                 payload["content"] = content
             result.update(json.loads(idea_spark_artifact_create(payload)))

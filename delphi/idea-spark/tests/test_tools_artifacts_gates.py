@@ -555,3 +555,270 @@ def test_idea_spark_prepare_auto_covered_sources_and_open_workflow_metadata(tmp_
         "input": {"task": "Explicit empty", "title": "Card 4", "artifact_type": "IdeaCard", "already_covered_sources": []},
     })
     assert explicit_empty["ok"] is True and "already_covered_sources" not in explicit_empty
+
+
+def test_gate_rowid_ordering_terminal_immutability_and_malformed_payloads(temp_idea_spark_db):
+    from idea_spark.dashboard import DashboardReader
+    from idea_spark.tools import (
+        idea_spark_message_post,
+        idea_spark_message_read,
+        idea_spark_room_export,
+        idea_spark_room_join,
+        idea_spark_round_wait,
+    )
+
+    room_id = make_room()
+    art = create_artifact(room_id)
+    first = call(
+        idea_spark_gate_record,
+        {
+            "room_id": room_id,
+            "gate_type": "r1",
+            "decision": "needs_more_evidence",
+            "rationale": "First gate",
+            "input_artifact_ids": [art["artifact_id"]],
+        },
+    )
+    second = call(
+        idea_spark_gate_record,
+        {
+            "room_id": room_id,
+            "gate_type": "final",
+            "decision": "accepted",
+            "rationale": "Second gate wins by rowid",
+            "input_artifact_ids": [art["artifact_id"]],
+            "close_room": True,
+        },
+    )
+    assert first["success"] is True and second["success"] is True
+    with sqlite3.connect(temp_idea_spark_db) as conn:
+        conn.execute("update gates set created_at = '2026-01-01T00:00:00Z' where room_id = ?", (room_id,))
+        conn.execute("update gates set gate_id = 'gate_zzzz' where gate_id = ?", (first["gate_id"],))
+        conn.execute("update gates set gate_id = 'gate_0000' where gate_id = ?", (second["gate_id"],))
+    status = call(idea_spark_room_status, {"room_id": room_id})
+    assert status["latest_gate"]["gate_id"] == "gate_0000"
+    assert status["latest_gate"]["decision"] == "accepted"
+    snap = DashboardReader(temp_idea_spark_db).room_snapshot(room_id)
+    assert snap["latest_gate"]["gate_id"] == "gate_0000"
+    assert [g["gate_id"] for g in snap["gates"]] == ["gate_zzzz", "gate_0000"]
+    exported = call(idea_spark_room_export, {"room_id": room_id})
+    assert "Latest gate: decision=accepted rationale=Second gate wins by rowid" in exported["markdown"]
+
+    retry_same = call(
+        idea_spark_gate_record,
+        {
+            "room_id": room_id,
+            "gate_type": "final",
+            "decision": "accepted",
+            "rationale": "Second gate wins by rowid",
+            "input_artifact_ids": [art["artifact_id"]],
+            "close_room": True,
+        },
+    )
+    assert retry_same["success"] is True and retry_same["idempotent"] is True
+    retry_diff = call(
+        idea_spark_gate_record,
+        {
+            "room_id": room_id,
+            "gate_type": "final",
+            "decision": "rejected",
+            "rationale": "Different verdict",
+            "input_artifact_ids": [art["artifact_id"]],
+            "close_room": True,
+        },
+    )
+    assert retry_diff["success"] is False
+    assert call(idea_spark_room_status, {"room_id": room_id})["counts"]["gates"] == 2
+
+    room2 = make_room()
+    assert call(idea_spark_room_join, {"room_id": room2, "agent_id": "a", "metadata": "bad"})["success"] is False
+    assert call(idea_spark_artifact_create, {"room_id": room2, "artifact_type": "IdeaCard", "producer_agent": "a", "content": {}, "metadata": []})["success"] is False
+    assert call(idea_spark_artifact_create, {"room_id": room2, "artifact_type": "IdeaCard", "producer_agent": "a", "content": {}, "parent_links": ["not-dict"]})["success"] is False
+    assert call(idea_spark_gate_record, {"room_id": room2, "gate_type": "g", "decision": "accepted", "rationale": "r", "metadata": []})["success"] is False
+    assert call(idea_spark_gate_record, {"room_id": room2, "gate_type": "g", "decision": "accepted", "rationale": "r", "status_updates": ["not-dict"]})["success"] is False
+    assert call(idea_spark_need_create, {"room_id": room2, "target_artifact_type": "IdeaCard", "query": "q", "rationale": "r", "pressure_score": "nan"})["success"] is False
+    assert call(idea_spark_need_create, {"room_id": room2, "target_artifact_type": "IdeaCard", "query": "q", "rationale": "r", "metadata": 123})["success"] is False
+    need = call(idea_spark_need_create, {"room_id": room2, "target_artifact_type": "IdeaCard", "query": "q", "rationale": "r"})
+    assert call(idea_spark_need_update, {"room_id": room2, "need_id": need["need_id"], "status": "claimed", "updated_by": "a", "metadata": "bad"})["success"] is False
+    assert call(idea_spark_round_wait, {"room_id": room2, "round_id": "r1", "timeout_s": "nan"})["success"] is False
+    assert call(idea_spark_round_wait, {"room_id": room2, "round_id": "r1", "timeout_s": -1})["success"] is False
+
+    for i in range(3):
+        call(idea_spark_message_post, {"room_id": room2, "agent_id": "a", "content": f"m{i}"})
+        create_artifact(room2, "AtomicClaim", {"claim": f"c{i}"})
+    assert len(call(idea_spark_message_read, {"room_id": room2, "limit": -1})["messages"]) == 1
+    assert len(call(idea_spark_artifact_read, {"room_id": room2, "limit": -1})["artifacts"]) == 1
+
+
+def test_api_delivery_containment_atomic_update_relative_db_and_reviewer_exemption(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from delphi.api import dispatch_call
+    from idea_spark.api import _directory
+    from idea_spark.file_delivery import collect_files
+
+    with pytest.raises(ValueError):
+        _directory("../escape")
+    with pytest.raises(ValueError):
+        _directory("/tmp/escape")
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.setenv("DELPHI_HOME", str(tmp_path / "delphi_home"))
+
+    opened_deep = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "open",
+        "mode": "deep_exploration",
+        "goal": "Verify reviewer exemption and api guarantees",
+        "request_id": "open-deep-api",
+    })
+    room_id = opened_deep["room_id"]
+
+    prep_card = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": room_id,
+        "agent_id": "innovator-1",
+        "role": "Innovator",
+        "request_id": "prep-card",
+        "input": {"task": "Draft card", "title": "Card", "artifact_type": "IdeaCard"},
+    })
+    secret = tmp_path / "outside_secret.md"
+    secret.write_text("# Secret\n", encoding="utf-8")
+    Path(prep_card["file_path"]).symlink_to(secret)
+    bad_collect = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "collect",
+        "room_id": room_id,
+        "receipt_paths": [prep_card["receipt_path"]],
+    })
+    assert bad_collect["ok"] is False
+    assert bad_collect.get("error")
+    assert "file_path" not in bad_collect["deliveries"][0]
+    assert collect_files([prep_card["receipt_path"]])["success"] is False
+
+    Path(prep_card["file_path"]).unlink()
+    Path(prep_card["file_path"]).write_text("# Card\nPrior art https://arxiv.org/abs/2612.99999\n", encoding="utf-8")
+    good_collect = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "collect",
+        "room_id": room_id,
+        "receipt_paths": [prep_card["receipt_path"]],
+    })
+    assert good_collect["ok"] is True
+
+    deep_rev = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": room_id,
+        "agent_id": "reviewer-c1",
+        "role": "Reviewer",
+        "request_id": "prep-deep-rev",
+        "input": {"task": "Review card", "title": "Review", "artifact_type": "MetaReview", "phase": "stage1_review"},
+    })
+    assert "already_covered_sources" not in deep_rev
+    assert "Already-Covered Sources" not in deep_rev["instructions"]
+
+    opened_open = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "open",
+        "mode": "open_discussion",
+        "goal": "Open review exemption",
+        "request_id": "open-od-api",
+    })
+    od_room = opened_open["room_id"]
+    od_seed = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": od_room,
+        "agent_id": "parent",
+        "role": "Parent",
+        "request_id": "prep-od-seed",
+        "input": {"task": "Seed", "title": "Seed", "artifact_type": "IdeaCard", "auto_covered_sources": False},
+    })
+    Path(od_seed["file_path"]).write_text("# Seed\nhttps://arxiv.org/abs/2612.88888\n", encoding="utf-8")
+    assert dispatch_call({"project": str(project), "workflow": "idea_spark", "action": "collect", "room_id": od_room, "receipt_paths": [od_seed["receipt_path"]]})["ok"] is True
+    for idx, role in enumerate(("PriorArtBreaker", "FeasibilityBreaker", "SkepticalAC", "ExperimentPlanner")):
+        rev_prep = dispatch_call({
+            "project": str(project),
+            "workflow": "idea_spark",
+            "action": "prepare",
+            "room_id": od_room,
+            "agent_id": f"rev-{idx}",
+            "role": role,
+            "request_id": f"prep-od-rev-{idx}",
+            "input": {"task": "Review", "title": "Review", "artifact_type": "MetaReview", "phase": "review"},
+        })
+        assert "already_covered_sources" not in rev_prep
+        assert "Already-Covered Sources" not in rev_prep["instructions"]
+
+    with pytest.raises(ValueError, match="action=finish"):
+        dispatch_call({
+            "project": str(project),
+            "workflow": "idea_spark",
+            "action": "update",
+            "room_id": od_room,
+            "input": {"gates": [{"gate_type": "overall", "decision": "accepted", "rationale": "r", "close_room": True}]},
+        })
+
+    atomic_fail = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "update",
+        "room_id": od_room,
+        "input": {
+            "messages": [{"agent_id": "parent", "content": "should roll back"}],
+            "links": [{"source_artifact_id": "missing", "relation": "supports", "target_artifact_id": "missing"}],
+        },
+    })
+    assert atomic_fail["ok"] is False
+    assert atomic_fail.get("error")
+    od_status = dispatch_call({"project": str(project), "workflow": "idea_spark", "action": "status", "room_id": od_room})
+    assert od_status["counts"]["messages"] == 0
+
+    fin1 = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "finish",
+        "room_id": room_id,
+        "input": {"status": "stopped", "stop_reason": "initial_stop"},
+    })
+    assert fin1["ok"] is True
+    fin_retry = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "finish",
+        "room_id": room_id,
+        "input": {"status": "stopped", "stop_reason": "initial_stop"},
+    })
+    assert fin_retry["ok"] is True and fin_retry["idempotent"] is True
+    with pytest.raises(ValueError, match="already terminal"):
+        dispatch_call({
+            "project": str(project),
+            "workflow": "idea_spark",
+            "action": "finish",
+            "room_id": room_id,
+            "input": {"status": "stopped", "stop_reason": "mutated_stop"},
+        })
+
+    rel_dir = tmp_path / "rel_db_dir"
+    rel_dir.mkdir()
+    monkeypatch.delenv("DELPHI_HOME", raising=False)
+    monkeypatch.setenv("IDEA_SPARK_DB", "relative_state.sqlite3")
+    monkeypatch.chdir(rel_dir)
+    rel_room = call(idea_spark_room_create, {"title": "Rel DB", "topic": "Relative path"})["room_id"]
+    from idea_spark.api import _status as api_status
+    rel_status = api_status({"room_id": rel_room})
+    assert rel_status["room_id"] == rel_room

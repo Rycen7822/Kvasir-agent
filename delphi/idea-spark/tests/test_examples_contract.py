@@ -26,13 +26,16 @@ NON_TOOL_IDEA_SPARK_NAMES = {
 
 
 
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+
+
 def read_text(path):
-    return Path(path).read_text(encoding="utf-8")
+    return (PACKAGE_ROOT / path).read_text(encoding="utf-8")
 
 
 def skill_reference_texts():
-    base = Path("resources/skills/idea-spark-usage")
-    return [read_text(path) for path in sorted((base / "references").rglob("*.md"))]
+    base = PACKAGE_ROOT / "resources/skills/idea-spark-usage"
+    return [path.read_text(encoding="utf-8") for path in sorted((base / "references").rglob("*.md"))]
 
 
 def test_examples_use_only_canonical_tool_names():
@@ -146,9 +149,9 @@ def test_discussion_until_gate_template_is_valid_cli_first_and_bounded():
 
 
 def test_bundled_workflow_references_resolve():
-    base = Path("resources/skills/idea-spark-usage")
+    base = PACKAGE_ROOT / "resources/skills/idea-spark-usage"
     for path in base.rglob("*.md"):
-        for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", read_text(path)):
+        for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", path.read_text(encoding="utf-8")):
             if target.startswith(("http://", "https://", "#")):
                 continue
             assert (path.parent / target.split("#", 1)[0]).is_file(), (path, target)

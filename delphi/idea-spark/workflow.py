@@ -71,7 +71,7 @@ def _artifact(conn, room_id: str, artifact_id: str, expected_type: str | None = 
     return row
 
 
-def save_checkpoint(room_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+def save_checkpoint(room_id: str, payload: dict[str, Any], *, conn=None) -> dict[str, Any]:
     """Merge an explicit parent decision and room status in one transaction.
 
     Retrying the same payload is safe. Counts are values supplied by the parent,
@@ -100,84 +100,91 @@ def save_checkpoint(room_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     for key in ("revision_count", "round_index"):
         if key in patch and (type(patch[key]) is not int or patch[key] < 0):
             raise ValueError(f"{key} must be a nonnegative integer")
-    store = IdeaSparkStore()
-    store.initialize()
 
-    def run():
-        with store.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            room = conn.execute("select * from rooms where room_id = ?", (room_id,)).fetchone()
-            if room is None:
-                raise ValueError("unknown room_id")
-            metadata = json.loads(room["metadata_json"])
-            summary = workflow_summary(metadata, room["status"])
-            mode = summary["workflow_mode"]
-            state = {**summary["workflow_state"], **patch}
-            status = payload.get("status", room["status"])
-            if mode == OPEN_DISCUSSION:
-                if status != room["status"]:
-                    raise ValueError("open_discussion closes through gate_record, not workflow checkpoint")
-            elif not isinstance(status, str) or status not in {"open", "completed", "stopped"}:
-                raise ValueError(f"{mode} status must be open, completed or stopped")
-            if mode != OPEN_DISCUSSION and status in {"completed", "stopped"}:
-                if "phase" not in patch:
-                    state["phase"] = status
-                state["next_action"] = None
-            if room["status"] in {"completed", "stopped"} and status != room["status"]:
+    def apply(active_conn):
+        room = active_conn.execute("select * from rooms where room_id = ?", (room_id,)).fetchone()
+        if room is None:
+            raise ValueError("unknown room_id")
+        metadata = json.loads(room["metadata_json"])
+        summary = workflow_summary(metadata, room["status"])
+        mode = summary["workflow_mode"]
+        prev_state = summary["workflow_state"]
+        state = {**prev_state, **patch}
+        status = payload.get("status", room["status"])
+        if mode == OPEN_DISCUSSION:
+            if status != room["status"]:
+                raise ValueError("open_discussion closes through gate_record, not workflow checkpoint")
+        elif not isinstance(status, str) or status not in {"open", "completed", "stopped"}:
+            raise ValueError(f"{mode} status must be open, completed or stopped")
+        if mode != OPEN_DISCUSSION and status in {"completed", "stopped"}:
+            if "phase" not in patch:
+                state["phase"] = status
+            state["next_action"] = None
+        if room["status"] in TERMINAL_STATUSES:
+            if status != room["status"]:
                 raise ValueError("terminal status cannot be changed; start another room")
-
-            for key, artifact_type in (
-                ("active_gap_artifact_id", "GapAnalysis"),
-                ("active_candidate_artifact_id", "IdeaCard"),
-                ("idea_pool_artifact_id", "IdeaPortfolio"),
-                ("final_artifact_id", None),
-            ):
-                if state.get(key) is not None:
-                    _artifact(conn, room_id, state[key], artifact_type)
-            for key in ("next_inputs", "audit_blocked_artifact_ids"):
-                for artifact_id in state.get(key, []):
-                    _artifact(conn, room_id, artifact_id)
-            seen_tiers: dict[str, str] = {}
-            selected = []
-            for key in _CANDIDATE_TIER_KEYS:
-                rows = [_artifact(conn, room_id, artifact_id, "IdeaCard") for artifact_id in state.get(key, [])]
-                if key == "selected_candidate_artifact_ids":
-                    selected = rows
-                for artifact_id in state.get(key, []):
-                    if artifact_id in seen_tiers and seen_tiers[artifact_id] != key:
-                        raise ValueError(
-                            f"candidate IdeaCard cannot appear in both {seen_tiers[artifact_id]} and {key}: {artifact_id}"
-                        )
-                    seen_tiers[artifact_id] = key
-            if status == "completed":
-                final_type = "IdeaPortfolio" if mode == BREADTH_EXPLORATION else "ResearchProposal"
-                if not state.get("final_artifact_id"):
-                    raise ValueError(f"completed requires final_artifact_id for a registered {final_type} file")
-                final = _artifact(conn, room_id, state.get("final_artifact_id"), final_type)
-                if not final["file_path"]:
-                    raise ValueError(f"completed requires a {final_type} file")
-                if mode == BREADTH_EXPLORATION:
-                    if not selected:
-                        raise ValueError("completed requires selected_candidate_artifact_ids for IdeaCard files")
-                    for candidate in selected:
-                        path = Path(candidate["file_path"]) if candidate["file_path"] else None
-                        if path is None or not path.is_file() or path.stat().st_size == 0:
-                            raise ValueError("selected IdeaCard file is missing or empty")
-            if status == "stopped" and not str(state.get("stop_reason") or "").strip():
-                raise ValueError("stopped requires a stop_reason")
-            if status in {"completed", "stopped"} and state.get("final_artifact_id"):
-                final = _artifact(conn, room_id, state["final_artifact_id"])
-                path = Path(final["file_path"]) if final["file_path"] else None
-                if path is None or not path.is_file() or path.stat().st_size == 0:
-                    raise ValueError("final artifact file is missing or empty")
-
-            updated = {**metadata, "workflow_mode": mode, "workflow_state": state}
-            unchanged = updated == metadata and status == room["status"]
-            if not unchanged:
-                conn.execute(
-                    "update rooms set metadata_json = ?, status = ? where room_id = ?",
-                    (canonical_json(updated), status, room_id),
+            updated_preview = {**metadata, "workflow_mode": mode, "workflow_state": state}
+            if updated_preview != metadata:
+                handoff_only = (
+                    "status" not in payload
+                    and set(patch) == {"handoff_path"}
+                    and prev_state.get("handoff_path") in (None, patch.get("handoff_path"))
                 )
+                if not handoff_only:
+                    raise ValueError("room is already terminal; start another room")
+
+        for key, artifact_type in (
+            ("active_gap_artifact_id", "GapAnalysis"),
+            ("active_candidate_artifact_id", "IdeaCard"),
+            ("idea_pool_artifact_id", "IdeaPortfolio"),
+            ("final_artifact_id", None),
+        ):
+            if state.get(key) is not None:
+                _artifact(active_conn, room_id, state[key], artifact_type)
+        for key in ("next_inputs", "audit_blocked_artifact_ids"):
+            for artifact_id in state.get(key, []):
+                _artifact(active_conn, room_id, artifact_id)
+        seen_tiers: dict[str, str] = {}
+        selected = []
+        for key in _CANDIDATE_TIER_KEYS:
+            rows = [_artifact(active_conn, room_id, artifact_id, "IdeaCard") for artifact_id in state.get(key, [])]
+            if key == "selected_candidate_artifact_ids":
+                selected = rows
+            for artifact_id in state.get(key, []):
+                if artifact_id in seen_tiers and seen_tiers[artifact_id] != key:
+                    raise ValueError(
+                        f"candidate IdeaCard cannot appear in both {seen_tiers[artifact_id]} and {key}: {artifact_id}"
+                    )
+                seen_tiers[artifact_id] = key
+        if status == "completed":
+            final_type = "IdeaPortfolio" if mode == BREADTH_EXPLORATION else "ResearchProposal"
+            if not state.get("final_artifact_id"):
+                raise ValueError(f"completed requires final_artifact_id for a registered {final_type} file")
+            final = _artifact(active_conn, room_id, state.get("final_artifact_id"), final_type)
+            if not final["file_path"]:
+                raise ValueError(f"completed requires a {final_type} file")
+            if mode == BREADTH_EXPLORATION:
+                if not selected:
+                    raise ValueError("completed requires selected_candidate_artifact_ids for IdeaCard files")
+                for candidate in selected:
+                    path = Path(candidate["file_path"]) if candidate["file_path"] else None
+                    if path is None or not path.is_file() or path.stat().st_size == 0:
+                        raise ValueError("selected IdeaCard file is missing or empty")
+        if status == "stopped" and not str(state.get("stop_reason") or "").strip():
+            raise ValueError("stopped requires a stop_reason")
+        if status in {"completed", "stopped"} and state.get("final_artifact_id"):
+            final = _artifact(active_conn, room_id, state["final_artifact_id"])
+            path = Path(final["file_path"]) if final["file_path"] else None
+            if path is None or not path.is_file() or path.stat().st_size == 0:
+                raise ValueError("final artifact file is missing or empty")
+
+        updated = {**metadata, "workflow_mode": mode, "workflow_state": state}
+        unchanged = updated == metadata and status == room["status"]
+        if not unchanged:
+            active_conn.execute(
+                "update rooms set metadata_json = ?, status = ? where room_id = ?",
+                (canonical_json(updated), status, room_id),
+            )
         return {
             "success": True,
             "room_id": room_id,
@@ -185,5 +192,16 @@ def save_checkpoint(room_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             "idempotent": unchanged,
             **workflow_summary(updated, status),
         }
+
+    if conn is not None:
+        return apply(conn)
+
+    store = IdeaSparkStore()
+    store.initialize()
+
+    def run():
+        with store.connect() as active_conn:
+            active_conn.execute("BEGIN IMMEDIATE")
+            return apply(active_conn)
 
     return with_retry(run)

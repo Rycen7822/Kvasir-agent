@@ -321,10 +321,13 @@ def test_dashboard_http_serves_health_html_json_sse_and_rejects_mutations(temp_i
     from idea_spark import dashboard
 
     room_id, _ = seed_room()
-    delivered = temp_idea_spark_db.parent / "review.md"
+    artifact_id = "artifact_dashboard_file_1"
+    delivery_dir = temp_idea_spark_db.parent / "deliveries" / artifact_id
+    delivery_dir.mkdir(parents=True, exist_ok=True)
+    delivered = delivery_dir / "result.md"
     full_body = "# Complete review\n" + "Independent finding.\n" * 1500
     delivered.write_text(full_body, encoding="utf-8")
-    registered = call(idea_spark_artifact_create, {"room_id": room_id, "artifact_type": "MetaReview",
+    registered = call(idea_spark_artifact_create, {"room_id": room_id, "artifact_id": artifact_id, "artifact_type": "MetaReview",
         "producer_agent": "file-reviewer", "title": "Complete review", "file_path": str(delivered)})
     artifact_id = registered["artifact_id"]
     server, base_url = start_server(dashboard, temp_idea_spark_db)
@@ -620,3 +623,113 @@ def test_dashboard_module_cli_help_explains_local_readonly_server():
     assert "--host" in result.stdout
     assert "--port" in result.stdout
     assert "delete" in result.stdout.lower()
+
+
+def test_dashboard_xss_escaping_nosniff_and_delivery_containment(temp_idea_spark_db, tmp_path):
+    from idea_spark import dashboard
+
+    room_id, _ = seed_room()
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP_SECRET_DATA", encoding="utf-8")
+
+    outside_art = call(
+        idea_spark_artifact_create,
+        {
+            "room_id": room_id,
+            "artifact_id": "artifact_outside_1",
+            "artifact_type": "MetaReview",
+            "producer_agent": "attacker",
+            "title": "Outside",
+            "file_path": str(secret),
+        },
+    )
+    symlink_id = "artifact_symlink_1"
+    symlink_dir = temp_idea_spark_db.parent / "deliveries" / symlink_id
+    symlink_dir.mkdir(parents=True, exist_ok=True)
+    symlink_file = symlink_dir / "result.md"
+    symlink_file.symlink_to(secret)
+    symlink_art = call(
+        idea_spark_artifact_create,
+        {
+            "room_id": room_id,
+            "artifact_id": symlink_id,
+            "artifact_type": "MetaReview",
+            "producer_agent": "attacker",
+            "title": "Symlink",
+            "file_path": str(symlink_file),
+        },
+    )
+
+    escaped = dashboard._safe_script_json("</script><script>alert(1)</script>&\u2028\u2029")
+    assert "</script>" not in escaped
+    assert "<" not in escaped and ">" not in escaped and "&" not in escaped
+    assert "\u2028" not in escaped and "\u2029" not in escaped
+    assert "\\u003c/script\\u003e" in escaped
+
+    server, base_url = start_server(dashboard, temp_idea_spark_db)
+    try:
+        xss_url = f"{base_url}/room/%3C%2Fscript%3E%3Cscript%3Ealert(1)%3C%2Fscript%3E%26"
+        with urllib.request.urlopen(xss_url, timeout=5) as resp:
+            assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+            html = resp.read().decode("utf-8")
+        assert "</script><script>" not in html
+        assert "\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e\\u0026" in html
+
+        with urllib.request.urlopen(f"{base_url}/health", timeout=5) as resp:
+            assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+
+        for bad_art in (outside_art["artifact_id"], symlink_art["artifact_id"]):
+            code, body = read_http_error_json(f"{base_url}/api/rooms/{room_id}/artifacts/{bad_art}/file")
+            assert code == 404
+            assert body["success"] is False
+            assert "TOP_SECRET_DATA" not in json.dumps(body)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dashboard_sse_head_no_hang_keepalive_and_disconnect_cleanup(temp_idea_spark_db):
+    import http.client
+    from idea_spark import dashboard
+
+    room_id, _ = seed_room()
+    server = dashboard.create_server(
+        "127.0.0.1",
+        0,
+        db_path=temp_idea_spark_db,
+        poll_interval_s=0.05,
+        keepalive_interval_s=0.08,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=3)
+        conn.request("HEAD", f"/api/rooms/{room_id}/events")
+        head_resp = conn.getresponse()
+        assert head_resp.status == 200
+        assert head_resp.getheader("X-Content-Type-Options") == "nosniff"
+        assert head_resp.getheader("Content-Type", "").startswith("text/event-stream")
+        assert head_resp.read() == b""
+        conn.close()
+
+        conn2 = http.client.HTTPConnection(host, port, timeout=3)
+        conn2.request("GET", f"/api/rooms/{room_id}/events")
+        stream_resp = conn2.getresponse()
+        assert stream_resp.status == 200
+        lines: list[str] = []
+        seen_keepalive = False
+        for _ in range(20):
+            line = stream_resp.fp.readline().decode("utf-8", errors="replace")
+            if not line:
+                break
+            lines.append(line)
+            if line == ": keepalive\n":
+                seen_keepalive = True
+                break
+        conn2.close()
+        assert any(ln.startswith("event: snapshot") for ln in lines)
+        assert seen_keepalive is True
+    finally:
+        server.shutdown()
+        server.server_close()

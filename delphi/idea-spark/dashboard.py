@@ -8,14 +8,14 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 try:
-    from .store import IdeaSparkStore, default_db_path, with_retry
+    from .store import IdeaSparkStore, default_db_path, delivery_file_path, with_retry
     from .tools import _latest_gate, _open_need_summary, _room_cursors
     from .workflow import OPEN_DISCUSSION, workflow_summary
-except ImportError:  # source-root script execution
-    from store import IdeaSparkStore, default_db_path, with_retry
+except ImportError:
+    from store import IdeaSparkStore, default_db_path, delivery_file_path, with_retry
     from tools import _latest_gate, _open_need_summary, _room_cursors
     from workflow import OPEN_DISCUSSION, workflow_summary
 
@@ -25,12 +25,34 @@ DEFAULT_PORT = 8765
 DEFAULT_POLL_INTERVAL_S = 0.75
 DEFAULT_LIMIT = 200
 ROOM_DELETE_TABLES = ("artifact_links", "gates", "open_needs", "messages", "participants", "artifacts")
+_UNSET = object()
 
 
 def _loads(value: str | None, default):
     if not value:
         return default
     return json.loads(value)
+
+
+def _loads_dict(value: str | None) -> dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _safe_script_json(value: Any) -> str:
+    return (
+        json.dumps(value)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _json_dumps(payload: Any) -> str:
@@ -90,38 +112,36 @@ class DashboardReader:
         self.db_path = Path(db_path) if db_path is not None else default_db_path()
 
     def _connect(self) -> sqlite3.Connection:
-        if not self.db_path.exists():
-            raise FileNotFoundError(self.db_path)
-        uri = f"file:{quote(str(self.db_path.resolve()))}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute("PRAGMA busy_timeout = 30000")
-        return conn
+        return IdeaSparkStore(self.db_path).connect_readonly()
 
     def artifact_file(self, room_id: str, artifact_id: str) -> dict[str, Any]:
-        try:
+        def run() -> dict[str, Any]:
             with self._connect() as conn:
-                row = conn.execute("select * from artifacts where room_id = ? and artifact_id = ?",
-                                   (room_id, artifact_id)).fetchone()
+                row = conn.execute(
+                    "select * from artifacts where room_id = ? and artifact_id = ?",
+                    (room_id, artifact_id),
+                ).fetchone()
             if not row or not dict(row).get("file_path"):
                 return {"success": False, "error": "artifact file not found"}
-            path = Path(row["file_path"])
+            path = delivery_file_path(self.db_path, artifact_id, row["file_path"])
             return {"success": True, "file_path": str(path), "content_text": path.read_text(encoding="utf-8")}
-        except (OSError, UnicodeError) as exc:
+
+        try:
+            return with_retry(run)
+        except (OSError, UnicodeError, ValueError, sqlite3.Error) as exc:
             return {"success": False, "error": f"cannot read artifact file: {exc}"}
 
     @staticmethod
     def _room_dict(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
-        item["metadata"] = _loads(item.pop("metadata_json"), {})
+        item["metadata"] = _loads_dict(item.pop("metadata_json"))
         item.update(workflow_summary(item["metadata"], item["status"]))
         return item
 
     @staticmethod
     def _participant_dict(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
-        item["metadata"] = _loads(item.pop("metadata_json"), {})
+        item["metadata"] = _loads_dict(item.pop("metadata_json"))
         return item
 
     @staticmethod
@@ -143,7 +163,7 @@ class DashboardReader:
         item = dict(row)
         item.pop("_rowid", None)
         item["content"] = _loads(item.pop("content_json"), {})
-        item["metadata"] = _loads(item.pop("metadata_json"), {})
+        item["metadata"] = _loads_dict(item.pop("metadata_json"))
         item["content_text"] = _plain_content_text(item["content"])
         phase = item["metadata"].get("phase")
         item["phase"] = phase
@@ -161,9 +181,10 @@ class DashboardReader:
     @staticmethod
     def _gate_dict(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
+        item.pop("_rowid", None)
         item["input_artifact_ids"] = _loads(item.pop("input_artifact_ids_json"), [])
-        item["score"] = _loads(item.pop("score_json"), {})
-        item["metadata"] = _loads(item.pop("metadata_json"), {})
+        item["score"] = _loads_dict(item.pop("score_json"))
+        item["metadata"] = _loads_dict(item.pop("metadata_json"))
         phase = item["metadata"].get("phase")
         item["phase"] = phase
         item["round_id"] = item["metadata"].get("round_id")
@@ -181,7 +202,8 @@ class DashboardReader:
     @staticmethod
     def _need_dict(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
-        item["metadata"] = _loads(item.pop("metadata_json"), {})
+        item.pop("_rowid", None)
+        item["metadata"] = _loads_dict(item.pop("metadata_json"))
         item["content_text"] = item.get("rationale") or ""
         phase = item["metadata"].get("phase")
         item["phase"] = phase
@@ -200,7 +222,8 @@ class DashboardReader:
     @staticmethod
     def _expected_agents(room: dict[str, Any]) -> list[str]:
         metadata = room.get("metadata") or {}
-        return [str(agent) for agent in metadata.get("expected_agents", [])]
+        agents = metadata.get("expected_agents", [])
+        return [str(agent) for agent in agents] if isinstance(agents, list) else []
 
     @staticmethod
     def _counts(conn: sqlite3.Connection, room_id: str) -> dict[str, int]:
@@ -217,6 +240,38 @@ class DashboardReader:
         ).fetchone()["n"]
         return counts
 
+    def _build_cursor(
+        self,
+        conn: sqlite3.Connection,
+        room: dict[str, Any],
+        counts: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        room_counts = counts if counts is not None else self._counts(conn, room["room_id"])
+        return {
+            **room_counts,
+            **_room_cursors(conn, room["room_id"]),
+            "room_status": room["status"],
+            "workflow_mode": room["workflow_mode"],
+            "workflow_state": room["workflow_state"],
+        }
+
+    def room_cursor(self, room_id: str) -> dict[str, Any] | None:
+        if not self.db_path.exists():
+            return None
+
+        def run() -> dict[str, Any] | None:
+            with self._connect() as conn:
+                room_row = conn.execute("select * from rooms where room_id = ?", (room_id,)).fetchone()
+                if not room_row:
+                    return None
+                room = self._room_dict(room_row)
+                return self._build_cursor(conn, room)
+
+        try:
+            return with_retry(run)
+        except FileNotFoundError:
+            return None
+
     @staticmethod
     def _current_phase(latest_gate: dict[str, Any] | None, timeline: list[dict[str, Any]]) -> str | None:
         if latest_gate:
@@ -231,110 +286,131 @@ class DashboardReader:
     def list_rooms(self, limit: int = 50) -> list[dict[str, Any]]:
         if not self.db_path.exists():
             return []
-        with self._connect() as conn:
-            rows = conn.execute("select * from rooms order by created_at desc, room_id desc limit ?", (limit,)).fetchall()
-            rooms = []
-            for row in rows:
-                room = self._room_dict(row)
-                room["expected_agents"] = self._expected_agents(room)
-                room["counts"] = self._counts(conn, room["room_id"])
-                rooms.append(room)
-            return rooms
+        bounded = max(1, min(int(limit), 500))
+
+        def run() -> list[dict[str, Any]]:
+            with self._connect() as conn:
+                rows = conn.execute("select * from rooms order by created_at desc, rowid desc limit ?", (bounded,)).fetchall()
+                rooms = []
+                for row in rows:
+                    room = self._room_dict(row)
+                    room["expected_agents"] = self._expected_agents(room)
+                    room["counts"] = self._counts(conn, room["room_id"])
+                    rooms.append(room)
+                return rooms
+
+        try:
+            return with_retry(run)
+        except (FileNotFoundError, sqlite3.Error):
+            return []
 
     def room_snapshot(self, room_id: str, limit: int = DEFAULT_LIMIT) -> dict[str, Any]:
         if not self.db_path.exists():
             return {"success": False, "error": "database not found", "room_id": room_id}
-        with self._connect() as conn:
-            room_row = conn.execute("select * from rooms where room_id = ?", (room_id,)).fetchone()
-            if not room_row:
-                return {"success": False, "error": "unknown room_id", "room_id": room_id}
+        bounded = max(1, min(int(limit), 500))
 
-            room = self._room_dict(room_row)
-            final_artifact = None
-            if room["final_artifact_id"]:
-                final_row = conn.execute(
-                    "select * from artifacts where room_id = ? and artifact_id = ?",
-                    (room_id, room["final_artifact_id"]),
-                ).fetchone()
-                if final_row:
-                    final_artifact = self._artifact_dict(final_row)
-            participants = [
-                self._participant_dict(row)
-                for row in conn.execute(
-                    "select * from participants where room_id = ? order by coalesce(role, ''), agent_id",
-                    (room_id,),
+        def run() -> dict[str, Any]:
+            with self._connect() as conn:
+                room_row = conn.execute("select * from rooms where room_id = ?", (room_id,)).fetchone()
+                if not room_row:
+                    return {"success": False, "error": "unknown room_id", "room_id": room_id}
+
+                room = self._room_dict(room_row)
+                final_artifact = None
+                if room["final_artifact_id"]:
+                    final_row = conn.execute(
+                        "select * from artifacts where room_id = ? and artifact_id = ?",
+                        (room_id, room["final_artifact_id"]),
+                    ).fetchone()
+                    if final_row:
+                        final_artifact = self._artifact_dict(final_row)
+                participants = [
+                    self._participant_dict(row)
+                    for row in conn.execute(
+                        "select * from participants where room_id = ? order by coalesce(role, ''), agent_id",
+                        (room_id,),
+                    ).fetchall()
+                ]
+                message_rows = conn.execute(
+                    """
+                    select * from (
+                        select * from messages where room_id = ? order by message_id desc limit ?
+                    ) order by message_id
+                    """,
+                    (room_id, bounded),
                 ).fetchall()
-            ]
-            message_rows = conn.execute(
-                """
-                select * from (
-                    select * from messages where room_id = ? order by message_id desc limit ?
-                ) order by message_id
-                """,
-                (room_id, limit),
-            ).fetchall()
-            artifact_rows = conn.execute(
-                """
-                select * from (
-                    select rowid as _rowid, * from artifacts where room_id = ? order by rowid desc limit ?
-                ) order by _rowid
-                """,
-                (room_id, limit),
-            ).fetchall()
-            gate_rows = conn.execute(
-                "select * from gates where room_id = ? order by created_at, gate_id limit ?",
-                (room_id, limit),
-            ).fetchall()
-            need_rows = conn.execute(
-                "select * from open_needs where room_id = ? order by created_at, need_id limit ?",
-                (room_id, limit),
-            ).fetchall()
+                artifact_rows = conn.execute(
+                    """
+                    select * from (
+                        select rowid as _rowid, * from artifacts where room_id = ? order by rowid desc limit ?
+                    ) order by _rowid
+                    """,
+                    (room_id, bounded),
+                ).fetchall()
+                gate_rows = conn.execute(
+                    """
+                    select * from (
+                        select rowid as _rowid, * from gates where room_id = ? order by rowid desc limit ?
+                    ) order by _rowid
+                    """,
+                    (room_id, bounded),
+                ).fetchall()
+                need_rows = conn.execute(
+                    """
+                    select * from (
+                        select rowid as _rowid, * from open_needs where room_id = ? order by rowid desc limit ?
+                    ) order by _rowid
+                    """,
+                    (room_id, bounded),
+                ).fetchall()
 
-            messages = [self._message_dict(row) for row in message_rows]
-            artifacts = [self._artifact_dict(row) for row in artifact_rows]
-            gates = [self._gate_dict(row) for row in gate_rows]
-            open_needs = [self._need_dict(row) for row in need_rows]
-            counts = self._counts(conn, room_id)
-            latest_gate = _latest_gate(conn, room_id)
-            open_need_summary = _open_need_summary(conn, room_id)
-            cursor = {
-                **counts, **_room_cursors(conn, room_id),
-                "room_status": room["status"],
-                "workflow_mode": room["workflow_mode"],
-                "workflow_state": room["workflow_state"],
+                messages = [self._message_dict(row) for row in message_rows]
+                artifacts = [self._artifact_dict(row) for row in artifact_rows]
+                gates = [self._gate_dict(row) for row in gate_rows]
+                open_needs = [self._need_dict(row) for row in need_rows]
+                counts = self._counts(conn, room_id)
+                latest_gate = _latest_gate(conn, room_id)
+                open_need_summary = _open_need_summary(conn, room_id)
+                cursor = self._build_cursor(conn, room, counts=counts)
+
+            expected = self._expected_agents(room)
+            joined = {participant["agent_id"] for participant in participants}
+            missing = [agent for agent in expected if agent not in joined]
+            timeline = self._timeline(messages, artifacts, gates, open_needs)
+            filter_options = self._filter_options(participants, timeline)
+            current_phase = room["workflow_state"].get("phase")
+            if not current_phase:
+                current_phase = "framing" if room["workflow_mode"] != OPEN_DISCUSSION else self._current_phase(latest_gate, timeline)
+            return {
+                "success": True,
+                "room": room,
+                **workflow_summary(room["metadata"], room["status"]),
+                "final_artifact": final_artifact,
+                "expected_agents": expected,
+                "missing_expected_agents": missing,
+                "participants": participants,
+                "messages": messages,
+                "artifacts": artifacts,
+                "gates": gates,
+                "open_needs": open_needs,
+                "timeline": timeline,
+                "filter_options": filter_options,
+                "counts": counts,
+                "latest_gate": latest_gate,
+                "has_terminal_gate": room.get("status") == "gated",
+                "open_need_summary": open_need_summary,
+                "current_phase": current_phase,
+                "cursor": cursor,
+                "db_path": str(self.db_path),
+                "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
 
-        expected = self._expected_agents(room)
-        joined = {participant["agent_id"] for participant in participants}
-        missing = [agent for agent in expected if agent not in joined]
-        timeline = self._timeline(messages, artifacts, gates, open_needs)
-        filter_options = self._filter_options(participants, timeline)
-        current_phase = room["workflow_state"].get("phase")
-        if not current_phase:
-            current_phase = "framing" if room["workflow_mode"] != OPEN_DISCUSSION else self._current_phase(latest_gate, timeline)
-        return {
-            "success": True,
-            "room": room,
-            **workflow_summary(room["metadata"], room["status"]),
-            "final_artifact": final_artifact,
-            "expected_agents": expected,
-            "missing_expected_agents": missing,
-            "participants": participants,
-            "messages": messages,
-            "artifacts": artifacts,
-            "gates": gates,
-            "open_needs": open_needs,
-            "timeline": timeline,
-            "filter_options": filter_options,
-            "counts": counts,
-            "latest_gate": latest_gate,
-            "has_terminal_gate": room.get("status") == "gated",
-            "open_need_summary": open_need_summary,
-            "current_phase": current_phase,
-            "cursor": cursor,
-            "db_path": str(self.db_path),
-            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
+        try:
+            return with_retry(run)
+        except FileNotFoundError:
+            return {"success": False, "error": "database not found", "room_id": room_id}
+        except sqlite3.Error as exc:
+            return {"success": False, "error": f"database error: {exc}", "room_id": room_id}
 
     @staticmethod
     def _filter_options(participants: list[dict[str, Any]], timeline: list[dict[str, Any]]) -> dict[str, list[str]]:
@@ -446,7 +522,7 @@ class DashboardReader:
                 }
             )
         order = {"message": 0, "artifact": 1, "gate": 2, "open_need": 3}
-        return sorted(events, key=lambda event: (event.get("created_at") or "", order.get(event["kind"], 99), event["id"]))
+        return sorted(events, key=lambda event: (event.get("created_at") or "", order.get(event["kind"], 99)))
 
 
 class DashboardMutator:
@@ -462,6 +538,7 @@ class DashboardMutator:
         def run() -> dict[str, Any]:
             store = IdeaSparkStore(self.db_path)
             with store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("select room_id from rooms where room_id = ?", (room_id,)).fetchone()
                 if not row:
                     return {"success": False, "error": "unknown room_id", "room_id": room_id}
@@ -481,6 +558,7 @@ def _json_response(handler: BaseHTTPRequestHandler, payload: Any, status: HTTPSt
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Content-Length", str(len(data)))
     handler.end_headers()
     if handler.command != "HEAD":
@@ -492,6 +570,7 @@ def _text_response(handler: BaseHTTPRequestHandler, text: str, content_type: str
     handler.send_response(HTTPStatus.OK)
     handler.send_header("Content-Type", content_type)
     handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Content-Length", str(len(data)))
     handler.end_headers()
     if handler.command != "HEAD":
@@ -511,7 +590,7 @@ def _room_html(room_id: str) -> str:
 
 
 def _page_shell(room_id: str | None) -> str:
-    room_json = json.dumps(room_id)
+    room_json = _safe_script_json(room_id)
     return rf"""<!doctype html>
 <html lang="en">
 <head>
@@ -1900,6 +1979,7 @@ def create_server(
     *,
     db_path: str | Path | None = None,
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    keepalive_interval_s: float | None = None,
 ) -> ThreadingHTTPServer:
     reader = DashboardReader(db_path)
     mutator = DashboardMutator(db_path)
@@ -1907,8 +1987,8 @@ def create_server(
     class DashboardHandler(BaseHTTPRequestHandler):
         server_version = "IdeaSparkDashboard/0.1"
 
-        def log_message(self, format: str, *args) -> None:  # noqa: A002 - inherited API
-            return
+        def log_message(self, format: str, *args) -> None:
+            del format, args
 
         def do_OPTIONS(self) -> None:
             self.send_response(HTTPStatus.NO_CONTENT)
@@ -1993,26 +2073,46 @@ def create_server(
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close" if once else "keep-alive")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close" if (once or self.command == "HEAD") else "keep-alive")
             self.end_headers()
-            last_cursor = None
+            if self.command == "HEAD":
+                self.close_connection = True
+                return
+            interval = max(0.05, poll_interval_s)
+            ka_interval = keepalive_interval_s if keepalive_interval_s is not None else max(1.0, min(15.0, interval * 10.0))
+            last_cursor: Any = _UNSET
+            last_write = time.monotonic()
             while True:
-                snapshot = reader.room_snapshot(room_id)
-                cursor = snapshot.get("cursor")
-                if cursor != last_cursor or once:
+                try:
+                    cursor = None if once else reader.room_cursor(room_id)
+                except sqlite3.Error:
+                    cursor = _UNSET
+                if once or last_cursor is _UNSET or (cursor is not _UNSET and cursor != last_cursor):
+                    snapshot = reader.room_snapshot(room_id)
                     payload = _json_dumps(snapshot)
                     data = f"event: snapshot\ndata: {payload}\n\n".encode("utf-8")
                     try:
                         self.wfile.write(data)
                         self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError):
+                    except OSError:
+                        self.close_connection = True
                         return
-                    last_cursor = cursor
-                if once:
-                    self.close_connection = True
-                    return
-                last_cursor = cursor
-                time.sleep(max(0.1, poll_interval_s))
+                    if snapshot.get("success") or last_cursor is _UNSET:
+                        last_cursor = snapshot.get("cursor")
+                    last_write = time.monotonic()
+                    if once:
+                        self.close_connection = True
+                        return
+                elif time.monotonic() - last_write >= ka_interval:
+                    try:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        self.close_connection = True
+                        return
+                    last_write = time.monotonic()
+                time.sleep(interval)
 
     server = _DashboardHTTPServer((host, port), DashboardHandler)
     return server

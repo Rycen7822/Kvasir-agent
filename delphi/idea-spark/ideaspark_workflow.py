@@ -47,15 +47,6 @@ DEFAULT_MODEL_TIERS: dict[str, str] = {
     "reader": "flash",
     "planner": "flash",
     "portfolio_writer": "flash",
-    "ideator_track_b": "inherit",
-    "ideator_track_a": "inherit",
-    "ideator": "inherit",
-    "innovator": "inherit",
-    "gap_finder": "inherit",
-    "reviewer": "inherit",
-    "breadth_reviewer": "inherit",
-    "author_advocate": "inherit",
-    "adjudicator": "inherit",
     "objection_validator": "pro",
     "feedback_auditor": "pro",
     "auditor": "pro",
@@ -63,6 +54,9 @@ DEFAULT_MODEL_TIERS: dict[str, str] = {
     "proposal_writer": "pro",
     "proposal_auditor": "pro",
 }
+
+_ROOM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_OPEN_SEED_TYPES = frozenset({"ResearchGoal", "IdeaCard", "EvaluationRubric", "AtomicClaim", "Assumption", "GapAnalysis"})
 
 _BRIDGE_OP_RE = re.compile(r"\b(?:bridge|synthesis|synthesize|integrate|unify)\b", re.IGNORECASE)
 _ALT_OPS = ("replace", "decouple", "subtractive_removal", "diagnostic", "empirical_analysis")
@@ -190,12 +184,24 @@ def ensure_written(file_path: Path, raw_result: Any, *, fallback_title: str) -> 
     return _base.ensure_delivery_file(file_path, raw_result, fallback_title=fallback_title)
 
 
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _validate_room_id(room_id: str) -> str:
+    if not isinstance(room_id, str) or not _ROOM_ID_RE.fullmatch(room_id) or ".." in room_id:
+        raise ValueError("args['room_id'] must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..'")
+    return room_id
+
+
 def _read_room_meta(db_path: str | None, room_id: str) -> dict[str, Any]:
     if not db_path or not Path(db_path).is_file():
         return {}
     try:
-        with sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True) as conn:
+        with sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True) as conn:
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 30000")
             row = conn.execute("select title, topic, status, metadata_json from rooms where room_id = ?", (room_id,)).fetchone()
             if not row:
                 return {}
@@ -225,11 +231,22 @@ def _needs_bloat_rewrite(delivery: dict[str, Any], file_path: Path) -> tuple[boo
     return (int(metrics.get("display_equation_count", 0)) > 0 or int(metrics.get("word_count", 0)) > 750), metrics
 
 
-def _find_artifact(artifacts: list[dict[str, Any]], artifact_id: str | None = None, artifact_type: str | None = None) -> dict[str, Any] | None:
+def _find_artifact(
+    artifacts: list[dict[str, Any]],
+    artifact_id: str | None = None,
+    artifact_type: str | None = None,
+    *,
+    strict_id: bool = False,
+) -> dict[str, Any] | None:
     if artifact_id:
         for item in artifacts:
             if item.get("artifact_id") == artifact_id:
+                if artifact_type and item.get("artifact_type") != artifact_type:
+                    raise ValueError(f"Artifact {artifact_id} has type {item.get('artifact_type')!r}, expected {artifact_type!r}")
                 return item
+        if strict_id:
+            raise ValueError(f"Artifact {artifact_id!r} not found in room")
+        return None
     if artifact_type:
         for item in artifacts:
             if item.get("artifact_type") == artifact_type:
@@ -344,40 +361,83 @@ def anonymize_candidates(candidates: list[dict[str, Any]], room_dir: Path, room_
     return anon_cards, map_path
 
 
-def _canonical_pair_winners(comparisons: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
+def _anon_id_lookup(anon_cards: list[dict[str, Any]], *, target: str = "artifact_id") -> dict[str, str]:
+    lookup: dict[str, str] = {}
+    for card in anon_cards:
+        val = card[target]
+        for key in (card["artifact_id"], card["anon_id"]):
+            lookup[key] = lookup[key.lower()] = val
+    return lookup
+
+
+def _canonical_pair_winners(comparisons: Any, valid_lookup: dict[str, str] | None = None) -> dict[tuple[str, str], str]:
     winners: dict[tuple[str, str], str] = {}
-    for comp in comparisons:
+    for comp in _as_list(comparisons):
         if not isinstance(comp, dict):
             continue
-        a, b, raw_w = str(comp.get("card_a") or "").strip(), str(comp.get("card_b") or "").strip(), str(comp.get("winner") or "").strip()
-        if a and b and a != b and raw_w in {"A", "B", "tie"}:
-            winners[(a, b) if a < b else (b, a)] = a if raw_w == "A" else (b if raw_w == "B" else "tie")
+        raw_a, raw_b = str(comp.get("card_a") or "").strip(), str(comp.get("card_b") or "").strip()
+        raw_w = str(comp.get("winner") or "").strip()
+        if valid_lookup is not None:
+            a = valid_lookup.get(raw_a) or valid_lookup.get(raw_a.lower()) or ""
+            b = valid_lookup.get(raw_b) or valid_lookup.get(raw_b.lower()) or ""
+        else:
+            a, b = raw_a, raw_b
+        w_norm = raw_w.upper() if raw_w.lower() in {"a", "b"} else raw_w.lower()
+        if a and b and a != b and w_norm in {"A", "B", "tie"}:
+            winners[(a, b) if a < b else (b, a)] = a if w_norm == "A" else (b if w_norm == "B" else "tie")
     return winners
 
 
-def compute_swap_consistency(order_x_result: dict[str, Any], order_y_result: dict[str, Any]) -> dict[str, Any]:
-    """Compare pairwise winners across reversed presentation orders X and Y."""
-    wx, wy = _canonical_pair_winners(order_x_result.get("pairwise_comparisons") or []), _canonical_pair_winners(order_y_result.get("pairwise_comparisons") or [])
-    common_pairs = sorted(set(wx) & set(wy))
-    consistent = 0
+def compute_swap_consistency(
+    order_x_result: dict[str, Any],
+    order_y_result: dict[str, Any],
+    *extra_results: dict[str, Any],
+    anon_cards: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compare pairwise winners across blind reviewer presentation orders."""
+    results = [order_x_result, order_y_result, *extra_results]
+    if anon_cards is not None:
+        valid_lookup: dict[str, str] | None = _anon_id_lookup(anon_cards, target="anon_id")
+    else:
+        valid_lookup = {}
+        for res in results:
+            for comp in _as_list(res.get("pairwise_comparisons") if isinstance(res, dict) else None):
+                if not isinstance(comp, dict):
+                    continue
+                for field in ("card_a", "card_b"):
+                    val = str(comp.get(field) or "").strip()
+                    if val:
+                        key = val.lower()
+                        if key not in valid_lookup or (val != key and valid_lookup[key] == key):
+                            valid_lookup[key] = val
+                        valid_lookup[val] = valid_lookup[key]
+    winner_maps = [_canonical_pair_winners(res.get("pairwise_comparisons") if isinstance(res, dict) else None, valid_lookup) for res in results]
+    total = consistent = 0
     flipped: list[dict[str, Any]] = []
     wins_by_card: dict[str, int] = {}
-    for pair in common_pairs:
-        vx, vy = wx[pair], wy[pair]
-        if vx == vy:
-            consistent += 1
-            if vx != "tie":
-                wins_by_card[vx] = wins_by_card.get(vx, 0) + 2
-        else:
-            flipped.append({"pair": list(pair), "order_x_winner": vx, "order_y_winner": vy})
-            for v in (vx, vy):
-                if v != "tie":
-                    wins_by_card[v] = wins_by_card.get(v, 0) + 1
-    total = len(common_pairs)
-    ratio = (consistent / total) if total else 1.0
+    for i in range(len(winner_maps)):
+        for j in range(i + 1, len(winner_maps)):
+            wx, wy = winner_maps[i], winner_maps[j]
+            for pair in sorted(set(wx) & set(wy)):
+                total += 1
+                vx, vy = wx[pair], wy[pair]
+                if vx == vy:
+                    consistent += 1
+                    if vx != "tie":
+                        wins_by_card[vx] = wins_by_card.get(vx, 0) + 2
+                else:
+                    entry: dict[str, Any] = {"pair": list(pair), "order_x_winner": vx, "order_y_winner": vy}
+                    if len(winner_maps) > 2:
+                        entry["reviewers"] = [i + 1, j + 1]
+                    flipped.append(entry)
+                    for v in (vx, vy):
+                        if v != "tie":
+                            wins_by_card[v] = wins_by_card.get(v, 0) + 1
+    ratio: float | None = (consistent / total) if total else None
+    ratio_label = f"{ratio:.0%}" if ratio is not None else "N/A"
     lines = [
         "## Pairwise Swap-Consistency Summary (Order X vs Reversed Order Y)",
-        f"- Shared pairs compared: {total} | Swap-consistent: {consistent}/{total} ({ratio:.0%})",
+        f"- Shared pairs compared: {total} | Swap-consistent: {consistent}/{total} ({ratio_label})",
         *(
             ["- Order-flipped pairs (treat cautiously):", *(f"  - {i['pair'][0]} vs {i['pair'][1]}: Order X -> {i['order_x_winner']}, Order Y -> {i['order_y_winner']}" for i in flipped)]
             if flipped
@@ -397,17 +457,13 @@ def sanitize_disjoint_tiers(
     tier3_raw: list[str],
 ) -> tuple[list[str], list[str], list[str]]:
     """Map anonymized or raw IDs to strictly disjoint artifact_id tier lists."""
-    lookup: dict[str, str] = {}
+    lookup = _anon_id_lookup(anon_cards, target="artifact_id")
     all_ids = [c["artifact_id"] for c in anon_cards]
-    for card in anon_cards:
-        aid = card["artifact_id"]
-        lookup[aid] = lookup[card["anon_id"]] = lookup[card["anon_id"].lower()] = aid
-
     assigned: set[str] = set()
 
-    def _resolve(raw_list: list[str]) -> list[str]:
+    def _resolve(raw_list: Any) -> list[str]:
         out: list[str] = []
-        for item in raw_list:
+        for item in _as_list(raw_list):
             if isinstance(item, str) and (aid := lookup.get(item.strip()) or lookup.get(item.strip().lower())) and aid not in assigned:
                 assigned.add(aid)
                 out.append(aid)
@@ -599,7 +655,7 @@ class _IdeaSparkRunner:
         )
         await self.add_links([(val_rec["artifact_id"], "validates", tid) for tid in target_artifact_ids])
 
-        candidates = val_rec["result"].get("feedback_candidates") or []
+        candidates = _as_list(val_rec["result"].get("feedback_candidates"))
         candidate_map = {str(c["id"]): str(c["text"]) for c in candidates if isinstance(c, dict) and c.get("id") and c.get("text")}
         aud_rec = await self.deliver_one(
             f"feedback-auditor-{round_id}",
@@ -617,21 +673,22 @@ class _IdeaSparkRunner:
         await self.add_links([(aud_rec["artifact_id"], "audits", val_rec["artifact_id"])])
 
         aud_res = aud_rec["result"]
-        is_blocked = str(aud_res.get("bundle_status") or "audit_blocked") == "audit_blocked" or str(aud_res.get("issue_review_assessment") or "uncertain") in {"disputed", "uncertain"}
-        approved_feedback = [] if is_blocked else [f"[{fid}] {candidate_map[str(fid)]}" for fid in (aud_res.get("released_feedback_ids") or []) if str(fid) in candidate_map]
+        is_blocked = str(aud_res.get("bundle_status") or "") != "released" or str(aud_res.get("issue_review_assessment") or "") != "upheld"
+        approved_feedback = [] if is_blocked else [f"[{fid}] {candidate_map[str(fid)]}" for fid in _as_list(aud_res.get("released_feedback_ids")) if str(fid) in candidate_map]
         return {
             "validator": val_rec,
             "auditor": aud_rec,
             "approved_feedback": approved_feedback,
             "audit_blocked_ids": [aud_rec["artifact_id"]] if is_blocked else [],
             "route_rejection_upheld": not is_blocked and bool(val_rec["result"].get("route_rejection_supported")) and bool(aud_res.get("route_rejection_upheld")),
-            "unresolved_needs": _base.clean_str_list([*(val_rec["result"].get("unresolved_needs") or []), *(aud_res.get("unresolved_needs") or [])]),
+            "unresolved_needs": _base.clean_str_list([*_as_list(val_rec["result"].get("unresolved_needs")), *_as_list(aud_res.get("unresolved_needs"))]),
         }
 
     async def run_open_discussion(self, init_status: dict[str, Any]) -> dict[str, Any]:
         artifacts = list(init_status.get("artifacts") or [])
-        seed_inputs = _existing_paths(artifacts)
-        seed_artifact_ids = [str(a["artifact_id"]) for a in artifacts if a.get("artifact_id")]
+        seed_artifacts = [a for a in artifacts if a.get("artifact_type") in _OPEN_SEED_TYPES]
+        seed_inputs = _existing_paths(seed_artifacts)
+        seed_artifact_ids = [str(a["artifact_id"]) for a in seed_artifacts if a.get("artifact_id")]
 
         seed_idea_path = self.args.get("seed_idea_path")
         if isinstance(seed_idea_path, str) and seed_idea_path.strip() and not _find_artifact(artifacts, artifact_type="IdeaCard"):
@@ -733,8 +790,8 @@ class _IdeaSparkRunner:
             )
             for role in reviewers
         ])
-        coverage_complete = all(bool(r["result"].get("coverage_complete", True)) for r in r3_records)
-        unresolved_r3 = _base.clean_str_list([item for r in r3_records for item in (r["result"].get("unresolved_issues") or [])])
+        coverage_complete = bool(r3_records) and all(r["result"].get("coverage_complete") is True for r in r3_records)
+        unresolved_r3 = _base.clean_str_list([item for r in r3_records for item in _as_list(r["result"].get("unresolved_issues"))])
         r3_update: dict[str, Any] = {"checkpoint": {"phase": "re_review", "coverage_complete": coverage_complete, "audit_blocked_artifact_ids": audit_blocked_ids, "next_action": "r4_gate"}}
         if unresolved_r3:
             r3_update["needs"] = _need_items(unresolved_r3[:10], "Outstanding unresolved issue from r3 re-review")
@@ -759,17 +816,19 @@ class _IdeaSparkRunner:
         raw_decision = str(gk.get("decision") or "needs_more_evidence")
         if raw_decision not in _VALID_GATE_DECISIONS:
             raw_decision = "needs_more_evidence"
-        effective_coverage = coverage_complete and bool(gk.get("coverage_complete", True))
+        effective_coverage = coverage_complete and (gk.get("coverage_complete") is True)
         rationale = str(gk.get("rationale") or gk.get("summary") or "Gatekeeper proposal").strip()
 
         decision, gate_downgraded = raw_decision, False
         guard_reasons = [*(["audit_blocked_artifact_ids=" + str(audit_blocked_ids)] if audit_blocked_ids else []), *(["coverage_complete=False"] if not effective_coverage else [])]
+        rejection_audited = bool(audit_result and audit_result.get("route_rejection_upheld")) and not audit_blocked_ids
         if decision == "accepted" and guard_reasons:
             decision, gate_downgraded = "needs_more_evidence", True
             rationale = f"{rationale} [Hard-guard downgrade accepted -> needs_more_evidence: {', '.join(guard_reasons)}]"
-        elif decision == "rejected" and audit_blocked_ids:
+        elif decision == "rejected" and not rejection_audited:
+            reason = f"audit_blocked_artifact_ids={audit_blocked_ids}" if audit_blocked_ids else "route_rejection_upheld=False"
             decision, gate_downgraded = "needs_more_evidence", True
-            rationale = f"{rationale} [Hard-guard downgrade rejected -> needs_more_evidence: audit_blocked_artifact_ids={audit_blocked_ids}]"
+            rationale = f"{rationale} [Hard-guard downgrade rejected -> needs_more_evidence: {reason}]"
 
         finish_payload = {
             "gate_type": str(gk.get("gate_type") or "overall"),
@@ -779,12 +838,17 @@ class _IdeaSparkRunner:
             "created_by": "parent",
             "metadata": {"round_id": "r4", "raw_decision": raw_decision, "gate_downgraded": gate_downgraded, "coverage_complete": effective_coverage, "audit_blocked_artifact_ids": audit_blocked_ids},
         }
+        await self.checkpoint(
+            phase="gate",
+            coverage_complete=effective_coverage,
+            audit_blocked_artifact_ids=audit_blocked_ids,
+            next_action="gate_close" if auto_close_gate else "parent_finish",
+        )
         finish_res: dict[str, Any] | None = None
         if auto_close_gate:
             finish_res = await self.bridge.finish_room(finish_payload)
             self.log(f"open_discussion closed with decision={decision} (downgraded={gate_downgraded})")
         else:
-            await self.checkpoint(phase="gate", coverage_complete=effective_coverage, audit_blocked_artifact_ids=audit_blocked_ids, next_action="parent_finish")
             self.log(f"open_discussion paused before gate close (auto_close_gate=False, proposed={decision})")
 
         return {
@@ -821,7 +885,7 @@ class _IdeaSparkRunner:
                 "Return JSON matching the schema via `finish`."
             )
             planned = await self.invoke(planner_prompt, BREADTH_PLANNER_SCHEMA, "BreadthPlanner", self.model("planner", "reader"))
-            seeds = enforce_planner_seeds([s for s in (planned.get("seeds") or []) if isinstance(s, dict)], candidate_count)
+            seeds = enforce_planner_seeds([s for s in _as_list(planned.get("seeds")) if isinstance(s, dict)], candidate_count)
             obvious_blacklist = _base.clean_str_list(planned.get("obvious_blacklist"), unique=False)[:10]
 
         max_polish_cards = max(0, min(2, int(self.args.get("max_polish_cards", 1))))
@@ -909,7 +973,7 @@ class _IdeaSparkRunner:
             )
             for r_idx in range(reviewer_count)
         ])
-        swap_summary = compute_swap_consistency(review_records[0]["result"], review_records[1]["result"])
+        swap_summary = compute_swap_consistency(*(r["result"] for r in review_records), anon_cards=anon_cards)
         await self.checkpoint(phase="review", round_index=1, next_action="adjudicate")
 
         self.phase("step5-adjudicate-and-polish")
@@ -924,17 +988,20 @@ class _IdeaSparkRunner:
         )
         adjudication = await self.invoke(adj_prompt, ADJUDICATOR_SCHEMA, "BreadthAdjudicator", self.model("adjudicator", "reviewer"))
         tier1_ids, tier2_ids, tier3_ids = sanitize_disjoint_tiers(
-            anon_cards, adjudication.get("tier1_card_ids") or [], adjudication.get("tier2_card_ids") or [], adjudication.get("tier3_card_ids") or []
+            anon_cards, _as_list(adjudication.get("tier1_card_ids")), _as_list(adjudication.get("tier2_card_ids")), _as_list(adjudication.get("tier3_card_ids"))
         )
 
-        lookup_id = {**{c["anon_id"]: c["artifact_id"] for c in anon_cards}, **{c["artifact_id"]: c["artifact_id"] for c in anon_cards}}
+        lookup_id = _anon_id_lookup(anon_cards, target="artifact_id")
         path_by_aid = {c["artifact_id"]: c["file_path"] for c in anon_cards}
         polish_specs: list[dict[str, Any]] = []
         seen_polish: set[str] = set()
-        for p_idx, item in enumerate(adjudication.get("polish_targets") or [], 1):
-            if len(polish_specs) >= max_polish_cards or not isinstance(item, dict):
+        for p_idx, item in enumerate(_as_list(adjudication.get("polish_targets")), 1):
+            if len(polish_specs) >= max_polish_cards:
                 break
-            aid = lookup_id.get(str(item.get("card_id") or "").strip())
+            if not isinstance(item, dict):
+                continue
+            raw_cid = str(item.get("card_id") or "").strip()
+            aid = lookup_id.get(raw_cid) or lookup_id.get(raw_cid.lower())
             if not aid or aid not in tier1_ids or aid in seen_polish:
                 continue
             seen_polish.add(aid)
@@ -992,7 +1059,7 @@ class _IdeaSparkRunner:
                 f"- Tier 1: {json.dumps([{'artifact_id': a, 'file_path': path_by_aid.get(a)} for a in tier1_ids])}\n"
                 f"- Tier 2: {json.dumps([{'artifact_id': a, 'file_path': path_by_aid.get(a)} for a in tier2_ids])}\n"
                 f"- Tier 3: {json.dumps([{'artifact_id': a, 'file_path': path_by_aid.get(a)} for a in tier3_ids])}\n\n"
-                f"{swap_summary['markdown']}\n\n## Clusters\n{json.dumps(adjudication.get('clusters') or [], ensure_ascii=False, indent=2)}"
+                f"{swap_summary['markdown']}\n\n## Clusters\n{json.dumps(_as_list(adjudication.get('clusters')), ensure_ascii=False, indent=2)}"
             ),
         )
 
@@ -1033,7 +1100,7 @@ class _IdeaSparkRunner:
             "GapAnalysis",
             f"GapAnalysis: {axis[:80]}",
             f"Produce an age-banded lineage tree and problem-level subtractive gaps (NO solutions yet) along axis '{axis}' for goal: {self.goal}.",
-            inputs=_existing_paths(artifacts),
+            inputs=_existing_paths(artifacts, types=_OPEN_SEED_TYPES | {"PriorArtEvidence"}),
             phase_name="gap",
             round_id="gap",
             schema=GAP_FINDER_SCHEMA,
@@ -1102,24 +1169,38 @@ class _IdeaSparkRunner:
         )
         review_files = [rev_rec["file_path"]]
         rev_res = rev_rec["result"]
-        decision = str(rev_res.get("recommendation") or "survive")
+        raw_c1 = str(rev_res.get("recommendation") or "revise")
+        decision = raw_c1 if raw_c1 in {"survive", "revise", "reject"} else "revise"
         approved_feedback: list[str] = []
         structural_req = str(rev_res.get("structural_requirement") or "").strip()
 
-        if decision == "reject" or bool(rev_res.get("has_blocking_objection")):
-            self.phase("deep-stage1-audit")
+        async def _audit_review(target_rev: dict[str, Any], round_id: str, phase_prefix: str, rec_label: str) -> dict[str, Any]:
+            nonlocal audit_blocked_ids
             audit_out = await self.validation_audit_pair(
-                target_artifact_ids=[rev_rec["artifact_id"], active_card_id],
-                input_paths=[active_card_path, *gap_inputs, rev_rec["file_path"]],
-                round_id="C1",
-                phase_prefix="stage1",
-                context_summary=f"Reviewer recommendation={decision}; objection={rev_res.get('strongest_objection', '')}",
+                target_artifact_ids=[target_rev["artifact_id"], active_card_id],
+                input_paths=[active_card_path, *gap_inputs, *review_files],
+                round_id=round_id,
+                phase_prefix=phase_prefix,
+                context_summary=f"{round_id} Reviewer recommendation={rec_label}; objection={target_rev['result'].get('strongest_objection', '')}",
             )
             review_files.extend([audit_out["validator"]["file_path"], audit_out["auditor"]["file_path"]])
             audit_blocked_ids = list(dict.fromkeys([*audit_blocked_ids, *audit_out["audit_blocked_ids"]]))
+            if audit_out["unresolved_needs"]:
+                await self.bridge.update({"needs": _need_items(audit_out["unresolved_needs"], f"Unresolved dependency routed from {round_id} stage1 audit")})
+            return audit_out
+
+        if decision == "reject" or bool(rev_res.get("has_blocking_objection")):
+            self.phase("deep-stage1-audit")
+            audit_out = await _audit_review(rev_rec, "C1", "stage1", decision)
             approved_feedback = list(audit_out["approved_feedback"])
-            if decision == "reject" and not audit_out["route_rejection_upheld"]:
+            if audit_out["audit_blocked_ids"]:
+                decision = "audit_blocked"
+            elif audit_out["route_rejection_upheld"]:
+                decision = "reject"
+            elif decision == "reject":
                 decision = "revise" if approved_feedback else "survive"
+            elif decision == "survive" and approved_feedback:
+                decision = "revise"
 
         if decision == "revise":
             self.phase("deep-stage1-polish")
@@ -1159,9 +1240,25 @@ class _IdeaSparkRunner:
                 model=self.model("reviewer"),
             )
             review_files.append(c2_rev["file_path"])
-            if str(c2_rev["result"].get("recommendation") or "") == "reject":
-                decision = "reject"
-                structural_req = str(c2_rev["result"].get("structural_requirement") or structural_req).strip()
+            c2_res = c2_rev["result"]
+            c2_label = str(c2_res.get("recommendation") or "revise")
+            c2_blocking = bool(c2_res.get("has_blocking_objection"))
+            structural_req = str(c2_res.get("structural_requirement") or structural_req).strip()
+            if c2_label == "reject" or c2_blocking:
+                self.phase("deep-stage1-c2-audit")
+                c2_audit = await _audit_review(c2_rev, "C2", "stage1_c2", c2_label)
+                if c2_audit["audit_blocked_ids"]:
+                    decision = "audit_blocked"
+                elif c2_audit["route_rejection_upheld"]:
+                    decision = "reject"
+                elif c2_label == "survive" and not c2_audit["approved_feedback"]:
+                    decision = "survive"
+                else:
+                    decision = "inconclusive"
+            elif c2_label == "survive":
+                decision = "survive"
+            else:
+                decision = "inconclusive"
 
         base_ckpt = {
             "active_gap_artifact_id": gap_artifact_id,
@@ -1170,22 +1267,35 @@ class _IdeaSparkRunner:
             "revision_count": revision_count,
             "audit_blocked_artifact_ids": audit_blocked_ids,
         }
-        if decision == "reject":
-            await self.checkpoint(phase="stage1_rejected", termination_reason="audited_rejection", next_action="regenerate_or_stop", **base_ckpt)
+        if decision != "survive":
+            halt_spec = {
+                "reject": ("stage1_rejected", "audited_rejection", True, f"stage1_audited_rejection: {structural_req or 'core mechanism rejected'}", "regenerate_or_stop"),
+                "audit_blocked": ("stage1_halted", "execution_incomplete", False, f"stage1_audit_blocked: {structural_req or 'feedback audit blocked'}", "resolve_audit_or_stop"),
+            }.get(
+                decision,
+                ("stage1_halted", "review_inconclusive", False, f"stage1_review_inconclusive: {structural_req or 'C2 did not pass Stage-1 review'}", "regenerate_or_stop"),
+            )
+            halt_phase, term_reason, cov_ok, stop_reason, next_act = halt_spec
+            await self.checkpoint(phase=halt_phase, coverage_complete=cov_ok, termination_reason=term_reason, next_action=next_act, **base_ckpt)
+            finish_ckpt = {k: v for k, v in base_ckpt.items() if v is not None}
             finish_res = (
-                await self.bridge.finish_room({"status": "stopped", "stop_reason": f"stage1_audited_rejection: {structural_req or 'core mechanism rejected'}", "coverage_complete": True, "termination_reason": "audited_rejection"})
+                await self.bridge.finish_room({"status": "stopped", "stop_reason": stop_reason, "coverage_complete": cov_ok, "termination_reason": term_reason, **finish_ckpt})
                 if stage == "full"
                 else None
             )
             return {
-                "rejected": True,
+                "halted": True,
                 "response": {
                     "ok": True,
                     "mode": "deep_exploration",
                     "stage": stage,
                     "room_id": self.bridge.room_id,
                     "status": "stopped" if finish_res else "open",
-                    "stage1_decision": "reject",
+                    "completed": False,
+                    "stage1_decision": decision,
+                    "termination_reason": term_reason,
+                    "coverage_complete": cov_ok,
+                    "audit_blocked_artifact_ids": audit_blocked_ids,
                     "structural_requirement": structural_req,
                     "candidate_artifact_id": active_card_id,
                     "handoff_path": finish_res.get("handoff_path") if finish_res else None,
@@ -1193,7 +1303,7 @@ class _IdeaSparkRunner:
             }
 
         await self.checkpoint(phase="stage1_locked", next_action="confirm_and_run_stage2", **base_ckpt)
-        return {"rejected": False, "locked_card_id": active_card_id, "locked_card_path": active_card_path, "review_files": review_files, "revision_count": revision_count, "audit_blocked_ids": audit_blocked_ids}
+        return {"halted": False, "locked_card_id": active_card_id, "locked_card_path": active_card_path, "review_files": review_files, "revision_count": revision_count, "audit_blocked_ids": audit_blocked_ids}
 
     async def _deep_stage2(
         self,
@@ -1243,8 +1353,8 @@ class _IdeaSparkRunner:
         if action == "revise_proposal":
             self.phase("deep-stage2-revise")
             revise_guidance = "## Approved Diagnoses & PRUNE Removals (Bounded 1-Pass Revision)\n" + "\n".join([
-                *(f"- Diagnosis: {d}" for d in (audit_res.get("approved_diagnoses") or [])),
-                *(f"- PRUNE: {p}" for p in (audit_res.get("prune_items") or [])),
+                *(f"- Diagnosis: {d}" for d in _as_list(audit_res.get("approved_diagnoses"))),
+                *(f"- PRUNE: {p}" for p in _as_list(audit_res.get("prune_items"))),
             ])
             p2_rec = await self.deliver_one(
                 "proposal-writer-2",
@@ -1278,8 +1388,8 @@ class _IdeaSparkRunner:
             audit_res = audit_rec["result"]
             action = str(audit_res.get("recommended_action") or "incomplete")
 
-        cov_complete = bool(audit_res.get("coverage_complete", False))
-        if bool(audit_res.get("audit_blocked", False)):
+        cov_complete = audit_res.get("coverage_complete") is True
+        if audit_res.get("audit_blocked") is True:
             audit_blocked_ids = list(dict.fromkeys([*audit_blocked_ids, audit_rec["artifact_id"]]))
 
         base_finish = {
@@ -1321,11 +1431,36 @@ class _IdeaSparkRunner:
 
         checkpoint = dict(init_status.get("checkpoint") or {})
         artifacts = list(init_status.get("artifacts") or [])
-        gap_artifact_id: str | None = self.args.get("selected_gap_artifact_id") or checkpoint.get("active_gap_artifact_id")
-        gap_row = _find_artifact(artifacts, artifact_id=str(gap_artifact_id) if gap_artifact_id else None, artifact_type="GapAnalysis" if stage != "gap" else None)
-        if gap_row and not gap_artifact_id:
-            gap_artifact_id = str(gap_row["artifact_id"])
+        explicit_gap_id = self.args.get("selected_gap_artifact_id")
+        if explicit_gap_id is not None:
+            gap_id_str = str(explicit_gap_id).strip()
+            if not gap_id_str:
+                raise ValueError("selected_gap_artifact_id must be nonempty")
+            gap_row = _find_artifact(artifacts, artifact_id=gap_id_str, artifact_type="GapAnalysis", strict_id=True)
+            gap_artifact_id: str | None = str(gap_row["artifact_id"]) if gap_row else None
+        else:
+            ckpt_gap_id = checkpoint.get("active_gap_artifact_id")
+            gap_row = _find_artifact(artifacts, artifact_id=str(ckpt_gap_id) if ckpt_gap_id else None, artifact_type="GapAnalysis" if stage != "gap" else None)
+            if gap_row is None and ckpt_gap_id and stage != "gap":
+                gap_row = _find_artifact(artifacts, artifact_type="GapAnalysis")
+            gap_artifact_id = str(gap_row["artifact_id"]) if gap_row else None
         gap_file_path = str(gap_row["file_path"]) if gap_row and gap_row.get("file_path") else None
+
+        explicit_card_id = self.args.get("locked_ideacard_artifact_id")
+        explicit_card_path = self.args.get("locked_ideacard_path")
+        locked_card_id: str | None = None
+        locked_card_path: str | None = None
+        if explicit_card_id is not None:
+            card_id_str = str(explicit_card_id).strip()
+            if not card_id_str:
+                raise ValueError("locked_ideacard_artifact_id must be nonempty")
+            if stage == "stage2":
+                card_row = _find_artifact(artifacts, artifact_id=card_id_str, artifact_type="IdeaCard", strict_id=True)
+                locked_card_id = str(card_row["artifact_id"]) if card_row else None
+                locked_card_path = str(card_row.get("file_path") or "") or None if card_row else None
+                if not locked_card_path or not Path(locked_card_path).is_file():
+                    raise RuntimeError(f"IdeaCard {locked_card_id} has no readable file_path")
+
         next_base = {"kvasir_root": str(self.bridge.kvasir_root), "project": str(self.bridge.project), "room_id": self.bridge.room_id, "mode": "deep_exploration"}
 
         if stage in {"gap", "full"}:
@@ -1341,20 +1476,18 @@ class _IdeaSparkRunner:
                     "completed": False,
                     "gap_artifact_id": gap_artifact_id,
                     "gap_file_path": gap_file_path,
-                    "gaps": list(gap_rec["result"].get("gaps") or []),
+                    "gaps": list(_as_list(gap_rec["result"].get("gaps"))),
                     "recommended_gap_id": gap_rec["result"].get("recommended_gap_id"),
                     "next_stage_args": {**next_base, "stage": "stage1", "selected_gap_artifact_id": gap_artifact_id},
                 }
 
-        locked_card_id: str | None = self.args.get("locked_ideacard_artifact_id") or checkpoint.get("active_candidate_artifact_id")
-        locked_card_path: str | None = None
         review_files: list[str] = []
         audit_blocked_ids: list[str] = list(checkpoint.get("audit_blocked_artifact_ids") or [])
         revision_count = int(checkpoint.get("revision_count") or 0)
 
         if stage in {"stage1", "full"}:
             s1 = await self._deep_stage1(stage=stage, gap_artifact_id=gap_artifact_id, gap_file_path=gap_file_path, revision_count=revision_count, audit_blocked_ids=audit_blocked_ids)
-            if s1["rejected"]:
+            if s1["halted"]:
                 return s1["response"]
             locked_card_id, locked_card_path, review_files, revision_count, audit_blocked_ids = s1["locked_card_id"], s1["locked_card_path"], s1["review_files"], s1["revision_count"], s1["audit_blocked_ids"]
             if stage == "stage1":
@@ -1374,11 +1507,18 @@ class _IdeaSparkRunner:
                 }
 
         if not locked_card_path:
-            if card_row := _find_artifact(artifacts, artifact_id=locked_card_id, artifact_type="IdeaCard"):
-                locked_card_id, locked_card_path = str(card_row["artifact_id"]), str(card_row.get("file_path") or "") or None
-            elif isinstance(self.args.get("locked_ideacard_path"), str) and Path(self.args["locked_ideacard_path"]).expanduser().is_file():
-                ext_path = Path(self.args["locked_ideacard_path"])
+            if explicit_card_path is not None:
+                if not isinstance(explicit_card_path, str) or not explicit_card_path.strip():
+                    raise ValueError("locked_ideacard_path must be a nonempty path")
+                ext_path = Path(explicit_card_path)
                 locked_card_id, locked_card_path = await self.register_external_card(ext_path, title=f"Locked IdeaCard ({ext_path.name})", phase_name="stage1_locked", round_id="C_locked")
+            else:
+                ckpt_card_id = checkpoint.get("active_candidate_artifact_id")
+                card_row = _find_artifact(artifacts, artifact_id=str(ckpt_card_id) if ckpt_card_id else None, artifact_type="IdeaCard")
+                if card_row is None and ckpt_card_id:
+                    card_row = _find_artifact(artifacts, artifact_type="IdeaCard")
+                if card_row:
+                    locked_card_id, locked_card_path = str(card_row["artifact_id"]), str(card_row.get("file_path") or "") or None
         if not locked_card_id or not locked_card_path:
             raise RuntimeError("deep_exploration stage2 requires locked_ideacard_artifact_id (or locked_ideacard_path)")
 
@@ -1406,9 +1546,7 @@ async def run_ideaspark_workflow(
     """Execute the deterministic Idea-Spark AGY workflow for open/breadth/deep modes."""
     kvasir_root = Path(args["kvasir_root"]).expanduser().resolve()
     project = Path(args["project"]).expanduser().resolve()
-    room_id = str(args["room_id"]).strip()
-    if not room_id:
-        raise ValueError("args['room_id'] must be a nonempty string")
+    room_id = _validate_room_id(str(args.get("room_id") or "").strip())
     state_dir = project / ".kvasir" / "delphi"
     python_bin = await _base.resolve_python_bin(args)
 

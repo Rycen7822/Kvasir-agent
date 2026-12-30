@@ -1,4 +1,5 @@
 import json
+import math
 import sqlite3
 import time
 import uuid
@@ -12,13 +13,13 @@ from urllib.parse import quote
 try:
     from .export import render_markdown
     from .schemas import ARTIFACT_STATUSES, ARTIFACT_TYPES, GATE_DECISIONS, PROTOCOL, RELATIONS, TOOL_NAMES
-    from .store import IdeaSparkStore, canonical_json, with_retry
-    from .workflow import OPEN_DISCUSSION, WORKFLOW_MODES, workflow_mode, workflow_summary
-except ImportError:  # source-root script execution
+    from .store import IdeaSparkStore, canonical_json, validate_room_id, with_retry
+    from .workflow import OPEN_DISCUSSION, TERMINAL_STATUSES, WORKFLOW_MODES, workflow_mode, workflow_summary
+except ImportError:
     from export import render_markdown
     from schemas import ARTIFACT_STATUSES, ARTIFACT_TYPES, GATE_DECISIONS, PROTOCOL, RELATIONS, TOOL_NAMES
-    from store import IdeaSparkStore, canonical_json, with_retry
-    from workflow import OPEN_DISCUSSION, WORKFLOW_MODES, workflow_mode, workflow_summary
+    from store import IdeaSparkStore, canonical_json, validate_room_id, with_retry
+    from workflow import OPEN_DISCUSSION, TERMINAL_STATUSES, WORKFLOW_MODES, workflow_mode, workflow_summary
 
 NEED_STATUSES = {"open", "claimed", "resolved", "stale", "cancelled"}
 DEFAULT_DASHBOARD_BASE_URL = "http://127.0.0.1:8765"
@@ -69,7 +70,9 @@ def _truthy(value: Any) -> bool:
 
 def _dashboard_check(room_id: str, args: dict) -> dict[str, Any]:
     """Return bounded dashboard reachability details for a newly-created room."""
-    timeout_s = float(args.get("dashboard_timeout_s", 1.0))
+    timeout_s = _finite_float(args.get("dashboard_timeout_s"), 1.0, "dashboard_timeout_s", minimum=0.0)
+    if isinstance(timeout_s, str):
+        timeout_s = 1.0
     room_url = _room_url(room_id, args)
     snapshot_url = _dashboard_snapshot_url(room_id, args)
     try:
@@ -102,6 +105,82 @@ def _loads(value: str, default):
     return json.loads(value)
 
 
+def _loads_dict(value: str | None) -> dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _dict_field(args: dict, name: str) -> dict[str, Any] | str:
+    value = args.get(name)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        return err(f"{name} must be a JSON object")
+    return dict(value)
+
+
+def _str_list_field(args: dict, name: str) -> list[str] | str:
+    value = args.get(name)
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+        return err(f"{name} must be a list of nonempty strings")
+    return list(value)
+
+
+def _clamp_limit(raw: Any, default: int, *, maximum: int = 200) -> int | str:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return err("limit must be an integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return err("limit must be an integer")
+    return max(1, min(value, maximum))
+
+
+def _finite_float(
+    raw: Any,
+    default: float,
+    label: str,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float | str:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return err(f"{label} must be a finite number")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return err(f"{label} must be a finite number")
+    if not math.isfinite(value):
+        return err(f"{label} must be a finite number")
+    if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+        return err(f"{label} out of range", **{label: value})
+    return value
+
+
+def _run_write(conn: sqlite3.Connection | None, fn: Callable[[sqlite3.Connection], str]) -> str:
+    if conn is not None:
+        return fn(conn)
+
+    def run() -> str:
+        store = _store()
+        with store.connect() as active_conn:
+            active_conn.execute("BEGIN IMMEDIATE")
+            return fn(active_conn)
+
+    return with_retry(run)
+
+
 def _room(conn: sqlite3.Connection, room_id: str) -> dict | None:
     row = conn.execute("select * from rooms where room_id = ?", (room_id,)).fetchone()
     return dict(row) if row else None
@@ -121,9 +200,9 @@ def _message_dict(row: sqlite3.Row) -> dict:
 
 
 def _expected_agents(room: dict) -> list[str]:
-    metadata = _loads(room.get("metadata_json", "{}"), {})
+    metadata = _loads_dict(room.get("metadata_json"))
     agents = metadata.get("expected_agents", [])
-    return [str(agent) for agent in agents]
+    return [str(agent) for agent in agents] if isinstance(agents, list) else []
 
 
 def _joined_agents(conn: sqlite3.Connection, room_id: str) -> list[str]:
@@ -149,14 +228,14 @@ def _room_counts(conn: sqlite3.Connection, room_id: str) -> dict[str, int]:
 def _gate_dict(row: sqlite3.Row) -> dict[str, Any]:
     gate = dict(row)
     gate["input_artifact_ids"] = _loads(gate.pop("input_artifact_ids_json"), [])
-    gate["score"] = _loads(gate.pop("score_json"), {})
-    gate["metadata"] = _loads(gate.pop("metadata_json"), {})
+    gate["score"] = _loads_dict(gate.pop("score_json"))
+    gate["metadata"] = _loads_dict(gate.pop("metadata_json"))
     return gate
 
 
 def _latest_gate(conn: sqlite3.Connection, room_id: str) -> dict[str, Any] | None:
     row = conn.execute(
-        "select * from gates where room_id = ? order by created_at desc, gate_id desc limit 1",
+        "select * from gates where room_id = ? order by rowid desc limit 1",
         (room_id,),
     ).fetchone()
     return _gate_dict(row) if row else None
@@ -214,7 +293,7 @@ def _arrived_agents(conn: sqlite3.Connection, room_id: str, round_id: str, phase
     ).fetchall()
     arrived = {row["agent_id"] for row in rows}
     for artifact in conn.execute("select producer_agent, metadata_json from artifacts where room_id = ?", (room_id,)):
-        metadata = _loads(artifact["metadata_json"], {})
+        metadata = _loads_dict(artifact["metadata_json"])
         if metadata.get("round_id") == round_id and (phases is None or metadata.get("phase") in phases):
             arrived.add(artifact["producer_agent"])
     return sorted(arrived)
@@ -231,11 +310,21 @@ def idea_spark_room_create(args: dict, **kwargs) -> str:
     missing = _require(args, "title", "topic")
     if missing:
         return err(f"missing required field: {missing}")
-    room_id = args.get("room_id") or _new_id("room")
-    metadata_value = args.get("metadata")
-    if metadata_value is not None and not isinstance(metadata_value, dict):
-        return err("metadata must be a JSON object")
-    metadata = dict(metadata_value or {})
+    raw_room_id = args.get("room_id")
+    if "room_id" in args and raw_room_id is not None:
+        try:
+            room_id = validate_room_id(raw_room_id)
+        except ValueError as exc:
+            return err(str(exc))
+    else:
+        room_id = _new_id("room")
+    metadata = _dict_field(args, "metadata")
+    if isinstance(metadata, str):
+        return metadata
+    if "dashboard_timeout_s" in args and args.get("dashboard_timeout_s") is not None:
+        timeout_check = _finite_float(args.get("dashboard_timeout_s"), 1.0, "dashboard_timeout_s", minimum=0.0)
+        if isinstance(timeout_check, str):
+            return timeout_check
     try:
         if "workflow_mode" in args:
             if "workflow_mode" in metadata and metadata["workflow_mode"] != args["workflow_mode"]:
@@ -250,112 +339,110 @@ def idea_spark_room_create(args: dict, **kwargs) -> str:
         return err(str(exc))
     now = _now()
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            conn.execute(
-                """
-                insert into rooms(room_id, title, topic, protocol, status, created_by, created_at, metadata_json)
-                values (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    room_id,
-                    args.get("title"),
-                    args.get("topic"),
-                    args.get("protocol", PROTOCOL),
-                    args.get("status", "open"),
-                    args.get("created_by"),
-                    now,
-                    canonical_json(metadata),
-                ),
-            )
-        response = {
-            "room_id": room_id,
-            "status": args.get("status", "open"),
-            **workflow_summary(metadata, args.get("status", "open")),
-            "dashboard_url": f"{_dashboard_base_url(args)}/",
-            "room_url": _room_url(room_id, args),
-            "dashboard_checked": False,
-        }
-        if _truthy(args.get("check_dashboard")):
-            response.update(_dashboard_check(room_id, args))
-        return ok(response)
+    def apply(conn: sqlite3.Connection) -> str:
+        conn.execute(
+            """
+            insert into rooms(room_id, title, topic, protocol, status, created_by, created_at, metadata_json)
+            values (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                room_id,
+                args.get("title"),
+                args.get("topic"),
+                args.get("protocol", PROTOCOL),
+                args.get("status", "open"),
+                args.get("created_by"),
+                now,
+                canonical_json(metadata),
+            ),
+        )
+        return ""
 
     try:
-        return with_retry(run)
+        _run_write(kwargs.get("conn"), apply)
     except sqlite3.IntegrityError:
         return err("room already exists", room_id=room_id)
+    response = {
+        "room_id": room_id,
+        "status": args.get("status", "open"),
+        **workflow_summary(metadata, args.get("status", "open")),
+        "dashboard_url": f"{_dashboard_base_url(args)}/",
+        "room_url": _room_url(room_id, args),
+        "dashboard_checked": False,
+    }
+    if _truthy(args.get("check_dashboard")):
+        response.update(_dashboard_check(room_id, args))
+    return ok(response)
 
 
 def idea_spark_room_join(args: dict, **kwargs) -> str:
     missing = _require(args, "room_id", "agent_id")
     if missing:
         return err(f"missing required field: {missing}")
+    metadata = _dict_field(args, "metadata")
+    if isinstance(metadata, str):
+        return metadata
     now = _now()
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            if not _room(conn, args["room_id"]):
-                return err("unknown room_id", room_id=args["room_id"])
-            conn.execute(
-                """
-                insert into participants(room_id, agent_id, role, display_name, status, joined_at, last_seen_at, metadata_json)
-                values (?, ?, ?, ?, 'joined', ?, ?, ?)
-                on conflict(room_id, agent_id) do update set
-                    role=excluded.role,
-                    display_name=excluded.display_name,
-                    status='joined',
-                    last_seen_at=excluded.last_seen_at,
-                    metadata_json=excluded.metadata_json
-                """,
-                (
-                    args["room_id"],
-                    args["agent_id"],
-                    args.get("role"),
-                    args.get("display_name"),
-                    now,
-                    now,
-                    canonical_json(args.get("metadata") or {}),
-                ),
-            )
+    def apply(conn: sqlite3.Connection) -> str:
+        if not _room(conn, args["room_id"]):
+            return err("unknown room_id", room_id=args["room_id"])
+        conn.execute(
+            """
+            insert into participants(room_id, agent_id, role, display_name, status, joined_at, last_seen_at, metadata_json)
+            values (?, ?, ?, ?, 'joined', ?, ?, ?)
+            on conflict(room_id, agent_id) do update set
+                role=excluded.role,
+                display_name=excluded.display_name,
+                status='joined',
+                last_seen_at=excluded.last_seen_at,
+                metadata_json=excluded.metadata_json
+            """,
+            (
+                args["room_id"],
+                args["agent_id"],
+                args.get("role"),
+                args.get("display_name"),
+                now,
+                now,
+                canonical_json(metadata),
+            ),
+        )
         return ok({"room_id": args["room_id"], "agent_id": args["agent_id"], "status": "joined"})
 
-    return with_retry(run)
+    return _run_write(kwargs.get("conn"), apply)
 
 
 def idea_spark_message_post(args: dict, **kwargs) -> str:
     missing = _require(args, "room_id", "agent_id", "content")
     if missing:
         return err(f"missing required field: {missing}")
-    artifact_ids = args.get("artifact_ids") or []
-    if not isinstance(artifact_ids, list):
-        return err("artifact_ids must be a list")
+    artifact_ids = _str_list_field(args, "artifact_ids")
+    if isinstance(artifact_ids, str):
+        return artifact_ids
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            if not _room(conn, args["room_id"]):
-                return err("unknown room_id", room_id=args["room_id"])
-            cur = conn.execute(
-                """
-                insert into messages(room_id, round_id, phase, agent_id, role, content, artifact_ids_json, created_at)
-                values (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    args["room_id"],
-                    args.get("round_id"),
-                    args.get("phase"),
-                    args["agent_id"],
-                    args.get("role"),
-                    args["content"],
-                    canonical_json(artifact_ids),
-                    _now(),
-                ),
-            )
+    def apply(conn: sqlite3.Connection) -> str:
+        if not _room(conn, args["room_id"]):
+            return err("unknown room_id", room_id=args["room_id"])
+        cur = conn.execute(
+            """
+            insert into messages(room_id, round_id, phase, agent_id, role, content, artifact_ids_json, created_at)
+            values (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                args["room_id"],
+                args.get("round_id"),
+                args.get("phase"),
+                args["agent_id"],
+                args.get("role"),
+                args["content"],
+                canonical_json(artifact_ids),
+                _now(),
+            ),
+        )
         return ok({"room_id": args["room_id"], "message_id": cur.lastrowid})
 
-    return with_retry(run)
+    return _run_write(kwargs.get("conn"), apply)
 
 
 def idea_spark_message_read(args: dict, **kwargs) -> str:
@@ -365,12 +452,21 @@ def idea_spark_message_read(args: dict, **kwargs) -> str:
     order = str(args.get("order", "asc")).lower()
     if order not in {"asc", "desc"}:
         return err("order must be asc or desc", order=args.get("order"))
-    limit = min(int(args.get("limit", 100)), 200)
+    limit = _clamp_limit(args.get("limit"), 100)
+    if isinstance(limit, str):
+        return limit
     clauses = ["room_id = ?"]
     params: list[Any] = [args["room_id"]]
     if args.get("after_message_id") is not None:
+        raw_after = args.get("after_message_id")
+        if isinstance(raw_after, bool):
+            return err("after_message_id must be an integer")
+        try:
+            after_id = int(raw_after)
+        except (TypeError, ValueError):
+            return err("after_message_id must be an integer")
         clauses.append("message_id > ?")
-        params.append(int(args["after_message_id"]))
+        params.append(after_id)
     for field in ("round_id", "phase", "agent_id"):
         if args.get(field) is not None:
             clauses.append(f"{field} = ?")
@@ -443,7 +539,9 @@ def idea_spark_round_wait(args: dict, **kwargs) -> str:
         if not isinstance(args["expected_agents"], list):
             return err("expected_agents must be a list")
         expected_override = [str(agent) for agent in args["expected_agents"]]
-    timeout_s = float(args.get("timeout_s", 120))
+    timeout_s = _finite_float(args.get("timeout_s"), 120.0, "timeout_s", minimum=0.0)
+    if isinstance(timeout_s, str):
+        return timeout_s
     deadline = time.monotonic() + timeout_s
     store = _store()
 
@@ -460,7 +558,7 @@ def idea_spark_round_wait(args: dict, **kwargs) -> str:
         return status, arrived, missing_agents
 
     while True:
-        state = snapshot()
+        state = with_retry(snapshot)
         if isinstance(state, str):
             return state
         status, arrived, missing_agents = state
@@ -485,23 +583,23 @@ def _all_messages(conn: sqlite3.Connection, room_id: str) -> list[dict[str, Any]
 
 
 def _all_artifacts(conn: sqlite3.Connection, room_id: str) -> list[dict[str, Any]]:
-    rows = conn.execute("select * from artifacts where room_id = ? order by created_at, artifact_id", (room_id,)).fetchall()
+    rows = conn.execute("select * from artifacts where room_id = ? order by rowid", (room_id,)).fetchall()
     return [_artifact_dict(conn, row, 0) for row in rows]
 
 
 def _all_gates(conn: sqlite3.Connection, room_id: str) -> list[dict[str, Any]]:
-    rows = conn.execute("select * from gates where room_id = ? order by created_at, gate_id", (room_id,)).fetchall()
+    rows = conn.execute("select * from gates where room_id = ? order by rowid", (room_id,)).fetchall()
     return [_gate_dict(row) for row in rows]
 
 
 def _all_open_needs(conn: sqlite3.Connection, room_id: str) -> list[dict[str, Any]]:
-    rows = conn.execute("select * from open_needs where room_id = ? order by pressure_score desc, created_at", (room_id,)).fetchall()
+    rows = conn.execute("select * from open_needs where room_id = ? order by pressure_score desc, rowid", (room_id,)).fetchall()
     return [_need_dict(row) for row in rows]
 
 
 def _need_dict(row: sqlite3.Row) -> dict[str, Any]:
     need = dict(row)
-    need["metadata"] = _loads(need.pop("metadata_json"), {})
+    need["metadata"] = _loads_dict(need.pop("metadata_json"))
     return need
 
 
@@ -573,7 +671,7 @@ def _link_dict(row: sqlite3.Row) -> dict:
 def _artifact_dict(conn: sqlite3.Connection, row: sqlite3.Row, relation_depth: int) -> dict:
     item = dict(row)
     item["content"] = _loads(item.pop("content_json"), {})
-    item["metadata"] = _loads(item.pop("metadata_json"), {})
+    item["metadata"] = _loads_dict(item.pop("metadata_json"))
     if relation_depth >= 1:
         inbound = conn.execute(
             """
@@ -693,58 +791,60 @@ def idea_spark_artifact_create(args: dict, **kwargs) -> str:
         return err("invalid artifact status", status=status)
     if not isinstance(args["content"], dict):
         return err("content must be an object")
+    metadata = _dict_field(args, "metadata")
+    if isinstance(metadata, str):
+        return metadata
     parent_links = args.get("parent_links") or []
     if not isinstance(parent_links, list):
         return err("parent_links must be a list")
     for link in parent_links:
+        if not isinstance(link, dict):
+            return err("parent_links items must be objects")
         if link.get("relation") not in RELATIONS:
             return err("invalid relation", relation=link.get("relation"))
-        if not link.get("source_artifact_id"):
+        if not isinstance(link.get("source_artifact_id"), str) or not link["source_artifact_id"].strip():
             return err("parent link missing source_artifact_id")
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if not _room(conn, args["room_id"]):
-                return err("unknown room_id", room_id=args["room_id"])
-            for link in parent_links:
-                if not _artifact_in_room(conn, args["room_id"], link["source_artifact_id"]):
-                    return err("unknown parent artifact", artifact_id=link["source_artifact_id"])
-            artifact_id, deduplicated = _insert_artifact(
-                conn,
-                room_id=args["room_id"],
-                artifact_type=args["artifact_type"],
-                producer_agent=args["producer_agent"],
-                title=args.get("title"),
-                content=args["content"],
-                status=status,
-                metadata=args.get("metadata") or {},
-                artifact_id=provided_id,
-                file_path=file_path,
+    def apply(conn: sqlite3.Connection) -> str:
+        if not _room(conn, args["room_id"]):
+            return err("unknown room_id", room_id=args["room_id"])
+        for link in parent_links:
+            if not _artifact_in_room(conn, args["room_id"], link["source_artifact_id"]):
+                return err("unknown parent artifact", artifact_id=link["source_artifact_id"])
+        artifact_id, deduplicated = _insert_artifact(
+            conn,
+            room_id=args["room_id"],
+            artifact_type=args["artifact_type"],
+            producer_agent=args["producer_agent"],
+            title=args.get("title"),
+            content=args["content"],
+            status=status,
+            metadata=metadata,
+            artifact_id=provided_id,
+            file_path=file_path,
+        )
+        if file_path:
+            now = _now()
+            conn.execute(
+                """insert into participants(room_id, agent_id, role, status, joined_at, last_seen_at)
+                values (?, ?, ?, 'joined', ?, ?) on conflict(room_id, agent_id)
+                do update set last_seen_at = excluded.last_seen_at""",
+                (args["room_id"], args["producer_agent"], metadata.get("role"), now, now),
             )
-            if file_path:
-                now = _now()
-                conn.execute(
-                    """insert into participants(room_id, agent_id, role, status, joined_at, last_seen_at)
-                    values (?, ?, ?, 'joined', ?, ?) on conflict(room_id, agent_id)
-                    do update set last_seen_at = excluded.last_seen_at""",
-                    (args["room_id"], args["producer_agent"], (args.get("metadata") or {}).get("role"), now, now),
+        if not deduplicated:
+            for link in parent_links:
+                _insert_link(
+                    conn,
+                    room_id=args["room_id"],
+                    source_artifact_id=link["source_artifact_id"],
+                    relation=link["relation"],
+                    target_artifact_id=artifact_id,
+                    created_by=args["producer_agent"],
                 )
-            if not deduplicated:
-                for link in parent_links:
-                    _insert_link(
-                        conn,
-                        room_id=args["room_id"],
-                        source_artifact_id=link["source_artifact_id"],
-                        relation=link["relation"],
-                        target_artifact_id=artifact_id,
-                        created_by=args["producer_agent"],
-                    )
-            saved_status = conn.execute("select status from artifacts where artifact_id = ?", (artifact_id,)).fetchone()[0]
+        saved_status = conn.execute("select status from artifacts where artifact_id = ?", (artifact_id,)).fetchone()[0]
         return ok({"artifact_id": artifact_id, "file_path": file_path, "status": saved_status, "deduplicated": deduplicated})
 
-    return with_retry(run)
+    return _run_write(kwargs.get("conn"), apply)
 
 
 def idea_spark_artifact_read(args: dict, **kwargs) -> str:
@@ -761,11 +861,21 @@ def idea_spark_artifact_read(args: dict, **kwargs) -> str:
     order = str(args.get("order", "asc")).lower()
     if order not in {"asc", "desc"}:
         return err("order must be asc or desc", order=args.get("order"))
-    limit = min(int(args.get("limit", 200)), 200)
-    relation_depth = int(args.get("relation_depth", 0))
+    limit = _clamp_limit(args.get("limit"), 200)
+    if isinstance(limit, str):
+        return limit
+    raw_depth = args.get("relation_depth", 0)
+    if isinstance(raw_depth, bool):
+        return err("relation_depth must be an integer")
+    try:
+        relation_depth = int(raw_depth)
+    except (TypeError, ValueError):
+        return err("relation_depth must be an integer")
     clauses = ["room_id = ?"]
     params: list[Any] = [args["room_id"]]
-    artifact_ids = args.get("artifact_ids") or []
+    artifact_ids = _str_list_field(args, "artifact_ids")
+    if isinstance(artifact_ids, str):
+        return artifact_ids
     if artifact_ids:
         placeholders = ",".join("?" for _ in artifact_ids)
         clauses.append(f"artifact_id in ({placeholders})")
@@ -789,7 +899,7 @@ def idea_spark_artifact_read(args: dict, **kwargs) -> str:
             if not _room(conn, args["room_id"]):
                 return err("unknown room_id", room_id=args["room_id"])
             rows = conn.execute(
-                f"select * from artifacts where {' and '.join(clauses)} order by {sort_column} {order}, artifact_id {order} limit ?",
+                f"select * from artifacts where {' and '.join(clauses)} order by {sort_column} {order}, rowid {order} limit ?",
                 params,
             ).fetchall()
             artifacts = [_artifact_dict(conn, row, relation_depth) for row in rows]
@@ -812,26 +922,24 @@ def idea_spark_artifact_link(args: dict, **kwargs) -> str:
     if args["relation"] not in RELATIONS:
         return err("invalid relation", relation=args["relation"])
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            if not _room(conn, args["room_id"]):
-                return err("unknown room_id", room_id=args["room_id"])
-            if not _artifact_in_room(conn, args["room_id"], args["source_artifact_id"]):
-                return err("unknown source_artifact_id", artifact_id=args["source_artifact_id"])
-            if not _artifact_in_room(conn, args["room_id"], args["target_artifact_id"]):
-                return err("unknown target_artifact_id", artifact_id=args["target_artifact_id"])
-            link_id = _insert_link(
-                conn,
-                room_id=args["room_id"],
-                source_artifact_id=args["source_artifact_id"],
-                relation=args["relation"],
-                target_artifact_id=args["target_artifact_id"],
-                created_by=args.get("created_by"),
-            )
+    def apply(conn: sqlite3.Connection) -> str:
+        if not _room(conn, args["room_id"]):
+            return err("unknown room_id", room_id=args["room_id"])
+        if not _artifact_in_room(conn, args["room_id"], args["source_artifact_id"]):
+            return err("unknown source_artifact_id", artifact_id=args["source_artifact_id"])
+        if not _artifact_in_room(conn, args["room_id"], args["target_artifact_id"]):
+            return err("unknown target_artifact_id", artifact_id=args["target_artifact_id"])
+        link_id = _insert_link(
+            conn,
+            room_id=args["room_id"],
+            source_artifact_id=args["source_artifact_id"],
+            relation=args["relation"],
+            target_artifact_id=args["target_artifact_id"],
+            created_by=args.get("created_by"),
+        )
         return ok({"room_id": args["room_id"], "link_id": link_id})
 
-    return with_retry(run)
+    return _run_write(kwargs.get("conn"), apply)
 
 
 def idea_spark_artifact_status_update(args: dict, **kwargs) -> str:
@@ -841,18 +949,16 @@ def idea_spark_artifact_status_update(args: dict, **kwargs) -> str:
     if args["status"] not in ARTIFACT_STATUSES:
         return err("invalid artifact status", status=args["status"])
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            if not _artifact_in_room(conn, args["room_id"], args["artifact_id"]):
-                return err("unknown artifact_id", artifact_id=args["artifact_id"])
-            conn.execute(
-                "update artifacts set status = ?, updated_at = ? where artifact_id = ?",
-                (args["status"], _now(), args["artifact_id"]),
-            )
+    def apply(conn: sqlite3.Connection) -> str:
+        if not _artifact_in_room(conn, args["room_id"], args["artifact_id"]):
+            return err("unknown artifact_id", artifact_id=args["artifact_id"])
+        conn.execute(
+            "update artifacts set status = ?, updated_at = ? where artifact_id = ?",
+            (args["status"], _now(), args["artifact_id"]),
+        )
         return ok({"artifact_id": args["artifact_id"], "status": args["status"]})
 
-    return with_retry(run)
+    return _run_write(kwargs.get("conn"), apply)
 
 
 def _gate_link_relation(decision: str) -> str:
@@ -868,15 +974,73 @@ def idea_spark_gate_record(args: dict, **kwargs) -> str:
         return err(f"missing required field: {missing}")
     if args["decision"] not in GATE_DECISIONS:
         return err("invalid gate decision", decision=args["decision"])
-    input_artifact_ids = args.get("input_artifact_ids") or []
+    input_artifact_ids = _str_list_field(args, "input_artifact_ids")
+    if isinstance(input_artifact_ids, str):
+        return input_artifact_ids
+    score = _dict_field(args, "score")
+    if isinstance(score, str):
+        return score
+    metadata = _dict_field(args, "metadata")
+    if isinstance(metadata, str):
+        return metadata
     status_updates = args.get("status_updates") or []
+    if not isinstance(status_updates, list):
+        return err("status_updates must be a list")
     for update in status_updates:
+        if not isinstance(update, dict):
+            return err("status_updates items must be objects")
         if update.get("status") not in ARTIFACT_STATUSES:
             return err("invalid artifact status", status=update.get("status"))
-        if not update.get("artifact_id"):
+        if not isinstance(update.get("artifact_id"), str) or not update["artifact_id"].strip():
             return err("status update missing artifact_id")
 
-    def run() -> str:
+    def apply(conn: sqlite3.Connection) -> str:
+        room = _room(conn, args["room_id"])
+        if not room:
+            return err("unknown room_id", room_id=args["room_id"])
+        mode = workflow_mode(_loads_dict(room["metadata_json"]))
+        if args.get("close_room") and mode != OPEN_DISCUSSION:
+            return err(f"{mode} finishes through workflow checkpoint; record this gate with close_room=false")
+        if room["status"] in TERMINAL_STATUSES:
+            if args.get("close_room") and room["status"] == "gated":
+                latest = _latest_gate(conn, args["room_id"])
+                same_gate = (
+                    latest is not None
+                    and latest["gate_type"] == args["gate_type"]
+                    and latest["decision"] == args["decision"]
+                    and latest["rationale"] == args["rationale"]
+                    and latest["input_artifact_ids"] == input_artifact_ids
+                    and latest["score"] == score
+                    and latest["metadata"] == metadata
+                    and all(
+                        (art := _artifact_in_room(conn, args["room_id"], u["artifact_id"])) is not None
+                        and art["status"] == u["status"]
+                        for u in status_updates
+                    )
+                )
+                if same_gate:
+                    gate_art = conn.execute(
+                        "select artifact_id from artifacts where room_id = ? and artifact_type = 'GateDecision' order by rowid desc limit 1",
+                        (args["room_id"],),
+                    ).fetchone()
+                    return ok(
+                        {
+                            "gate_id": latest["gate_id"],
+                            "gate_artifact_id": gate_art["artifact_id"] if gate_art else None,
+                            "decision": latest["decision"],
+                            "room_status": "gated",
+                            "idempotent": True,
+                        }
+                    )
+                return err("room already finished with a different gate; create a new room", room_id=args["room_id"])
+            return err("room is already closed; create a new room", room_id=args["room_id"], room_status=room["status"])
+
+        bad_ref = _validate_artifact_refs(conn, args["room_id"], input_artifact_ids)
+        if bad_ref:
+            return err("unknown input artifact", artifact_id=bad_ref)
+        bad_update = _validate_artifact_refs(conn, args["room_id"], [u["artifact_id"] for u in status_updates])
+        if bad_update:
+            return err("unknown status update artifact", artifact_id=bad_update)
         gate_id = _new_id("gate")
         gate_artifact_id = _new_id("artifact")
         gate_content = {
@@ -884,71 +1048,55 @@ def idea_spark_gate_record(args: dict, **kwargs) -> str:
             "gate_type": args["gate_type"],
             "input_artifact_ids": input_artifact_ids,
             "decision": args["decision"],
-            "score": args.get("score") or {},
+            "score": score,
             "rationale": args["rationale"],
-            "metadata": args.get("metadata") or {},
+            "metadata": metadata,
         }
-        room_status = "gated" if args.get("close_room") else None
-        store = _store()
-        with store.connect() as conn:
-            room = _room(conn, args["room_id"])
-            if not room:
-                return err("unknown room_id", room_id=args["room_id"])
-            mode = workflow_mode(_loads(room["metadata_json"], {}))
-            if args.get("close_room") and mode != OPEN_DISCUSSION:
-                return err(f"{mode} finishes through workflow checkpoint; record this gate with close_room=false")
-            if room_status is None:
-                room_status = room["status"]
-            bad_ref = _validate_artifact_refs(conn, args["room_id"], input_artifact_ids)
-            if bad_ref:
-                return err("unknown input artifact", artifact_id=bad_ref)
-            bad_update = _validate_artifact_refs(conn, args["room_id"], [u["artifact_id"] for u in status_updates])
-            if bad_update:
-                return err("unknown status update artifact", artifact_id=bad_update)
+        room_status = "gated" if args.get("close_room") else room["status"]
+        conn.execute(
+            """
+            insert into gates(gate_id, room_id, gate_type, input_artifact_ids_json, decision, score_json, rationale, created_by, created_at, metadata_json)
+            values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                gate_id,
+                args["room_id"],
+                args["gate_type"],
+                canonical_json(input_artifact_ids),
+                args["decision"],
+                canonical_json(score),
+                args["rationale"],
+                args.get("created_by"),
+                _now(),
+                canonical_json(metadata),
+            ),
+        )
+        _insert_artifact(
+            conn,
+            room_id=args["room_id"],
+            artifact_type="GateDecision",
+            producer_agent=args.get("created_by") or "gatekeeper",
+            title=f"{args['gate_type']} gate: {args['decision']}",
+            content=gate_content,
+            status="accepted",
+            metadata={"gate_id": gate_id},
+            artifact_id=gate_artifact_id,
+        )
+        if args.get("close_room"):
+            conn.execute("update rooms set status = ? where room_id = ?", ("gated", args["room_id"]))
+        for update in status_updates:
             conn.execute(
-                """
-                insert into gates(gate_id, room_id, gate_type, input_artifact_ids_json, decision, score_json, rationale, created_by, created_at, metadata_json)
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    gate_id,
-                    args["room_id"],
-                    args["gate_type"],
-                    canonical_json(input_artifact_ids),
-                    args["decision"],
-                    canonical_json(args.get("score") or {}),
-                    args["rationale"],
-                    args.get("created_by"),
-                    _now(),
-                    canonical_json(args.get("metadata") or {}),
-                ),
+                "update artifacts set status = ?, updated_at = ? where artifact_id = ?",
+                (update["status"], _now(), update["artifact_id"]),
             )
-            _insert_artifact(
+            _insert_link(
                 conn,
                 room_id=args["room_id"],
-                artifact_type="GateDecision",
-                producer_agent=args.get("created_by") or "gatekeeper",
-                title=f"{args['gate_type']} gate: {args['decision']}",
-                content=gate_content,
-                status="accepted",
-                metadata={"gate_id": gate_id},
-                artifact_id=gate_artifact_id,
+                source_artifact_id=gate_artifact_id,
+                relation=_gate_link_relation(args["decision"]),
+                target_artifact_id=update["artifact_id"],
+                created_by=args.get("created_by"),
             )
-            if args.get("close_room"):
-                conn.execute("update rooms set status = ? where room_id = ?", ("gated", args["room_id"]))
-            for update in status_updates:
-                conn.execute(
-                    "update artifacts set status = ?, updated_at = ? where artifact_id = ?",
-                    (update["status"], _now(), update["artifact_id"]),
-                )
-                _insert_link(
-                    conn,
-                    room_id=args["room_id"],
-                    source_artifact_id=gate_artifact_id,
-                    relation=_gate_link_relation(args["decision"]),
-                    target_artifact_id=update["artifact_id"],
-                    created_by=args.get("created_by"),
-                )
         return ok(
             {
                 "gate_id": gate_id,
@@ -958,7 +1106,7 @@ def idea_spark_gate_record(args: dict, **kwargs) -> str:
             }
         )
 
-    return with_retry(run)
+    return _run_write(kwargs.get("conn"), apply)
 
 
 def idea_spark_need_create(args: dict, **kwargs) -> str:
@@ -970,41 +1118,42 @@ def idea_spark_need_create(args: dict, **kwargs) -> str:
         return err(f"missing required field: {missing}")
     if args["target_artifact_type"] not in ARTIFACT_TYPES:
         return err("invalid target_artifact_type", target_artifact_type=args["target_artifact_type"])
-    pressure_score = float(args["pressure_score"])
-    if pressure_score < 0.0 or pressure_score > 1.0:
-        return err("pressure_score out of range", pressure_score=pressure_score)
+    pressure_score = _finite_float(args.get("pressure_score"), 0.5, "pressure_score", minimum=0.0, maximum=1.0)
+    if isinstance(pressure_score, str):
+        return pressure_score
+    metadata = _dict_field(args, "metadata")
+    if isinstance(metadata, str):
+        return metadata
 
-    def run() -> str:
+    def apply(conn: sqlite3.Connection) -> str:
         need_id = _new_id("need")
         now = _now()
-        store = _store()
-        with store.connect() as conn:
-            if not _room(conn, args["room_id"]):
-                return err("unknown room_id", room_id=args["room_id"])
-            conn.execute(
-                """
-                insert into open_needs(
-                    need_id, room_id, target_artifact_type, query, rationale, pressure_score,
-                    status, claimed_by_agent, created_by, created_at, updated_at, metadata_json
-                ) values (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
-                """,
-                (
-                    need_id,
-                    args["room_id"],
-                    args["target_artifact_type"],
-                    args["query"],
-                    args["rationale"],
-                    pressure_score,
-                    args.get("claimed_by_agent"),
-                    args.get("created_by"),
-                    now,
-                    now,
-                    canonical_json(args.get("metadata") or {}),
-                ),
-            )
+        if not _room(conn, args["room_id"]):
+            return err("unknown room_id", room_id=args["room_id"])
+        conn.execute(
+            """
+            insert into open_needs(
+                need_id, room_id, target_artifact_type, query, rationale, pressure_score,
+                status, claimed_by_agent, created_by, created_at, updated_at, metadata_json
+            ) values (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
+            """,
+            (
+                need_id,
+                args["room_id"],
+                args["target_artifact_type"],
+                args["query"],
+                args["rationale"],
+                pressure_score,
+                args.get("claimed_by_agent"),
+                args.get("created_by"),
+                now,
+                now,
+                canonical_json(metadata),
+            ),
+        )
         return ok({"need_id": need_id, "status": "open", "pressure_score": pressure_score})
 
-    return with_retry(run)
+    return _run_write(kwargs.get("conn"), apply)
 
 
 def idea_spark_need_update(args: dict, **kwargs) -> str:
@@ -1013,55 +1162,56 @@ def idea_spark_need_update(args: dict, **kwargs) -> str:
         return err(f"missing required field: {missing}")
     if args["status"] not in NEED_STATUSES:
         return err("invalid need status", status=args["status"])
-    resolution_artifact_ids = args.get("resolution_artifact_ids") or []
-    if not isinstance(resolution_artifact_ids, list):
-        return err("resolution_artifact_ids must be a list")
+    resolution_artifact_ids = _str_list_field(args, "resolution_artifact_ids")
+    if isinstance(resolution_artifact_ids, str):
+        return resolution_artifact_ids
+    metadata_patch = _dict_field(args, "metadata")
+    if isinstance(metadata_patch, str):
+        return metadata_patch
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            if not _room(conn, args["room_id"]):
-                return err("unknown room_id", room_id=args["room_id"])
-            row = conn.execute(
-                "select * from open_needs where room_id = ? and need_id = ?",
-                (args["room_id"], args["need_id"]),
-            ).fetchone()
-            if not row:
-                return err("unknown need_id", need_id=args["need_id"])
-            bad_ref = _validate_artifact_refs(conn, args["room_id"], resolution_artifact_ids)
-            if bad_ref:
-                return err("unknown resolution artifact", artifact_id=bad_ref)
-            current = _need_dict(row)
-            metadata = {**current["metadata"], **(args.get("metadata") or {})}
-            if resolution_artifact_ids:
-                metadata["resolution_artifact_ids"] = resolution_artifact_ids
-            if "resolution_rationale" in args:
-                metadata["resolution_rationale"] = args["resolution_rationale"]
-            metadata["updated_by"] = args["updated_by"]
-            if args["status"] == "claimed":
-                claimed_by_agent = args.get("claimed_by_agent") or args["updated_by"]
-            elif args["status"] == "open" and "claimed_by_agent" not in args:
-                claimed_by_agent = None
-            else:
-                claimed_by_agent = args.get("claimed_by_agent", current.get("claimed_by_agent"))
-            conn.execute(
-                """
-                update open_needs
-                set status = ?, claimed_by_agent = ?, updated_at = ?, metadata_json = ?
-                where room_id = ? and need_id = ?
-                """,
-                (
-                    args["status"],
-                    claimed_by_agent,
-                    _now(),
-                    canonical_json(metadata),
-                    args["room_id"],
-                    args["need_id"],
-                ),
-            )
+    def apply(conn: sqlite3.Connection) -> str:
+        if not _room(conn, args["room_id"]):
+            return err("unknown room_id", room_id=args["room_id"])
+        row = conn.execute(
+            "select * from open_needs where room_id = ? and need_id = ?",
+            (args["room_id"], args["need_id"]),
+        ).fetchone()
+        if not row:
+            return err("unknown need_id", need_id=args["need_id"])
+        bad_ref = _validate_artifact_refs(conn, args["room_id"], resolution_artifact_ids)
+        if bad_ref:
+            return err("unknown resolution artifact", artifact_id=bad_ref)
+        current = _need_dict(row)
+        metadata = {**current["metadata"], **metadata_patch}
+        if resolution_artifact_ids:
+            metadata["resolution_artifact_ids"] = resolution_artifact_ids
+        if "resolution_rationale" in args:
+            metadata["resolution_rationale"] = args["resolution_rationale"]
+        metadata["updated_by"] = args["updated_by"]
+        if args["status"] == "claimed":
+            claimed_by_agent = args.get("claimed_by_agent") or args["updated_by"]
+        elif args["status"] == "open" and "claimed_by_agent" not in args:
+            claimed_by_agent = None
+        else:
+            claimed_by_agent = args.get("claimed_by_agent", current.get("claimed_by_agent"))
+        conn.execute(
+            """
+            update open_needs
+            set status = ?, claimed_by_agent = ?, updated_at = ?, metadata_json = ?
+            where room_id = ? and need_id = ?
+            """,
+            (
+                args["status"],
+                claimed_by_agent,
+                _now(),
+                canonical_json(metadata),
+                args["room_id"],
+                args["need_id"],
+            ),
+        )
         return ok({"room_id": args["room_id"], "need_id": args["need_id"], "status": args["status"]})
 
-    return with_retry(run)
+    return _run_write(kwargs.get("conn"), apply)
 
 
 _TOOL_DESCRIPTIONS = {

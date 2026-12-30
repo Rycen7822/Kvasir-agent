@@ -182,7 +182,7 @@ def test_cli_call_room_lifecycle_with_json_files(temp_idea_spark_db, tmp_path, c
 
 
 def test_pyproject_exposes_console_script():
-    text = Path("pyproject.toml").read_text(encoding="utf-8")
+    text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
 
     assert "[project.scripts]" in text
     assert 'idea-spark = "idea_spark.cli:main"' in text

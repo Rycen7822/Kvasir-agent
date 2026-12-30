@@ -78,12 +78,19 @@ def test_exploration_candidate_gate_cannot_close_workflow(temp_idea_spark_db):
 def test_room_create_returns_dashboard_room_url(temp_idea_spark_db):
     result = call(
         idea_spark_room_create,
-        {"room_id": "room with spaces", "title": "link room", "topic": "surface dashboard link", "created_by": "parent"},
+        {"room_id": "room_with.dots-1", "title": "link room", "topic": "surface dashboard link", "created_by": "parent"},
     )
 
     assert result["success"] is True
     assert result["dashboard_url"] == "http://127.0.0.1:8765/"
-    assert result["room_url"] == "http://127.0.0.1:8765/room/room%20with%20spaces"
+    assert result["room_url"] == "http://127.0.0.1:8765/room/room_with.dots-1"
+
+    for bad_id in ("room with spaces", "../escape", "/tmp/escape", ".", "..", "a/b", "a..b", ""):
+        rejected = call(
+            idea_spark_room_create,
+            {"room_id": bad_id, "title": "bad", "topic": "bad"},
+        )
+        assert rejected["success"] is False, bad_id
 
 
 def test_room_create_accepts_custom_dashboard_base_url(temp_idea_spark_db):

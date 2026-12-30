@@ -638,3 +638,333 @@ def test_deep_exploration_two_stage_handoff_and_honest_return_stop(tmp_path):
     assert stop_status["is_terminal"] is True
     assert stop_status["status"] == "stopped"
     assert stop_status["checkpoint"]["termination_reason"] == "audited_rejection"
+
+
+def test_wf_prints_structured_json_model_tiers_and_swap_consistency_edge_cases(tmp_path, capsys):
+    wf = _load_ideaspark_wf()
+
+    assert wf.resolve_model_tier({"model": "global-model"}, "innovator", "ideator") == "global-model"
+    assert wf.resolve_model_tier({"model_tiers": {"default": "tier-default"}}, "PriorArtBreaker", "reviewer") == "tier-default"
+    assert wf.resolve_model_tier({"model": "global-model"}, "planner", "reader") == "flash"
+    assert wf.resolve_model_tier({"model": "global-model"}, "gatekeeper", "auditor") == "pro"
+    assert wf.resolve_model_tier({}, "innovator") == "inherit"
+
+    anon_cards = [
+        {"anon_id": "Card-1", "artifact_id": "art_1"},
+        {"anon_id": "Card-2", "artifact_id": "art_2"},
+        {"anon_id": "Card-3", "artifact_id": "art_3"},
+    ]
+    empty_swap = wf.compute_swap_consistency(
+        {"pairwise_comparisons": [{"card_a": "Unknown-1", "card_b": "Card-1", "winner": "A"}]},
+        {"pairwise_comparisons": [{"card_a": "Card-2", "card_b": "Card-3", "winner": "A"}]},
+        anon_cards=anon_cards,
+    )
+    assert empty_swap["total_pairs"] == 0
+    assert empty_swap["consistency_ratio"] is None
+    assert "0/0 (N/A)" in empty_swap["markdown"]
+
+    multi_swap = wf.compute_swap_consistency(
+        {"pairwise_comparisons": [{"card_a": "card-1", "card_b": "Card-2", "winner": "A"}]},
+        {"pairwise_comparisons": [{"card_a": "Card-1", "card_b": "card-2", "winner": "A"}]},
+        {"pairwise_comparisons": [{"card_a": "CARD-1", "card_b": "CARD-2", "winner": "B"}]},
+        anon_cards=anon_cards,
+    )
+    assert multi_swap["total_pairs"] == 3
+    assert multi_swap["consistent_pairs"] == 1
+    assert len(multi_swap["flipped_pairs"]) == 2
+
+    wf_src = IDEASPARK_WF.read_text(encoding="utf-8")
+    assert "json.dumps(_result" in wf_src
+
+    async def _fake_run(*_a, **_kw):
+        return {"ok": True, "next_stage_args": {"stage": "stage1"}, "handoff_path": "/tmp/h.md"}
+
+    async def _exec_wf():
+        fake_root = tmp_path / "fake_kvasir"
+        fake_py = fake_root / "delphi" / "idea-spark" / "ideaspark_workflow.py"
+        fake_py.parent.mkdir(parents=True, exist_ok=True)
+        fake_py.write_text(
+            "async def run_ideaspark_workflow(*a, **kw):\n"
+            "    return {'ok': True, 'next_stage_args': {'stage': 'stage1'}, 'gaps': ['G1']}\n",
+            encoding="utf-8",
+        )
+        ns = {
+            "args": {"kvasir_root": str(fake_root)},
+            "agent": None,
+            "parallel": None,
+            "phase": None,
+            "log": None,
+            "CONVERSATION_ID": "c1",
+            "STEP_INDEX": 0,
+        }
+        code = compile(wf_src, str(IDEASPARK_WF), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        coro = eval(code, ns)
+        await coro
+
+    asyncio.run(_exec_wf())
+    captured = json.loads(capsys.readouterr().out)
+    assert captured == {"ok": True, "next_stage_args": {"stage": "stage1"}, "gaps": ["G1"]}
+
+    try:
+        asyncio.run(wf.run_ideaspark_workflow({"kvasir_root": str(ROOT), "project": str(tmp_path), "room_id": "../escape"}, agent=_fake_run))
+    except ValueError as exc:
+        assert "room_id" in str(exc)
+    else:
+        raise AssertionError("traversal room_id should fail")
+
+
+def test_open_discussion_failclosed_guards_resume_isolation_and_string_list_safety(tmp_path):
+    wf = _load_ideaspark_wf()
+    project = tmp_path / "od-guards"
+    opened = _open_room(project, "open_discussion", "Verify fail-closed gates and resume isolation", "req_od_guard")
+    seed = tmp_path / "seed.md"
+    seed.write_text("# Seed\nCore mechanism.\n", encoding="utf-8")
+
+    r1_prompts: list[str] = []
+
+    async def mock_first_pass(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        if role.startswith("r1 "):
+            r1_prompts.append(prompt)
+            return {"has_blocking_objection": True, "primary_origins": ["o1"], "summary": "block", "body": "# r1\nBlock."}
+        if role == "ObjectionValidator":
+            return {
+                "route_rejection_supported": True,
+                "feedback_candidates": [{"id": "F1", "text": "Fix core"}],
+                "unresolved_needs": "Not-a-list-string",
+                "summary": "val",
+                "body": "# val\n",
+            }
+        if role == "FeedbackAuditor":
+            return {
+                "issue_review_assessment": "partial_unknown",
+                "route_rejection_upheld": True,
+                "bundle_status": "unexpected_status",
+                "released_feedback_ids": ["F1"],
+                "unresolved_needs": "Also-a-string",
+                "summary": "aud",
+                "body": "# aud\n",
+            }
+        if role == "AuthorAdvocate":
+            return {"summary": "r2", "body": "# r2\n"}
+        if role.startswith("r3 "):
+            return {"unresolved_issues": "SingleStringNotList", "summary": "r3", "body": "# r3\n"}
+        if role == "Gatekeeper":
+            return {"decision": "rejected", "rationale": "Reject without upheld audit", "summary": "gk", "body": "# gk\n"}
+        raise AssertionError(role)
+
+    res1 = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened["workflow_args"], "python": sys.executable, "seed_idea_path": str(seed), "reviewers": ["PriorArtBreaker"], "auto_close_gate": False},
+            agent=mock_first_pass,
+            parallel=_mock_parallel,
+        )
+    )
+    assert len(res1["audit_blocked_artifact_ids"]) == 1
+    assert res1["coverage_complete"] is False
+    assert res1["raw_decision"] == "rejected"
+    assert res1["decision"] == "needs_more_evidence"
+    assert res1["gate_downgraded"] is True
+    st1 = _cli_call(project, {"project": str(project), "workflow": "idea_spark", "action": "status", "room_id": opened["room_id"]})
+    assert st1["counts"]["open_needs"] == 0
+
+    r1_prompts.clear()
+
+    async def mock_second_pass(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        if role.startswith("r1 "):
+            r1_prompts.append(prompt)
+            return {"has_blocking_objection": False, "primary_origins": ["o2"], "summary": "ok", "body": "# r1b\n"}
+        if role == "AuthorAdvocate":
+            return {"summary": "r2b", "body": "# r2b\n"}
+        if role.startswith("r3 "):
+            return {"coverage_complete": True, "summary": "r3b", "body": "# r3b\n"}
+        if role == "Gatekeeper":
+            return {"decision": "rejected", "rationale": "Unaudited reject + false coverage", "coverage_complete": False, "summary": "gkb", "body": "# gkb\n"}
+        raise AssertionError(role)
+
+    res2 = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened["workflow_args"], "python": sys.executable, "reviewers": ["PriorArtBreaker"], "auto_close_gate": True},
+            agent=mock_second_pass,
+            parallel=_mock_parallel,
+        )
+    )
+    assert res2["r1_5_ran"] is False
+    assert res2["decision"] == "needs_more_evidence"
+    assert res2["gate_downgraded"] is True
+    assert res2["coverage_complete"] is False
+    assert len(r1_prompts) == 1
+    prior_review_ids = [a["artifact_id"] for a in st1["artifacts"] if a["artifact_type"] in {"MetaReview", "Rebuttal", "FeedbackAudit", "ObjectionValidation"}]
+    assert prior_review_ids
+    for aid in prior_review_ids:
+        assert aid not in r1_prompts[0]
+    st2 = _cli_call(project, {"project": str(project), "workflow": "idea_spark", "action": "status", "room_id": opened["room_id"]})
+    assert st2["checkpoint"]["coverage_complete"] is False
+    assert "Coverage complete: False" in Path(res2["handoff_path"]).read_text(encoding="utf-8")
+
+
+def test_deep_stage1_audit_gates_id_failfast_and_breadth_polish_edge_cases(tmp_path):
+    wf = _load_ideaspark_wf()
+
+    proj_blocked = tmp_path / "deep-s1-blocked"
+    opened_blocked = _open_room(proj_blocked, "deep_exploration", "C1 audit blocked must halt before Stage 2", "req_s1_blk")
+    called_roles: list[str] = []
+
+    async def agent_c1_blocked(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        called_roles.append(role)
+        if role == "GapFinder":
+            return {"gaps": [{"gap_id": "G1", "title": "Gap"}], "summary": "gap", "body": "# Gap\n"}
+        if role == "Innovator":
+            return {"summary": "c1", "body": "# C1\nMath-free card. Hard case: fails baseline.\n"}
+        if role == "Reviewer":
+            return {"recommendation": "reject", "has_blocking_objection": True, "summary": "reject", "body": "# Rev\n"}
+        if role == "ObjectionValidator":
+            return {"route_rejection_supported": False, "feedback_candidates": [], "summary": "val", "body": "# Val\n"}
+        if role == "FeedbackAuditor":
+            return {"issue_review_assessment": "disputed", "route_rejection_upheld": False, "bundle_status": "audit_blocked", "released_feedback_ids": [], "summary": "blk", "body": "# Aud\n"}
+        raise AssertionError(f"Should not run {role}")
+
+    res_blk = asyncio.run(wf.run_ideaspark_workflow({**opened_blocked["workflow_args"], "python": sys.executable, "stage": "full"}, agent=agent_c1_blocked))
+    assert res_blk["status"] == "stopped"
+    assert res_blk["stage1_decision"] == "audit_blocked"
+    assert res_blk["termination_reason"] == "execution_incomplete"
+    assert "ProposalWriter" not in called_roles
+
+    proj_upheld = tmp_path / "deep-s1-upheld"
+    opened_upheld = _open_room(proj_upheld, "deep_exploration", "C1 survive+blocking honors route_rejection_upheld", "req_s1_uph")
+
+    async def agent_c1_upheld(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        if role == "Innovator":
+            return {"summary": "c1", "body": "# C1\nConcise card. Hard case: fails baseline.\n"}
+        if role == "Reviewer":
+            return {"recommendation": "survive", "has_blocking_objection": True, "summary": "blocking", "body": "# Rev\n"}
+        if role == "ObjectionValidator":
+            return {"route_rejection_supported": True, "feedback_candidates": [], "summary": "val", "body": "# Val\n"}
+        if role == "FeedbackAuditor":
+            return {"issue_review_assessment": "upheld", "route_rejection_upheld": True, "bundle_status": "released", "released_feedback_ids": [], "summary": "upheld", "body": "# Aud\n"}
+        raise AssertionError(role)
+
+    res_uph = asyncio.run(wf.run_ideaspark_workflow({**opened_upheld["workflow_args"], "python": sys.executable, "stage": "stage1"}, agent=agent_c1_upheld))
+    assert res_uph["stage1_decision"] == "reject"
+    assert res_uph["termination_reason"] == "audited_rejection"
+
+    proj_c2 = tmp_path / "deep-s1-c2"
+    opened_c2 = _open_room(proj_c2, "deep_exploration", "C2 reject must audit and halt instead of lock", "req_s1_c2")
+    c2_roles: list[str] = []
+
+    async def agent_c2_reject(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        c2_roles.append(role)
+        if role == "Innovator":
+            return {"summary": "card", "body": "# Card\nConcise card. Hard case: fails baseline.\n"}
+        if role == "Reviewer":
+            if "C2" in prompt:
+                return {"recommendation": "reject", "has_blocking_objection": True, "summary": "c2 reject", "body": "# C2 Rev\n"}
+            return {"recommendation": "revise", "has_blocking_objection": False, "summary": "c1 revise", "body": "# C1 Rev\n"}
+        if role == "ObjectionValidator":
+            return {"route_rejection_supported": False, "feedback_candidates": [{"id": "D2", "text": "Still broken"}], "summary": "val", "body": "# Val\n"}
+        if role == "FeedbackAuditor":
+            return {"issue_review_assessment": "upheld", "route_rejection_upheld": False, "bundle_status": "released", "released_feedback_ids": ["D2"], "summary": "aud", "body": "# Aud\n"}
+        raise AssertionError(role)
+
+    res_c2 = asyncio.run(wf.run_ideaspark_workflow({**opened_c2["workflow_args"], "python": sys.executable, "stage": "stage1"}, agent=agent_c2_reject))
+    assert "ObjectionValidator" in c2_roles and "FeedbackAuditor" in c2_roles
+    assert res_c2["stage1_decision"] == "inconclusive"
+    assert res_c2["termination_reason"] == "review_inconclusive"
+
+    st_c2 = _cli_call(proj_c2, {"project": str(proj_c2), "workflow": "idea_spark", "action": "status", "room_id": opened_c2["room_id"]})
+    review_art_id = next(a["artifact_id"] for a in st_c2["artifacts"] if a["artifact_type"] == "MetaReview")
+    called_failfast = False
+
+    async def failfast_agent(**_kw):
+        nonlocal called_failfast
+        called_failfast = True
+        return {}
+
+    for bad_args in (
+        {"stage": "stage1", "selected_gap_artifact_id": "nonexistent_gap"},
+        {"stage": "stage1", "selected_gap_artifact_id": review_art_id},
+        {"stage": "stage2", "locked_ideacard_artifact_id": "nonexistent_card"},
+        {"stage": "stage2", "locked_ideacard_artifact_id": review_art_id},
+    ):
+        try:
+            asyncio.run(wf.run_ideaspark_workflow({**opened_c2["workflow_args"], "python": sys.executable, **bad_args}, agent=failfast_agent))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for {bad_args}")
+    assert called_failfast is False
+
+    override_card = tmp_path / "override_locked.md"
+    override_card.write_text("# Override Locked Card\nUNIQUE_OVERRIDE_MARKER_XYZ\n", encoding="utf-8")
+    seen_prop_inputs: list[str] = []
+
+    async def stage2_override_agent(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        if role == "ProposalWriter":
+            seen_prop_inputs.append(prompt)
+            return {"summary": "prop", "body": "# Prop\n"}
+        if role == "ProposalAuditor":
+            return {"recommended_action": "ready_for_human", "coverage_complete": True, "audit_blocked": False, "summary": "ok", "body": "# Aud\n"}
+        raise AssertionError(role)
+
+    res_ovr = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened_c2["workflow_args"], "python": sys.executable, "stage": "stage2", "locked_ideacard_path": str(override_card)},
+            agent=stage2_override_agent,
+        )
+    )
+    assert res_ovr["status"] == "completed"
+    st_ovr = _cli_call(proj_c2, {"project": str(proj_c2), "workflow": "idea_spark", "action": "status", "room_id": opened_c2["room_id"]})
+    ovr_card = next(a for a in st_ovr["artifacts"] if a["artifact_id"] == st_ovr["checkpoint"]["active_candidate_artifact_id"])
+    assert "UNIQUE_OVERRIDE_MARKER_XYZ" in Path(ovr_card["file_path"]).read_text(encoding="utf-8")
+
+    proj_br = tmp_path / "breadth-polish-edge"
+    opened_br = _open_room(proj_br, "breadth_exploration", "Lowercase polish ID and non-dict skip", "req_br_edge")
+    polished_called = 0
+
+    async def agent_breadth_edge(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        nonlocal polished_called
+        if role.startswith("Ideator "):
+            return {"summary": "idea", "body": "# Idea\nConcise math-free idea. Hard case: fails baseline.\n"}
+        if role.startswith("BreadthReviewer "):
+            return {
+                "card_evaluations": [{"card_id": "Card-1", "provisional_tier": "Tier 1"}, {"card_id": "Card-2", "provisional_tier": "Tier 2"}, {"card_id": "Card-3", "provisional_tier": "Tier 3"}],
+                "pairwise_comparisons": [{"card_a": "card-1", "card_b": "Card-2", "winner": "A"}],
+                "summary": "rev",
+                "body": "# Rev\n",
+            }
+        if role == "BreadthAdjudicator":
+            return {
+                "tier1_card_ids": ["card-1"],
+                "tier2_card_ids": ["card-2"],
+                "tier3_card_ids": ["card-3"],
+                "polish_targets": ["bad-non-dict-item", {"card_id": "card-1", "target_dimension": "parsimony", "prune_instruction": "PRUNE"}],
+                "rationale": "r",
+            }
+        if role.startswith("Subtractive Polish"):
+            polished_called += 1
+            return {"summary": "polished", "body": "# Polished\nTrimmed.\n"}
+        if role == "PortfolioWriter":
+            return {"summary": "port", "body": "# Portfolio\n"}
+        raise AssertionError(role)
+
+    res_br = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {
+                **opened_br["workflow_args"],
+                "python": sys.executable,
+                "seeds": [
+                    {"id": "s1", "track": "A", "direction": "d1", "op_type": "replace"},
+                    {"id": "s2", "track": "B", "direction": "d2", "op_type": "decouple"},
+                    {"id": "s3", "track": "A", "direction": "d3", "op_type": "diagnostic"},
+                ],
+                "max_polish_cards": 1,
+                "reviewer_count": 3,
+            },
+            agent=agent_breadth_edge,
+            parallel=_mock_parallel,
+        )
+    )
+    assert res_br["status"] == "completed"
+    assert polished_called == 1
+    assert len(res_br["polished_artifact_ids"]) == 1
+    assert res_br["swap_consistency"]["total_pairs"] == 3
+    assert res_br["swap_consistency"]["consistent_pairs"] == 3

@@ -1,10 +1,11 @@
 import json
 import os
+import re
 import sqlite3
 import time
 from importlib import resources
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Any, Callable, TypeVar
 
 try:
     from .config import state_home
@@ -15,6 +16,23 @@ T = TypeVar("T")
 
 
 MIGRATIONS = [("0001_init", "0001_init.sql"), ("0002_file_artifacts", "0002_file_artifacts.sql")]
+ROOM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_room_id(room_id: Any) -> str:
+    if not isinstance(room_id, str) or not ROOM_ID_RE.fullmatch(room_id) or ".." in room_id:
+        raise ValueError("room_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..'")
+    return room_id
+
+
+def delivery_file_path(db_path: Path, artifact_id: str, file_path: str | Path) -> Path:
+    if not isinstance(artifact_id, str) or not ROOM_ID_RE.fullmatch(artifact_id) or ".." in artifact_id:
+        raise ValueError("invalid artifact_id")
+    expected_dir = (db_path.resolve().parent / "deliveries" / artifact_id).resolve()
+    resolved = Path(file_path).expanduser().resolve(strict=True)
+    if not resolved.is_file() or not resolved.is_relative_to(expected_dir):
+        raise ValueError("artifact file must stay within its delivery directory")
+    return resolved
 
 
 def default_db_path() -> Path:
@@ -54,6 +72,16 @@ class IdeaSparkStore:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
         conn.execute("PRAGMA journal_mode = WAL")
+        return conn
+
+    def connect_readonly(self) -> sqlite3.Connection:
+        resolved = self.db_path.resolve()
+        if not resolved.exists():
+            raise FileNotFoundError(resolved)
+        conn = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 30000")
         return conn
 
     def initialize(self) -> None:

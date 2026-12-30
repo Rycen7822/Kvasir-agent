@@ -10,9 +10,9 @@ import uuid
 from delphi.api import check_fields, next_call, templates, text, worker_delivery, write_json
 from .file_delivery import canonicalize_source, collect_files, prepare_file, room_covered_sources, source_fingerprint
 from .schemas import ARTIFACT_TYPES
-from .store import IdeaSparkStore
+from .store import IdeaSparkStore, validate_room_id, with_retry
 from . import tools
-from .workflow import BREADTH_EXPLORATION, DEEP_EXPLORATION, MODE_REFERENCES, OPEN_DISCUSSION, WORKFLOW_MODES, save_checkpoint, workflow_mode
+from .workflow import BREADTH_EXPLORATION, DEEP_EXPLORATION, MODE_REFERENCES, OPEN_DISCUSSION, TERMINAL_STATUSES, WORKFLOW_MODES, save_checkpoint, workflow_mode
 
 _REFERENCES = Path(__file__).parent / "resources/skills/idea-spark-usage/references"
 _ROLE_FILES = {
@@ -43,7 +43,15 @@ _NO_AUTO_COVERED_ROLES = frozenset({
     "feedbackauditor",
     "gatekeeper",
     "breadthreviewer",
+    "reviewer",
+    "priorartbreaker",
+    "feasibilitybreaker",
+    "skepticalac",
+    "experimentplanner",
+    "adjudicator",
+    "breadthadjudicator",
 })
+_REVIEW_PHASES = frozenset({"review", "re_review", "stage1_review", "stage1_rereview"})
 
 
 def _resolve_reference_links(content: str) -> str:
@@ -66,16 +74,37 @@ def _call(handler, payload: dict) -> dict:
     return result
 
 
+def _ro_connect() -> sqlite3.Connection:
+    try:
+        return IdeaSparkStore().connect_readonly()
+    except FileNotFoundError as exc:
+        raise ValueError("No Idea-Spark state; use action=open") from exc
+
+
+def _atomic_write_text(path: Path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(body, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _summarize_errors(items: list[dict], label: str) -> str:
+    errs = [str(x.get("error") or "failed") for x in items if not x.get("success")]
+    return "; ".join(errs)[:400] or f"{label} failed"
+
+
 def _room(room_id: str) -> dict:
-    db = IdeaSparkStore().db_path
-    if not db.exists():
-        raise ValueError("No Idea-Spark state; use action=open")
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute("select * from rooms where room_id=?", (room_id,)).fetchone()
-    if not row:
-        raise ValueError("unknown room_id")
-    return dict(row)
+    def run() -> dict:
+        with _ro_connect() as conn:
+            row = conn.execute("select * from rooms where room_id=?", (room_id,)).fetchone()
+        if not row:
+            raise ValueError("unknown room_id")
+        return dict(row)
+
+    return with_retry(run)
 
 
 def validate(args: dict, payload: dict) -> None:
@@ -122,7 +151,12 @@ def validate(args: dict, payload: dict) -> None:
 
 
 def _directory(room_id: str) -> Path:
-    return IdeaSparkStore().db_path.parent / "rooms" / room_id
+    validate_room_id(room_id)
+    rooms_root = (IdeaSparkStore().db_path.resolve().parent / "rooms").resolve()
+    target = (rooms_root / room_id).resolve()
+    if target.parent != rooms_root:
+        raise ValueError("invalid room_id directory")
+    return target
 
 
 def _contracts(room_id: str, mode: str) -> dict:
@@ -148,25 +182,31 @@ def _room_artifacts(room_id: str, conn: sqlite3.Connection | None = None) -> lis
     )
     if conn is not None:
         return [dict(x) for x in conn.execute(query, (room_id,))]
-    db = IdeaSparkStore().db_path
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as ro_conn:
-        ro_conn.row_factory = sqlite3.Row
-        return [dict(x) for x in ro_conn.execute(query, (room_id,))]
+
+    def run() -> list[dict]:
+        with _ro_connect() as ro_conn:
+            return [dict(x) for x in ro_conn.execute(query, (room_id,))]
+
+    return with_retry(run)
 
 
 def _status(args: dict) -> dict:
     room = _room(args["room_id"])
     metadata = json.loads(room["metadata_json"])
     mode = workflow_mode(metadata)
-    limit = args.get("limit", 20)
-    db = IdeaSparkStore().db_path
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
-        conn.row_factory = sqlite3.Row
-        artifacts = _room_artifacts(args["room_id"], conn=conn)
-        counts = {name: conn.execute(f"select count(*) from {name} where room_id=?", (args["room_id"],)).fetchone()[0]
-                  for name in ("artifacts", "messages", "gates", "open_needs")}
-        gate = conn.execute("select gate_id, gate_type, decision from gates where room_id=? order by rowid desc limit 1",
-                            (args["room_id"],)).fetchone()
+    limit = max(1, min(int(args.get("limit", 20)), 200))
+    db = IdeaSparkStore().db_path.resolve()
+
+    def read_state() -> tuple[list[dict], dict[str, int], dict | None]:
+        with _ro_connect() as conn:
+            artifacts = _room_artifacts(args["room_id"], conn=conn)
+            counts = {name: conn.execute(f"select count(*) from {name} where room_id=?", (args["room_id"],)).fetchone()[0]
+                      for name in ("artifacts", "messages", "gates", "open_needs")}
+            gate = conn.execute("select gate_id, gate_type, decision from gates where room_id=? order by rowid desc limit 1",
+                                (args["room_id"],)).fetchone()
+            return artifacts, counts, dict(gate) if gate else None
+
+    artifacts, counts, latest_gate = with_retry(read_state)
     index = _directory(args["room_id"]) / "artifact-index.json"
     write_json(index, artifacts)
     state = metadata.get("workflow_state", {})
@@ -183,8 +223,8 @@ def _status(args: dict) -> dict:
             "counts": counts, "artifacts": selected, "has_more": len(artifacts) > limit,
             "covered_sources": covered["items"], "covered_sources_count": covered["total"],
             "artifact_index_path": str(index), "database_path": str(db), "final_file_path": final,
-            "latest_gate": dict(gate) if gate else None,
-            "is_terminal": room["status"] in {"gated", "completed", "stopped"}}
+            "latest_gate": latest_gate,
+            "is_terminal": room["status"] in TERMINAL_STATUSES}
 
 
 def dispatch(args: dict, payload: dict, identities: dict) -> dict:
@@ -204,14 +244,16 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         policy_text = _resolve_reference_links(
             (_REFERENCES / "modes" / MODE_REFERENCES[args["mode"]]).read_text(encoding="utf-8")
         ).replace("`idea_spark_gate_record`", "`ka_delphi(action=finish)`")
-        policy.write_text(policy_text
-                          + "\n\n# Pi tool operations\nUse ka_delphi with workflow=idea_spark. "
-                          "Prepare complete files, launch/wait through native host tools, collect receipt_paths, "
-                          "then update parent checkpoints. Finish uses the supplied mode-specific input template. "
-                          "Open discussion's gate_record is performed by action=finish. "
-                          "Read the complete selected policy and referenced role instructions. "
-                          "Parent decisions and native completion are separate; finite budgets permit stopping.\n",
-                          encoding="utf-8")
+        _atomic_write_text(
+            policy,
+            policy_text
+            + "\n\n# Pi tool operations\nUse ka_delphi with workflow=idea_spark. "
+            "Prepare complete files, launch/wait through native host tools, collect receipt_paths, "
+            "then update parent checkpoints. Finish uses the supplied mode-specific input template. "
+            "Open discussion's gate_record is performed by action=finish. "
+            "Read the complete selected policy and referenced role instructions. "
+            "Parent decisions and native completion are separate; finite budgets permit stopping.\n",
+        )
         worker = {"agent_id": "ideator-1", "role": "Ideator"} if args["mode"] == BREADTH_EXPLORATION else {"agent_id": "reviewer-1"}
         return {"room_id": room_id, "mode": args["mode"], "status": "open", "supported_modes": list(WORKFLOW_MODES), "default_mode": OPEN_DISCUSSION,
                 "instruction_path": str(policy), "input_templates": paths,
@@ -242,7 +284,12 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         if mode == BREADTH_EXPLORATION and not role_template.startswith(_BREADTH_BOUNDARY):
             role_template = _BREADTH_BOUNDARY + "\n\n" + role_template
         instructions = role_template + "\n\n" + instructions
-        exclude_auto = role_key in _NO_AUTO_COVERED_ROLES or (mode == BREADTH_EXPLORATION and role_key == "reviewer")
+        exclude_auto = (
+            role_key in _NO_AUTO_COVERED_ROLES
+            or role_key.endswith(("reviewer", "auditor", "validator", "breaker"))
+            or payload.get("phase") in _REVIEW_PHASES
+            or payload.get("artifact_type") == "MetaReview"
+        )
         if "already_covered_sources" in payload:
             raw_covered = payload.get("already_covered_sources") or []
         elif payload.get("auto_covered_sources", True) and not exclude_auto:
@@ -281,14 +328,21 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         for name in args["receipt_paths"]:
             try:
                 receipt = json.loads(Path(name).read_text(encoding="utf-8"))
+                if not isinstance(receipt, dict):
+                    raise ValueError("unsupported delivery receipt")
                 if receipt.get("room_id") != args["room_id"]:
                     raise ValueError("receipt belongs to another room")
-                item = collect_files([name])["deliveries"][0]
-                results.append({**item, "file_path": receipt.get("file_path")})
+                results.append(collect_files([name])["deliveries"][0])
             except (OSError, ValueError, TypeError, AttributeError) as exc:
                 results.append({"receipt_path": name, "success": False, "error": str(exc)[:240]})
-        return {"ok": all(x.get("success") for x in results), "room_id": args["room_id"], "deliveries": results,
-                "next_call": next_call(args, "update", input_path=_contracts(args["room_id"], mode)["update"])}
+        ok_flag = all(x.get("success") for x in results)
+        return {
+            "ok": ok_flag,
+            **({} if ok_flag else {"error": _summarize_errors(results, "collect")}),
+            "room_id": args["room_id"],
+            "deliveries": results,
+            "next_call": next_call(args, "update", input_path=_contracts(args["room_id"], mode)["update"]),
+        }
     if action == "update":
         operations = {"messages": tools.idea_spark_message_post, "links": tools.idea_spark_artifact_link,
                       "needs": tools.idea_spark_need_create, "need_updates": tools.idea_spark_need_update,
@@ -299,33 +353,55 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
                 raise ValueError(f"{name} must be a list of objects")
             if any(x.get("room_id", args["room_id"]) != args["room_id"] for x in payload.get(name, [])):
                 raise ValueError("update cannot address a different room")
-        results = []
-        for name, handler in operations.items():
-            for item in payload.get(name, []):
-                results.append({"kind": name, **json.loads(handler({**item, "room_id": args["room_id"]}))})
-        if "checkpoint" in payload:
-            results.append({"kind": "checkpoint", **save_checkpoint(args["room_id"], payload["checkpoint"])})
-        return {"ok": all(x.get("success") for x in results), "room_id": args["room_id"], "updates": results,
-                "next_call": next_call(args, "status")}
+        if any(x.get("close_room") for x in payload.get("gates", [])):
+            raise ValueError("use action=finish to close a room")
+        if isinstance(payload.get("checkpoint"), dict) and payload["checkpoint"].get("status") in TERMINAL_STATUSES:
+            raise ValueError("use action=finish to close a room")
+
+        def run_update() -> dict:
+            store = IdeaSparkStore()
+            store.initialize()
+            with store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                results = []
+                for name, handler in operations.items():
+                    for item in payload.get(name, []):
+                        results.append({"kind": name, **json.loads(handler({**item, "room_id": args["room_id"]}, conn=conn))})
+                if "checkpoint" in payload:
+                    try:
+                        results.append({"kind": "checkpoint", **save_checkpoint(args["room_id"], payload["checkpoint"], conn=conn)})
+                    except ValueError as exc:
+                        results.append({"kind": "checkpoint", "success": False, "error": str(exc)})
+                ok_flag = all(x.get("success") for x in results)
+                if not ok_flag:
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "error": _summarize_errors(results, "update"),
+                        "room_id": args["room_id"],
+                        "updates": results,
+                        "next_call": next_call(args, "status"),
+                    }
+                return {
+                    "ok": True,
+                    "room_id": args["room_id"],
+                    "updates": results,
+                    "next_call": next_call(args, "status"),
+                }
+
+        return with_retry(run_update)
     if action == "finish":
         if mode == OPEN_DISCUSSION:
             check_fields(payload, {"gate_type", "decision", "rationale", "input_artifact_ids", "score", "status_updates",
                                    "created_by", "decided_by", "metadata"}, {"gate_type", "decision", "rationale"})
-            if _room(args["room_id"])["status"] == "gated":
-                with IdeaSparkStore().connect() as conn:
-                    gate = conn.execute("select * from gates where room_id=? order by rowid desc limit 1",
-                                        (args["room_id"],)).fetchone()
-                if not gate or any(payload[key] != gate[key] for key in ("gate_type", "decision", "rationale")):
-                    raise ValueError("room already finished with a different gate; create a new room")
-                result = {"success": True, "gate_id": gate["gate_id"], "room_status": "gated", "idempotent": True}
-            else:
-                result = _call(tools.idea_spark_gate_record, {**payload, "room_id": args["room_id"], "close_room": True})
+            result = _call(tools.idea_spark_gate_record, {**payload, "room_id": args["room_id"], "close_room": True})
         else:
             if payload.get("status") not in {"completed", "stopped"}:
                 raise ValueError("finish requires completed or stopped")
             result = save_checkpoint(args["room_id"], payload)
-        exported = _call(tools.idea_spark_room_export, {"room_id": args["room_id"]})
         path = _directory(args["room_id"]) / "handoff.md"
-        path.write_text(exported["markdown"], encoding="utf-8")
+        if not result.get("idempotent") or not path.exists():
+            exported = _call(tools.idea_spark_room_export, {"room_id": args["room_id"]})
+            _atomic_write_text(path, exported["markdown"])
         return {**result, "room_id": args["room_id"], "handoff_path": str(path), "next_call": next_call(args, "status")}
     raise ValueError("unsupported Idea-Spark action")
