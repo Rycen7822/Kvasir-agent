@@ -567,6 +567,63 @@ def test_claim_map_type_checks_and_ponder_contract_alignment(tmp_path):
         "checked": True, "ok": False, "issues": ["invalid_claim_map"],
     }
 
+    # Forged certified trust, pass-like labels, omitted run_id borrowing reports.json, and blocked inconclusive verdicts MUST fail.
+    write(pdir / "claim-map-forged.json", {
+        "schema_version": 1,
+        "run_id": "pf_run_1",
+        "claims": [
+            {"claim_id": "C_sup", "current_trust": "supported", "report_id": "pf_rep_1", "confirmed_verdict_ids": []},
+            {"claim_id": "C_emp", "current_trust": "empirical_confirmed", "confirmed_verdict_ids": []},
+            {"claim_id": "C_upper", "status": "PASSED", "report_id": "pf_rep_1"},
+            {"claim_id": "C_pass", "status": "pass", "report_id": "pf_rep_1"},
+            {"claim_id": "C_ver", "status": "verified", "report_id": "pf_rep_1"},
+            {"claim_id": "C_out", "outcome": "passed", "report_id": "pf_rep_1"},
+            {"claim_id": "C_ok", "verdict": "ok", "current_trust": "unverified"},
+            {"claim_id": "C_generic_none"},
+        ],
+        "verification": {"latest_final_verdict": {"verdict_id": "pf_v_1", "verdict": "inconclusive", "repair_kind": "none"}},
+    })
+    forged = service.verify_claim_map_file("ponder_run/claim-map-forged.json")
+    assert forged["ok"] is False
+    assert set(forged["issues"]) == {
+        f"{cid}:bare_passed_label_without_evidence"
+        for cid in ("C_sup", "C_emp", "C_upper", "C_pass", "C_ver", "C_out", "C_ok", "C_generic_none")
+    }
+
+    # Omitting top-level run_id cannot borrow a Ponder sibling reports.json whose rows have run_id set.
+    write(pdir / "claim-map-no-runid.json", {
+        "schema_version": 1,
+        "claims": [{"claim_id": "C_borrow", "current_trust": "unregistered_report_bound", "report_id": "pf_rep_1"}],
+    })
+    borrowed = service.verify_claim_map_file("ponder_run/claim-map-no-runid.json")
+    assert borrowed["ok"] is False and borrowed["issues"] == ["C_borrow:bare_passed_label_without_evidence"]
+
+    # Blocked inconclusive verdicts (repair_kind=research, needs_research_repair=True, needs_correction) cannot certify claims.
+    for name, verif in [
+        ("repair_research", {"latest_final_verdict": {"verdict_id": "v1", "verdict": "inconclusive", "repair_kind": "research"}}),
+        ("needs_repair", {"latest_final_verdict": {"verdict_id": "v1", "verdict": "inconclusive", "repair_kind": "none"}, "needs_research_repair": True}),
+        ("needs_corr", {
+            "latest_final_verdict": {"verdict_id": "v1", "verdict": "inconclusive", "repair_kind": "none"},
+            "latest_confirmation": {"confirmation_status": "needs_correction"},
+        }),
+    ]:
+        write(pdir / f"claim-map-{name}.json", {
+            "schema_version": 1,
+            "run_id": "pf_run_1",
+            "claims": [{"claim_id": "U1", "current_trust": "unverified", "confirmed_verdict_ids": []}],
+            "verification": verif,
+        })
+        blocked_inc = service.verify_claim_map_file(f"ponder_run/claim-map-{name}.json")
+        assert blocked_inc["ok"] is False and blocked_inc["issues"] == ["U1:bare_passed_label_without_evidence"], (name, blocked_inc)
+
+    # Top-level pass-like labels block 0-claim partial claim maps.
+    for label_field, label_val in (("status", "PASSED"), ("status", "verified"), ("outcome", "ok")):
+        write(pdir / f"empty-pass-{label_field}-{label_val}.json", {
+            "schema_version": 1, label_field: label_val, "partial": True, "claims": [],
+        })
+        res_ep = service.verify_claim_map_file(f"ponder_run/empty-pass-{label_field}-{label_val}.json")
+        assert res_ep == {"checked": True, "ok": False, "issues": ["invalid_claim_map"]}
+
 
 def test_packaging_includes_mcp_and_public_catalog_budget():
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

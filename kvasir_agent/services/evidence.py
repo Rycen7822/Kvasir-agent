@@ -411,16 +411,32 @@ class EvidenceService:
             return [exc.kind], []
         if not isinstance(doc, dict) or not isinstance(doc.get("claims"), list):
             return ["invalid_claim_map"], []
+        pass_labels = {"passed", "pass", "verified", "confirmed", "ok"}
+
+        def _has_pass_label(mapping: dict) -> bool:
+            return any(
+                isinstance(mapping.get(k), str) and mapping[k].strip().lower() in pass_labels
+                for k in ("status", "outcome", "verdict")
+            )
+
         verification = doc.get("verification") if isinstance(doc.get("verification"), dict) else None
         latest_verdict = (
             verification.get("latest_final_verdict")
             if verification and isinstance(verification.get("latest_final_verdict"), dict)
             else None
         )
+        latest_confirmation = (
+            verification.get("latest_confirmation")
+            if verification and isinstance(verification.get("latest_confirmation"), dict)
+            else None
+        )
         honest_inconclusive_verdict_id = (
             latest_verdict["verdict_id"].strip()
             if latest_verdict
             and latest_verdict.get("verdict") == "inconclusive"
+            and latest_verdict.get("repair_kind") in {None, "none"}
+            and not verification.get("needs_research_repair")
+            and not (latest_confirmation and latest_confirmation.get("confirmation_status") == "needs_correction")
             and isinstance(latest_verdict.get("verdict_id"), str)
             and latest_verdict["verdict_id"].strip()
             else None
@@ -447,9 +463,9 @@ class EvidenceService:
                     final_md_text = sibling_final.read_text(encoding="utf-8", errors="replace")
             except (OSError, RuntimeError):
                 pass
-        is_partial_claim_map = doc.get("status") != "passed" and (
+        is_partial_claim_map = not _has_pass_label(doc) and (
             doc.get("partial") is True
-            or doc.get("status") == "partial"
+            or (isinstance(doc.get("status"), str) and doc["status"].strip().lower() == "partial")
             or (
                 verification is not None
                 and (
@@ -494,7 +510,14 @@ class EvidenceService:
                         if isinstance(row, dict)
                         and isinstance(row.get("report_id"), str)
                         and row["report_id"].strip()
-                        and (doc_run_id is None or row.get("run_id") == doc_run_id)
+                        and (
+                            (row.get("run_id") is None and doc_run_id is None)
+                            or (
+                                isinstance(row.get("run_id"), str)
+                                and doc_run_id is not None
+                                and row["run_id"].strip() == doc_run_id
+                            )
+                        )
                     }
         except (EvidenceError, OSError, RuntimeError):
             verified_report_ids = set()
@@ -532,15 +555,25 @@ class EvidenceService:
             record_ids = [r.strip() for r in (raw_record_ids or []) if isinstance(r, str) and r.strip()]
             verdict_id = claim.get("verdict_id").strip() if isinstance(claim.get("verdict_id"), str) and claim.get("verdict_id").strip() else None
             verdict_ids = [v.strip() for v in (raw_verdict_ids or []) if isinstance(v, str) and v.strip()]
+            claim_has_pass_label = _has_pass_label(claim)
             raw_report_id = claim.get("report_id").strip() if isinstance(claim.get("report_id"), str) and claim.get("report_id").strip() else None
             verified_report_id = (
                 raw_report_id
-                if (raw_report_id and raw_report_id in verified_report_ids and claim.get("status") != "passed")
+                if (
+                    raw_report_id
+                    and raw_report_id in verified_report_ids
+                    and not claim_has_pass_label
+                    and trust in {None, "unregistered_report_bound", "unverified"}
+                )
                 else None
             )
             inconclusive_verdict = (
                 honest_inconclusive_verdict_id
-                if (honest_inconclusive_verdict_id and claim.get("status") != "passed")
+                if (
+                    honest_inconclusive_verdict_id
+                    and not claim_has_pass_label
+                    and trust in {"unverified", "unregistered_report_bound"}
+                )
                 else None
             )
             if not (run_ids or record_ids or verdict_id or verdict_ids or verified_report_id or inconclusive_verdict):
