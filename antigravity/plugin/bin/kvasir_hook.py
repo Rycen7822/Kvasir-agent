@@ -428,6 +428,8 @@ def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, target)
     except OSError:
+        return
+    finally:
         tmp.unlink(missing_ok=True)
 
 

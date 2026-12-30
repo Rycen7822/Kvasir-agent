@@ -1198,3 +1198,114 @@ def test_load_selected_evidence_skips_pdf_nul_and_caps_bytes(tmp_path):
 
     only_blocked = "## Selected Evidence\n- `paper.pdf`\n- `weights.bin`\n"
     assert cycle_wf.load_selected_evidence(project, only_blocked, fallback_evidence="FALLBACK_OK") == "FALLBACK_OK"
+
+
+def test_cycle_workflow_clean_reset_failure_does_not_burn_round_and_pause_persists_reason(tmp_path):
+    cycle_wf = _load_module(CYCLE_WORKFLOW_PY, "_test_cycle_workflow_r3_mod")
+
+    # 1. On a 1-round cycle, clean_reset failure during begin_execution must not burn round 1 or exhaust resume.
+    project_reset = tmp_path / "wf-clean-reset-1round"
+    _init_project(project_reset)
+    _init_git(project_reset, {"src/model.py": "VAL = 1\n"})
+    started = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_reset), "action": "start", "goal": "Single round clean reset recovery", "rounds": 1},
+    )
+    cid = started["cycle_id"]
+    cycle_dir = project_reset / "Kvasir-agent" / "research" / "cycles" / cid
+    state_path = cycle_dir / "state.json"
+    st_raw = json.loads(state_path.read_text(encoding="utf-8"))
+    st_raw["incumbent"] = {"round": 0, "summary": "Poisoned ref", "gitRef": "--bad-flag"}
+    state_path.write_text(json.dumps(st_raw, indent=2), encoding="utf-8")
+
+    def clean_reset_fail_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nTry clean reset.\n"}
+            if role == "R1 Actor":
+                return {
+                    "action": "execute",
+                    "direction": "m1",
+                    "intent": "explore_new",
+                    "decision": "continue",
+                    "scope_status": "original",
+                    "clean_reset": True,
+                    "work_order": "Run clean reset.",
+                }
+            raise AssertionError(f"Executor should not launch after clean_reset failure; got {role}")
+
+        return _run()
+
+    fail_res = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**started["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=clean_reset_fail_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-clean-reset-fail",
+            step_index=1,
+        )
+    )
+    assert fail_res["ok"] is True
+    assert fail_res["exit_reason"] == "clean_reset_error"
+    assert fail_res["status"] == "paused"
+    assert fail_res["round"] == 0
+    assert "stage_clean_reset failed" in fail_res.get("error", "")
+
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["round"] == 0
+    assert persisted["status"] == "paused"
+    assert persisted["phase"] == "deciding"
+    assert persisted["workflow_managed"] is False
+    assert "stage_clean_reset failed" in persisted.get("error", "")
+    assert not (cycle_dir / "rounds" / "0001" / "work-order.md").exists()
+
+    persisted["incumbent"] = {"round": 0, "summary": "Fixed ref"}
+    state_path.write_text(json.dumps(persisted, indent=2), encoding="utf-8")
+    resumed = _mcp_call("ka_research_cycle", {"project": str(project_reset), "action": "resume", "cycle_id": cid})
+    assert resumed["ok"] is True
+    assert resumed["status"] == "active"
+    assert not resumed.get("budget_exhausted")
+    assert resumed["round"] == 0
+
+    # 2. Actor error pause persists the failure reason into state["error"] and workflow return payload.
+    project_err = tmp_path / "wf-actor-pause-reason"
+    _init_project(project_err)
+    st_err = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_err), "action": "start", "goal": "Verify pause reason persistence", "rounds": 2},
+    )
+    cid_err = st_err["cycle_id"]
+
+    def failing_actor_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nRound 1.\n"}
+            if role == "R1 Actor":
+                raise RuntimeError("actor-quota-sentinel")
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _run()
+
+    err_res = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**st_err["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=failing_actor_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-actor-err",
+            step_index=2,
+        )
+    )
+    assert err_res["ok"] is True
+    assert err_res["status"] == "paused"
+    assert err_res["exit_reason"] == "actor_error"
+    assert "actor-quota-sentinel" in err_res.get("error", "")
+    err_state = json.loads(
+        (project_err / "Kvasir-agent" / "research" / "cycles" / cid_err / "state.json").read_text(encoding="utf-8")
+    )
+    assert "actor-quota-sentinel" in err_state.get("error", "")

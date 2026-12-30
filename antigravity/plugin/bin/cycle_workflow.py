@@ -66,6 +66,7 @@ GUARDRAIL_ERROR_TYPES = {
 }
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^][A-Za-z0-9._/~^-]{0,63}$")
 _SELECTED_EVIDENCE_HEADING_RE = re.compile(r"^##\s+Selected Evidence\b[^\n]*\n([\s\S]*)", re.IGNORECASE | re.MULTILINE)
 _NEXT_H2_RE = re.compile(r"^##\s", re.MULTILINE)
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+")
@@ -233,13 +234,17 @@ def _sanitize_record(
         rid = out["run_id"]
         if not _SAFE_ID_RE.fullmatch(rid) or (valid_run_ids is not None and rid not in valid_run_ids):
             out.pop("run_id", None)
+    if "git_ref" in out and not _SAFE_GIT_REF_RE.fullmatch(out["git_ref"]):
+        out.pop("git_ref", None)
     if allow_confirm_ids and isinstance(raw.get("confirmation_run_ids"), list):
+        primary_rid = out.get("run_id")
         cids = list(
             dict.fromkeys(
                 t
                 for item in raw["confirmation_run_ids"]
                 if isinstance(item, str)
                 and _SAFE_ID_RE.fullmatch(t := item.strip())
+                and t != primary_rid
                 and (valid_run_ids is None or t in valid_run_ids)
             )
         )[:20]
@@ -311,7 +316,7 @@ def _safe_project_file(canonical_project: Path, rel_path: str) -> Path | None:
         cursor = cursor.parent
     try:
         resolved = (canonical_project / rel).resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return None
     return resolved if resolved != canonical_project and resolved.is_relative_to(canonical_project) and resolved.is_file() else None
 
@@ -544,7 +549,8 @@ class _CycleRunner:
             return None
         final = status_doc
         if status_doc.get("status") == "active":
-            paused = await self.bridge.cycle("pause", reason=pause_reason)
+            reason = None if status_doc.get("error") else pause_reason
+            paused = await self.bridge.cycle("pause", reason=reason)
             if paused.get("ok"):
                 final = paused
         if status_doc.get("pause_requested") or final.get("status") == "paused":
@@ -776,6 +782,8 @@ class _CycleRunner:
                 ("incumbent", _sanitize_record(actor_decision.get("incumbent"), allow_confirm_ids=True, valid_run_ids=pre_valid_ids)),
                 ("screening_lead", _sanitize_record(actor_decision.get("screening_lead"), valid_run_ids=pre_valid_ids)),
                 ("diagnostic_lead", _sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True, valid_run_ids=pre_valid_ids)),
+                ("clean_reset", True if clean_reset else None),
+                ("stretch_target", stretch_target if clean_reset else None),
             )
             if v is not None
         }
@@ -784,23 +792,20 @@ class _CycleRunner:
             st = await self.bridge.cycle("status")
             if st.get("ok") and st.get("status") != "active":
                 return st, str(st.get("status")), False
+            if clean_reset:
+                err_msg = f"stage_clean_reset failed: {exec_started.get('error')}"
+                self.log(f"Round {round_num} {err_msg}; pausing cycle.")
+                paused = await self._pause_on_error(st if st.get("ok") else cur_status, err_msg)
+                return paused, "clean_reset_error", False
             raise RuntimeError(f"begin_execution failed for round {round_num}: {exec_started.get('error')}")
         if exec_started.get("budget_exhausted") or exec_started.get("status") != "active":
             reason = "budget_exhausted" if exec_started.get("budget_exhausted") else str(exec_started.get("status"))
             return exec_started, reason, False
+        if clean_reset:
+            clean_work_dir, clean_brief_path = exec_started.get("clean_work_dir"), exec_started.get("clean_brief_path")
 
         in_executing = True
         try:
-            if clean_reset:
-                staged = await self.bridge.cycle("stage_clean_reset", stretch_target=stretch_target)
-                if not staged.get("ok"):
-                    err_msg = f"stage_clean_reset failed: {staged.get('error')}"
-                    self.log(f"Round {round_num} {err_msg}; interrupting cycle.")
-                    in_executing = False
-                    interrupted = await self.bridge.cycle("set_workflow_managed", workflow_managed=False, reason=err_msg)
-                    return (interrupted if interrupted.get("ok") else exec_started), "clean_reset_error", False
-                clean_work_dir, clean_brief_path = staged.get("clean_work_dir"), staged.get("clean_brief_path")
-
             work_order_text = (
                 _clean_str(actor_decision.get("work_order"))
                 or _clean_str(actor_decision.get("summary"))
@@ -1056,7 +1061,12 @@ class _CycleRunner:
             "step_index": step_index,
             "model_overrides": self.models,
             "registered_negative_results": self.registered_negatives,
-            **{k: final_payload[k] for k in ("report_path", "claim_map_path", "claim_map_verification", "incumbent") if k in final_payload},
+            **{
+                k: final_payload[k]
+                for k in ("report_path", "claim_map_path", "claim_map_verification", "incumbent", "promotion_diagnostics")
+                if k in final_payload
+            },
+            **({"error": final_payload["error"]} if final_payload.get("error") else {}),
         }
 
 

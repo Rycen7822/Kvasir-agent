@@ -678,6 +678,17 @@ def test_agy_cycle_clean_reset_stages_stripped_workspace_and_brief(tmp_path):
     assert "INCUMBENT_NARRATIVE_BELIEF" not in clean_brief
     assert "sweep_sa.py" not in clean_brief
 
+    bad_rec_ref = call_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "Reject unsafe git ref at record time.",
+            "incumbent": {"summary": "Unsafe ref test", "git_ref": "--exec=evil"},
+        }
+    )
+    assert bad_rec_ref["isError"] is True and bad_rec_ref["structuredContent"]["error_type"] == "invalid_arguments"
+
     rec2 = call_cycle(
         {
             "project": str(project),
@@ -690,7 +701,7 @@ def test_agy_cycle_clean_reset_stages_stripped_workspace_and_brief(tmp_path):
             "metric": "val_loss=2.82",
             "clean_reset": True,
             "stretch_target": "val_loss < 2.85",
-            "incumbent": {"summary": "Unsafe ref test", "git_ref": "--exec=evil"},
+            "incumbent": {"summary": "Clean reset winner"},
         }
     )["structuredContent"]
     assert rec2["ok"] is True
@@ -699,14 +710,15 @@ def test_agy_cycle_clean_reset_stages_stripped_workspace_and_brief(tmp_path):
     assert "[clean_reset]" in ledger_text
     assert "target=val_loss < 2.85" in ledger_text
 
-    saved_state = json.loads(
-        (project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json").read_text(encoding="utf-8")
-    )
+    state_file = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
+    saved_state = json.loads(state_file.read_text(encoding="utf-8"))
     assert "cleanReset" not in saved_state["ledger"][0] and "stretchTarget" not in saved_state["ledger"][0]
     assert saved_state["ledger"][1]["cleanReset"] is True
     assert saved_state["ledger"][1]["stretchTarget"] == "val_loss < 2.85"
 
-    # Leading-dash incumbent.git_ref is cleanly rejected before advancing round 3.
+    # Poisoned leading-dash incumbent.gitRef on disk is cleanly rejected before advancing round 3.
+    saved_state["incumbent"]["gitRef"] = "--exec=evil"
+    state_file.write_text(json.dumps(saved_state, indent=2), encoding="utf-8")
     bad_ref = call_cycle(
         {"project": str(project), "action": "prepare_round", "cycle_id": cid, "clean_reset": True}
     )
@@ -1361,3 +1373,278 @@ def test_agy_cycle_store_stop_active_runs_status_symlink_nonfinite_and_claim_map
     assert pass_run1["run_id"] in by_claim["R2"]["run_ids"]
     assert fail_run["run_id"] not in by_claim["FINAL"]["run_ids"]
     assert not any(issue.startswith("embedded_run_receipts") or issue.startswith("FINAL:") for issue in finished["claim_map_verification"]["issues"])
+
+
+def test_agy_r3_finish_sync_stop_promotion_self_confirm_symlink_pause_and_hook_tmp(tmp_path, monkeypatch):
+    import importlib.util
+    import time
+    from kvasir_agent.api import call_tool
+    from kvasir_agent.services.evidence_contracts import EvidenceError
+
+    project, raw_call = _init_agy_cycle_caller(tmp_path)
+
+    def call_cycle(args: dict) -> dict:
+        return raw_call(args)["structuredContent"]
+
+    def _load_mod(path: Path, name: str):
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    cycle_store = _load_mod(AGY_ROOT / "plugin" / "bin" / "cycle_store.py", "_test_cycle_store_r3")
+    kvasir_hook = _load_mod(AGY_ROOT / "plugin" / "bin" / "kvasir_hook.py", "_test_kvasir_hook_r3")
+
+    (project / "dataset.txt").write_text("row\n", encoding="utf-8")
+    (project / "slow.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    (project / "run_score.py").write_text(
+        "import json, os, pathlib, sys\n"
+        "score = float(sys.argv[1])\n"
+        "(pathlib.Path(os.environ['KVASIR_RUN_DIR']) / 'metrics.json').write_text(json.dumps({'score': score}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (project / "env.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "env_id": "env_r3",
+                "baseline": {"repo_path": "."},
+                "protected_files": [{"path": "run_score.py"}],
+                "datasets": [{"path": "dataset.txt"}],
+                "primary_metric": {"name": "score", "direction": "maximize", "parser": "json_path", "path": "score"},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    def _write_spec(name: str, cmd: list[str], method_id: str = "m1") -> str:
+        (project / name).write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "purpose": "baseline",
+                    "command": cmd,
+                    "cwd": ".",
+                    "environment_path": "env.json",
+                    "method_id": method_id,
+                    "seed": 1,
+                    "resources": {"timeout_seconds": 30, "max_log_bytes": 65536},
+                    "metrics_path": "metrics.json",
+                    "outputs": ["metrics.json"],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return name
+
+    slow_spec = _write_spec("slow_spec.json", [sys.executable, "slow.py"])
+    s80_spec = _write_spec("s80_spec.json", [sys.executable, "run_score.py", "0.80"], method_id="m_var")
+    s100_spec = _write_spec("s100_spec.json", [sys.executable, "run_score.py", "1.00"], method_id="m_var")
+    s85_spec = _write_spec("s85_spec.json", [sys.executable, "run_score.py", "0.85"], method_id="m_inc")
+    s8501_spec = _write_spec("s8501_spec.json", [sys.executable, "run_score.py", "0.8501"], method_id="m_cand")
+    s95_spec = _write_spec("s95_spec.json", [sys.executable, "run_score.py", "0.95"], method_id="m_cand")
+
+    def _wait_terminal(rid: str) -> dict:
+        for _ in range(100):
+            st = call_tool("ka_research_status", {"project": str(project), "run_id": rid})
+            if st["status"] in {"completed", "failed", "cancelled", "interrupted", "timed_out"}:
+                return st
+            time.sleep(0.05)
+        raise AssertionError(f"Run {rid} did not reach terminal status")
+
+    # 1. finish() reconciles untracked <cycle_id>-* and incumbent runs, and stops live runs before writing claim-map/report.
+    c_fin = call_cycle({"project": str(project), "action": "start", "goal": "Finish live cleanup", "rounds": 2})["cycle_id"]
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c_fin})
+    call_cycle({"project": str(project), "action": "begin_execution", "cycle_id": c_fin})
+
+    ext_inc = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": s85_spec, "idempotency_key": "standalone-baseline-1"})
+    pass_prefixed = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": s95_spec, "idempotency_key": f"{c_fin}-r0001-pass"})
+    live_prefixed = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": slow_spec, "idempotency_key": f"{c_fin}-r0001-live"})
+    assert ext_inc["ok"] and pass_prefixed["ok"] and live_prefixed["ok"]
+    assert _wait_terminal(ext_inc["run_id"])["status"] == "completed"
+    assert _wait_terminal(pass_prefixed["run_id"])["status"] == "completed"
+    for _ in range(40):
+        live_st = call_tool("ka_research_status", {"project": str(project), "run_id": live_prefixed["run_id"]})["status"]
+        if live_st == "running":
+            break
+        time.sleep(0.05)
+    assert live_st in {"starting", "running"}
+
+    fin = call_cycle(
+        {
+            "project": str(project),
+            "action": "finish",
+            "cycle_id": c_fin,
+            "summary": "Finished while live run was active and prefixed run was untracked.",
+            "incumbent": {"summary": "Standalone baseline", "metric": "score=0.85", "run_id": ext_inc["run_id"]},
+        }
+    )
+    assert fin["ok"] is True and fin["status"] == "completed"
+    assert any(item["run_id"] == live_prefixed["run_id"] for item in fin.get("stop_receipts", []))
+    live_after = call_tool("ka_research_status", {"project": str(project), "run_id": live_prefixed["run_id"]})
+    assert live_after["status"] in {"cancelled", "interrupted", "failed", "completed", "timed_out"}
+
+    cm = json.loads(Path(fin["claim_map_path"]).read_text(encoding="utf-8"))
+    embedded_ids = {r["run_id"] for r in cm["embedded_run_receipts"]}
+    attempt_by_id = {r["run_id"]: r for r in cm["attempt_receipts"]}
+    assert pass_prefixed["run_id"] in embedded_ids
+    assert ext_inc["run_id"] in embedded_ids
+    assert live_prefixed["run_id"] in attempt_by_id
+    assert attempt_by_id[live_prefixed["run_id"]]["run_status"] != "running"
+    assert "no_managed_run_receipts_attached" not in cm["editorial_gaps"]
+    assert f"incumbent_run_not_completed:{ext_inc['run_id']}" not in cm["editorial_gaps"]
+    assert fin["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
+
+    # 2. _build_record_entry rejects unsafe/leading-dash git_ref, and begin_execution stages clean_reset atomically.
+    try:
+        cycle_store._build_record_entry(1, {"summary": "bad", "git_ref": "--bad-flag"}, None)
+        raise AssertionError("Expected invalid_git_ref")
+    except EvidenceError as exc:
+        assert exc.kind == "invalid_git_ref"
+
+    c_atomic = call_cycle({"project": str(project), "action": "start", "goal": "Atomic clean reset", "rounds": 1})["cycle_id"]
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c_atomic})
+    atomic_sp = project / "Kvasir-agent" / "research" / "cycles" / c_atomic / "state.json"
+    atomic_st = json.loads(atomic_sp.read_text(encoding="utf-8"))
+    atomic_st["incumbent"] = {"round": 0, "summary": "Poisoned", "gitRef": "--bad-flag"}
+    atomic_sp.write_text(json.dumps(atomic_st, indent=2), encoding="utf-8")
+    bad_bex = raw_call({"project": str(project), "action": "begin_execution", "cycle_id": c_atomic, "clean_reset": True})
+    assert bad_bex["isError"] is True and bad_bex["structuredContent"]["error_type"] == "invalid_git_ref"
+    after_bad_bex = json.loads(atomic_sp.read_text(encoding="utf-8"))
+    assert after_bad_bex["round"] == 0 and after_bad_bex["phase"] == "deciding"
+
+    # 3. Promotion self-confirm bypass blocked + begin_execution/finish emit promotion_diagnostics.
+    r_v1 = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": s80_spec, "idempotency_key": "promo-v1"})["run_id"]
+    r_v2 = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": s100_spec, "idempotency_key": "promo-v2"})["run_id"]
+    r_cand = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": s8501_spec, "idempotency_key": "promo-cand"})["run_id"]
+    r_conf = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": s95_spec, "idempotency_key": "promo-conf"})["run_id"]
+    for rid in (r_v1, r_v2, r_cand, r_conf):
+        assert _wait_terminal(rid)["status"] == "completed"
+
+    synthetic_records = [
+        {"run_id": r_v1, "status": "completed", "metric": 0.80, "spec": {"method_id": "m_var"}},
+        {"run_id": r_v2, "status": "completed", "metric": 1.00, "spec": {"method_id": "m_var"}},
+        {"run_id": ext_inc["run_id"], "status": "completed", "metric": 0.85, "clean_overlay_result": {"keep_hash": "h_inc"}},
+        {"run_id": r_cand, "status": "completed", "metric": 0.8501, "clean_overlay_result": {"keep_hash": "h_cand"}},
+        {"run_id": "r_non_terminal", "status": "running", "metric": 0.99, "clean_overlay_result": {"keep_hash": "h_cand"}},
+    ]
+    diag_self = cycle_store._cycle_promotion_diagnostics(
+        str(project),
+        {"runId": ext_inc["run_id"]},
+        {"runId": r_cand, "confirmationRunIds": [r_cand, r_cand, "r_non_terminal"]},
+        synthetic_records,
+    )
+    assert diag_self is not None
+    assert diag_self["status"] == "stage_screening_lead"
+    assert diag_self["fresh_confirmation_runs"] == 0
+    assert diag_self["deterministic_candidate"] is False
+
+    c_promo = call_cycle({"project": str(project), "action": "start", "goal": "Promo diagnostics", "rounds": 4})["cycle_id"]
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c_promo})
+    rec_base = call_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": c_promo,
+            "summary": "Base + variance runs",
+            "run_ids": [r_v1, r_v2, ext_inc["run_id"]],
+            "incumbent": {"summary": "Base", "metric": "score=0.85", "run_id": ext_inc["run_id"]},
+        }
+    )
+    assert rec_base["ok"] is True
+
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c_promo})
+    bex_promo = call_cycle(
+        {
+            "project": str(project),
+            "action": "begin_execution",
+            "cycle_id": c_promo,
+            "incumbent": {"summary": "Self-confirm attempt", "metric": "score=0.8501", "run_id": r_cand, "confirmation_run_ids": [r_cand]},
+        }
+    )
+    assert bex_promo["ok"] is True
+    assert "confirmationRunIds" not in bex_promo["incumbent"]
+    assert bex_promo["promotion_diagnostics"]["status"] == "stage_screening_lead"
+    assert bex_promo["promotion_diagnostics"]["fresh_confirmation_runs"] == 0
+
+    call_cycle({"project": str(project), "action": "record_round", "cycle_id": c_promo, "summary": "R2 complete"})
+    fin_promo = call_cycle(
+        {
+            "project": str(project),
+            "action": "finish",
+            "cycle_id": c_promo,
+            "summary": "Finish with confirmed incumbent",
+            "incumbent": {"summary": "Confirmed", "metric": "score=0.95", "run_id": r_conf, "confirmation_run_ids": [r_conf, r_v2]},
+        }
+    )
+    assert fin_promo["ok"] is True
+    assert fin_promo["incumbent"]["confirmationRunIds"] == [r_v2]
+    assert fin_promo["promotion_diagnostics"]["fresh_confirmation_runs"] == 1
+
+    # 4. Symlink loop converts RuntimeError to EvidenceError("invalid_path") without crashing direct callers.
+    c_sym = call_cycle({"project": str(project), "action": "start", "goal": "Symlink loop", "rounds": 2})["cycle_id"]
+    c_sym_dir = project / "Kvasir-agent" / "research" / "cycles" / c_sym
+    loop_dir = c_sym_dir / "rounds" / "0001"
+    loop_dir.mkdir(parents=True, exist_ok=True)
+    (loop_dir / "loop_a").symlink_to(loop_dir / "loop_b")
+    (loop_dir / "loop_b").symlink_to(loop_dir / "loop_a")
+    ext_loop = tmp_path / "ext_loop"
+    ext_loop.symlink_to(ext_loop)
+
+    for bad_fn in (
+        lambda: cycle_store._safe_path(c_sym_dir, "rounds/0001/loop_a/file.md"),
+        lambda: cycle_store._normalize_cycle_rel(c_sym_dir, str(ext_loop / "art.md")),
+    ):
+        try:
+            bad_fn()
+            raise AssertionError("Expected EvidenceError")
+        except EvidenceError as exc:
+            assert exc.kind == "invalid_path"
+
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c_sym})
+    rec_sym = cycle_store.call_research_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": c_sym,
+            "summary": "Symlink artifact path",
+            "artifact_path": str(loop_dir / "loop_a" / "artifact.md"),
+        }
+    )
+    assert rec_sym["ok"] is True
+
+    sym_sp = c_sym_dir / "state.json"
+    sym_state = json.loads(sym_sp.read_text(encoding="utf-8"))
+    sym_state["result"] = "rounds/0001/loop_a/result.md"
+    sym_sp.write_text(json.dumps(sym_state, indent=2), encoding="utf-8")
+    prep_sym = cycle_store.call_research_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c_sym})
+    assert prep_sym["ok"] is False and prep_sym["error_type"] == "invalid_path"
+
+    # 5. pause persists reason into state["error"] and resume clears it.
+    c_pause = call_cycle({"project": str(project), "action": "start", "goal": "Pause reason", "rounds": 2})["cycle_id"]
+    paused = call_cycle({"project": str(project), "action": "pause", "cycle_id": c_pause, "reason": "Waiting on GPU quota"})
+    assert paused["ok"] is True and paused["status"] == "paused" and paused["error"] == "Waiting on GPU quota"
+    pause_state = json.loads((project / "Kvasir-agent" / "research" / "cycles" / c_pause / "state.json").read_text(encoding="utf-8"))
+    assert pause_state["error"] == "Waiting on GPU quota"
+    resumed = call_cycle({"project": str(project), "action": "resume", "cycle_id": c_pause})
+    assert resumed["ok"] is True and resumed["error"] is None
+
+    # 6. kvasir_hook._atomic_write_json cleans up .tmp on non-OSError failures too.
+    hook_dir = tmp_path / "hook-tmp-cleanup"
+    hook_dir.mkdir()
+    target_json = hook_dir / "guard.json"
+
+    def _boom_replace(src, dst):
+        raise RuntimeError("non-os-failure")
+
+    monkeypatch.setattr(kvasir_hook.os, "replace", _boom_replace)
+    try:
+        kvasir_hook._atomic_write_json(target_json, {"conv": "sig"})
+        raise AssertionError("Expected RuntimeError")
+    except RuntimeError as exc:
+        assert "non-os-failure" in str(exc)
+    assert list(hook_dir.glob("*.tmp")) == []
+    assert not target_json.exists()
