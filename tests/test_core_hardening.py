@@ -1,4 +1,4 @@
-"""Regression tests for Kvasir core service hardening fixes (Rounds 1, 2, and 3)."""
+"""Regression tests for Kvasir core service hardening fixes (Rounds 1, 2, 3, and 4)."""
 from __future__ import annotations
 
 import ast
@@ -1654,4 +1654,136 @@ def test_r3_streaming_receipt_hash_and_bool_exit_code_rejected(tmp_path, monkeyp
     for bad_code in (False, True, 0.0):
         tampered = {**rec, "execution_receipt": {**rec["execution_receipt"], "exit_code": bad_code}}
         assert "missing_or_invalid_execution_receipt" in service._verify_run_receipt(tampered), bad_code
+
+
+def test_r4_candidate_files_snapshotted_and_streaming_material_hashes(tmp_path, monkeypatch):
+    root, state, _ = _make_project(tmp_path)
+    records = ResearchRecords(str(root))
+    (root / "cand.md").write_text("Candidate notes.\n", encoding="utf-8")
+    (root / "model.py").write_text("ALPHA = 1\n", encoding="utf-8")
+    (root / "claim.md").write_text("Claim notes.\n", encoding="utf-8")
+
+    # Missing file referenced in candidate.metadata.files fails at registration without leaving residue.
+    missing_cand = {
+        "schema_version": 1, "record_id": "cand-missing", "kind": "candidate", "title": "missing",
+        "content": {"path": "cand.md"}, "dependencies": [],
+        "metadata": {"method_id": "m1", "files": [{"path": "does_not_exist.py"}], "parents": [], "rationale": "r"},
+    }
+    write(root / "cand-missing.json", missing_cand)
+    with pytest.raises(EvidenceError) as exc:
+        records.register("cand-missing.json")
+    assert exc.value.kind == "invalid_path"
+    assert not state.path("research/records/cand-missing/v1").exists()
+    assert not state.path("research/records/cand-missing/v1.json").exists()
+
+    # Valid candidate snapshots both content and metadata.files using streaming _sha256_file (no Path.read_bytes).
+    valid_cand = {
+        "schema_version": 1, "record_id": "cand-ok", "kind": "candidate", "title": "cand-ok",
+        "content": {"path": "cand.md"}, "dependencies": [],
+        "metadata": {
+            "method_id": "m1",
+            "files": [{"path": "model.py"}, {"path": "evaluate.py"}],
+            "parents": [],
+            "rationale": "snapshot all candidate files",
+        },
+    }
+    write(root / "cand-ok.json", valid_cand)
+
+    read_bytes_targets: list[Path] = []
+    orig_read_bytes = Path.read_bytes
+
+    def spy_read_bytes(self):
+        read_bytes_targets.append(self)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
+    saved_cand = records.register("cand-ok.json")
+    assert read_bytes_targets == []
+
+    claim_doc = {
+        "schema_version": 1, "record_id": "claim-dep", "kind": "claim", "title": "claim-dep",
+        "content": {"path": "claim.md"},
+        "dependencies": [{"record_id": "cand-ok", "revision": saved_cand["revision"]}],
+        "metadata": {"statement": "Supported by cand-ok.", "limitations": "None.", "status": "proposal"},
+    }
+    write(root / "claim-dep.json", claim_doc)
+    records.register("claim-dep.json")
+    assert read_bytes_targets == []
+
+    saved_payload = json.loads(Path(saved_cand["record_path"]).read_text(encoding="utf-8"))
+    assert {"cand.md", "model.py", "evaluate.py"} <= set(saved_payload["materials"])
+    assert {"cand.md", "model.py", "evaluate.py"} <= set(saved_payload["material_hashes"])
+
+    # Live workspace edits and deletion of candidate file do not break inspect() on saved immutable revision.
+    (root / "model.py").write_text("ALPHA = 999\n", encoding="utf-8")
+    assert records.inspect(["cand-ok", "claim-dep"])[0] == []
+    (root / "model.py").unlink()
+    assert records.inspect(["cand-ok", "claim-dep"])[0] == []
+    assert read_bytes_targets == []
+    assert state.path(saved_payload["materials"]["model.py"]).read_text(encoding="utf-8") == "ALPHA = 1\n"
+
+    # Tampering with the snapshotted copy of a candidate file is detected and propagates to dependent claims.
+    state.path(saved_payload["materials"]["model.py"]).write_text("ALPHA = -1\n", encoding="utf-8")
+    tamper_issues, tamper_rows = records.inspect(["cand-ok", "claim-dep"])
+    assert read_bytes_targets == []
+    monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+    assert "cand-ok:material_snapshot_modified:model.py" in tamper_issues
+    assert "claim-dep:dependency:cand-ok:material_snapshot_modified:model.py" in tamper_issues
+    assert all(row["status"] == "stale_or_invalid" for row in tamper_rows)
+
+
+def test_r4_claim_check_rejects_replayed_and_cached_runs(tmp_path):
+    proj = _make_project(tmp_path)
+    root, state, spec = proj
+    service = EvidenceService(str(root))
+
+    upstream_id = start(proj, key="r4-upstream")
+    assert finish(state, upstream_id)["status"] == "completed"
+
+    v2_base = {**spec, "schema_version": 2, "seed": 2}
+    write(root / "fresh.json", {**v2_base, "result_origin": {"kind": "fresh"}})
+    fresh_id = service.run("fresh.json", "r4-fresh")["run_id"]
+    assert finish(state, fresh_id)["status"] == "completed"
+
+    write(root / "cached.json", {**v2_base, "seed": 3, "result_origin": {"kind": "cached"}})
+    cached_id = service.run("cached.json", "r4-cached")["run_id"]
+    assert finish(state, cached_id)["status"] == "completed"
+
+    write(root / "replayed.json", {
+        **v2_base, "seed": 4, "result_origin": {"kind": "replayed", "source_run_id": upstream_id},
+    })
+    replayed_id = service.run("replayed.json", "r4-replayed")["run_id"]
+    assert finish(state, replayed_id)["status"] == "completed"
+
+    # target="run" remains unaffected for cached and replayed runs.
+    for rid in (cached_id, replayed_id):
+        write(root / f"chk_run_{rid}.json", {"schema_version": 1, "target": "run", "run_id": rid})
+        assert service.check(f"chk_run_{rid}.json")["status"] == "passed"
+
+    # target="claim" passes for fresh / v1 runs.
+    write(root / "chk_claim_fresh.json", {
+        "schema_version": 1, "target": "claim", "claim": "fresh claim",
+        "run_ids": [upstream_id, fresh_id], "minimum_seeds": 2,
+    })
+    assert service.check("chk_claim_fresh.json")["status"] == "passed"
+
+    # target="claim" rejects cached and replayed runs with reused_result_not_independent.
+    for label, rid in (("cached", cached_id), ("replayed", replayed_id)):
+        write(root / f"chk_claim_{label}.json", {
+            "schema_version": 1, "target": "claim", "claim": f"{label} claim",
+            "run_ids": [rid], "minimum_seeds": 1,
+        })
+        res = service.check(f"chk_claim_{label}.json")
+        assert res["status"] == "failed"
+        assert f"{rid}:reused_result_not_independent" in res["issues"]
+
+    # Mixed claim excludes cached run from valid_records so it cannot satisfy minimum_seeds.
+    write(root / "chk_claim_mixed.json", {
+        "schema_version": 1, "target": "claim", "claim": "mixed claim",
+        "run_ids": [fresh_id, cached_id], "minimum_seeds": 2,
+    })
+    mixed = service.check("chk_claim_mixed.json")
+    assert mixed["status"] == "failed"
+    assert f"{cached_id}:reused_result_not_independent" in mixed["issues"]
+    assert "insufficient_observed_seeds" in mixed["issues"]
 

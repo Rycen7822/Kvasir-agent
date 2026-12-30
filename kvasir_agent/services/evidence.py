@@ -827,8 +827,13 @@ class EvidenceService:
                     record = self.state.read_run(run_id)
                     records.append(record)
                     failures = self.run_issues(record)
-                    if spec["target"] == "claim" and _is_null_control_run(record):
-                        failures = sorted(set(failures + ["null_control_not_allowed_in_claim"]))
+                    if spec["target"] == "claim":
+                        if _is_null_control_run(record):
+                            failures = sorted(set(failures + ["null_control_not_allowed_in_claim"]))
+                        rec_spec = record.get("spec")
+                        origin = rec_spec.get("result_origin") if isinstance(rec_spec, dict) else None
+                        if isinstance(origin, dict) and origin.get("kind") in {"replayed", "cached"}:
+                            failures = sorted(set(failures + ["reused_result_not_independent"]))
                     if not failures:
                         valid_records.append(record)
                     issues.extend(f"{run_id}:{issue}" for issue in failures)

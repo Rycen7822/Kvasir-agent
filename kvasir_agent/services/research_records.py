@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime
-import hashlib
 import re
 import shutil
 from urllib.parse import urlsplit, urlunsplit
 
+from .apparatus import _sha256_file
 from .evidence_contracts import EvidenceError, read_json, validate_document
 from .research_state import ResearchState, now, within
 
@@ -93,7 +93,7 @@ class ResearchRecords:
                 path = self.state.path(materials[orig_path])
                 if not path.is_file():
                     issues.append("content_missing:" + orig_path)
-                elif hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha:
+                elif _sha256_file(path)[0] != expected_sha:
                     issues.append("material_snapshot_modified:" + orig_path)
             except (EvidenceError, OSError):
                 issues.append("content_missing:" + orig_path)
@@ -192,6 +192,8 @@ class ResearchRecords:
             items = [document["content"]]
             if document["kind"] == "source":
                 items += document["metadata"]["locators"]
+            if document["kind"] == "candidate":
+                items += document["metadata"]["files"]
             if document["kind"] == "review":
                 items += [document["metadata"]["target"]]
             materials, material_hashes = {}, {}
@@ -205,7 +207,7 @@ class ResearchRecords:
                     copy = snapshot / f"material-{len(materials)}{source.suffix[:16]}"
                     shutil.copyfile(source, copy)
                     materials[item["path"]] = str(copy.relative_to(self.state.root))
-                    material_hashes[item["path"]] = hashlib.sha256(copy.read_bytes()).hexdigest()
+                    material_hashes[item["path"]] = _sha256_file(copy)[0]
                 self.state.write(relative, {"schema_version": 1, "revision": revision,
                                            "registered_at": now(), "document": document,
                                            "materials": materials, "material_hashes": material_hashes})
