@@ -1498,3 +1498,701 @@ def test_shared_watchdog_and_relay_seed_fallback_and_all_slot_failure_partial(tm
     assert res_fail["eval_count"] >= 1
     assert res_fail["status"] == "partial"
     assert res_fail["slot_results"][0]["stop_reason"] == "consecutive_failures"
+
+
+def test_relay_promotion_gate_island_asymmetry_isolated_and_selective(tmp_path):
+    relay_eval = importlib.import_module("delphi.gestalt-work.relay_eval")
+    relay_wf = importlib.import_module("delphi.gestalt-work.relay_workflow")
+    store_mod = importlib.import_module("delphi.gestalt-work.store")
+
+    def _make_noisy_project(name: str, counter_file: Path) -> Path:
+        counter_file.write_text("{}", encoding="utf-8")
+        return _init_git_repo(
+            tmp_path / name,
+            {
+                ".gitignore": ".work/\n.kvasir/\n",
+                "solver.py": "MODE = 'base'\n",
+                "eval.py": (
+                    "import json, pathlib, sys, solver\n"
+                    f"cf = pathlib.Path({str(counter_file)!r})\n"
+                    "counts = json.loads(cf.read_text())\n"
+                    "m = solver.MODE\n"
+                    "n = counts.get(m, 0)\n"
+                    "counts[m] = n + 1\n"
+                    "cf.write_text(json.dumps(counts))\n"
+                    "if m == 'base': score = 0.50\n"
+                    "elif m == 's1_global': score = [0.90, 0.91, 0.89][min(n, 2)]\n"
+                    "elif m == 'below_seed': score = 0.40\n"
+                    "elif m == 'local_mirage': score = [0.70, 0.44, 0.46][min(n, 2)]\n"
+                    "elif m == 'local_crash':\n"
+                    "    if n == 0: score = 0.75\n"
+                    "    else: sys.exit(2)\n"
+                    "elif m == 'global_rej_local_mirage': score = [0.95, 0.44, 0.46][min(n, 2)]\n"
+                    "elif m == 'global_rej_local_ok': score = [0.95, 0.81, 0.79][min(n, 2)]\n"
+                    "elif m == 'local_genuine': score = [0.70, 0.72, 0.68][min(n, 2)]\n"
+                    "elif m == 'combine_mirage': score = [0.96, 0.60, 0.58][min(n, 2)]\n"
+                    "else: score = 0.10\n"
+                    "print(f'kvasir_score={score}')\n"
+                ),
+            },
+        )
+
+    cf_unit = tmp_path / "counts_unit.json"
+    proj_unit = _make_noisy_project("island-gate-unit", cf_unit)
+    opened = _delphi(
+        proj_unit,
+        "open",
+        mode="relay_climb",
+        goal="Verify symmetric local and global promotion gating in isolated islands",
+        request_id="open-ig-unit",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{shlex.quote(sys.executable)} eval.py",
+            "direction": "maximize",
+            "worker_count": 2,
+            "swarm_mode": "isolated",
+            "promotion_gate": {"confirm_runs": 2, "min_se_multiple": 1.0, "prior_spread": 0.05},
+        },
+    )
+    assert opened["ok"], opened
+    run_id = opened["run_id"]
+    relay_dir = Path(opened["relay_dir"])
+    store = store_mod.GestaltStore(str(proj_unit))
+
+    assert _delphi(proj_unit, "prepare", run_id=run_id, agent_id="s1-g1", request_id="p-ig-1")["ok"]
+    assert _delphi(proj_unit, "record", run_id=run_id, agent_id="s1-g1", status="started", host_agent_id="wf:ig1", request_id="r-ig-1")["ok"]
+    st1 = relay_eval.stage_relay_leg(proj_unit, run_id, "s1-g1", seed_score=0.50)
+    (Path(st1["work_dir"]) / "solver.py").write_text("MODE = 's1_global'\n", encoding="utf-8")
+    res_g1 = relay_eval.evaluate_relay_candidate(proj_unit, run_id, "s1-g1")
+    assert res_g1["improved_global"] is True
+    assert res_g1["incumbent_score"] == pytest.approx(0.90)
+
+    assert _delphi(proj_unit, "prepare", run_id=run_id, agent_id="s2-g1", request_id="p-ig-2")["ok"]
+    assert _delphi(proj_unit, "record", run_id=run_id, agent_id="s2-g1", status="started", host_agent_id="wf:ig2", request_id="r-ig-2")["ok"]
+    st2 = relay_eval.stage_relay_leg(proj_unit, run_id, "s2-g1", seed_dir=relay_dir / "base", seed_score=0.50)
+    work2 = Path(st2["work_dir"])
+    host2 = Path(st2["host_leg_dir"])
+
+    (work2 / "solver.py").write_text("MODE = 'below_seed'\n", encoding="utf-8")
+    res_low = relay_eval.evaluate_relay_candidate(proj_unit, run_id, "s2-g1")
+    assert res_low["improved_global"] is False
+    assert res_low["improved_leg"] is False
+    assert json.loads(cf_unit.read_text())["below_seed"] == 1
+    assert not (host2 / "best_candidate").exists()
+    ev_low = [json.loads(ln) for ln in (host2 / "eval_events.jsonl").read_text().splitlines() if ln.strip()][-1]
+    assert not ev_low.get("promotion_rejected")
+
+    (work2 / "solver.py").write_text("MODE = 'local_mirage'\n", encoding="utf-8")
+    res_lm = relay_eval.evaluate_relay_candidate(proj_unit, run_id, "s2-g1")
+    assert res_lm["improved_global"] is False
+    assert res_lm["improved_leg"] is False
+    assert res_lm["local_promotion_decision"]["status"] == "reject"
+    assert json.loads(cf_unit.read_text())["local_mirage"] == 3
+    assert not (host2 / "best_candidate").exists()
+    assert not (host2 / "best_score.json").exists()
+    ev_lm = [json.loads(ln) for ln in (host2 / "eval_events.jsonl").read_text().splitlines() if ln.strip()][-1]
+    assert ev_lm.get("promotion_rejected") is True
+    leg_best_after_lm, *_ = relay_eval._query_leg_eval_stats(store, run_id, "s2-g1", "maximize")
+    assert leg_best_after_lm == pytest.approx(0.40)
+
+    (work2 / "solver.py").write_text("MODE = 'local_crash'\n", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        relay_eval.evaluate_relay_candidate(proj_unit, run_id, "s2-g1")
+    assert not (host2 / "best_candidate").exists()
+    leg_best_after_crash, *_ = relay_eval._query_leg_eval_stats(store, run_id, "s2-g1", "maximize")
+    assert leg_best_after_crash == pytest.approx(0.40)
+
+    (work2 / "solver.py").write_text("MODE = 'global_rej_local_mirage'\n", encoding="utf-8")
+    res_grlm = relay_eval.evaluate_relay_candidate(proj_unit, run_id, "s2-g1")
+    assert res_grlm["improved_global"] is False
+    assert res_grlm["improved_leg"] is False
+    assert res_grlm["local_promotion_decision"]["status"] == "reject"
+    assert not (host2 / "best_candidate").exists()
+    ev_grlm = [json.loads(ln) for ln in (host2 / "eval_events.jsonl").read_text().splitlines() if ln.strip()][-1]
+    assert ev_grlm.get("promotion_rejected") is True
+
+    (work2 / "solver.py").write_text("MODE = 'global_rej_local_ok'\n", encoding="utf-8")
+    res_grlok = relay_eval.evaluate_relay_candidate(proj_unit, run_id, "s2-g1")
+    assert res_grlok["improved_global"] is False
+    assert res_grlok["improved_leg"] is True
+    assert res_grlok["score"] == pytest.approx(0.85)
+    assert res_grlok["promotion_decision"]["status"] == "reject"
+    assert res_grlok["local_promotion_decision"]["status"] == "promote"
+    assert res_grlok["incumbent_score"] == pytest.approx(0.90)
+    assert "s1_global" in (relay_dir / "best" / "solver.py").read_text(encoding="utf-8")
+    assert "global_rej_local_ok" in (host2 / "best_candidate" / "solver.py").read_text(encoding="utf-8")
+    assert json.loads((host2 / "best_score.json").read_text(encoding="utf-8"))["score"] == pytest.approx(0.85)
+    ev_grlok = [json.loads(ln) for ln in (host2 / "eval_events.jsonl").read_text().splitlines() if ln.strip()][-1]
+    assert ev_grlok.get("improved") is True and not ev_grlok.get("promotion_rejected")
+    leg_best_after_ok, *_ = relay_eval._query_leg_eval_stats(store, run_id, "s2-g1", "maximize")
+    assert leg_best_after_ok == pytest.approx(0.85)
+    assert _delphi(proj_unit, "record", run_id=run_id, agent_id="s2-g1", status="ended", request_id="e-ig-2")["ok"]
+    harv2 = relay_eval.harvest_and_cleanup_relay_leg(proj_unit, run_id, "s2-g1")
+    assert harv2["leg_best_score"] == pytest.approx(0.85)
+
+    assert _delphi(proj_unit, "prepare", run_id=run_id, agent_id="s2-g2", request_id="p-ig-3")["ok"]
+    assert _delphi(proj_unit, "record", run_id=run_id, agent_id="s2-g2", status="started", host_agent_id="wf:ig3", request_id="r-ig-3")["ok"]
+    st3 = relay_eval.stage_relay_leg(proj_unit, run_id, "s2-g2", seed_dir=relay_dir / "base", seed_score=0.50)
+    work3 = Path(st3["work_dir"])
+    host3 = Path(st3["host_leg_dir"])
+    (work3 / "solver.py").write_text("MODE = 'local_genuine'\n", encoding="utf-8")
+    res_lg = relay_eval.evaluate_relay_candidate(proj_unit, run_id, "s2-g2")
+    assert res_lg["improved_global"] is False
+    assert res_lg["improved_leg"] is True
+    assert res_lg["score"] == pytest.approx(0.70)
+    assert res_lg["local_promotion_decision"]["status"] == "promote"
+    assert json.loads(cf_unit.read_text())["local_genuine"] == 3
+    assert "local_genuine" in (host3 / "best_candidate" / "solver.py").read_text(encoding="utf-8")
+    assert "s1_global" in (relay_dir / "best" / "solver.py").read_text(encoding="utf-8")
+    leg3_best, *_ = relay_eval._query_leg_eval_stats(store, run_id, "s2-g2", "maximize")
+    assert leg3_best == pytest.approx(0.70)
+
+    cf_iso = tmp_path / "counts_iso.json"
+    proj_iso = _make_noisy_project("island-gate-e2e", cf_iso)
+    op_iso = _delphi(
+        proj_iso,
+        "open",
+        mode="relay_climb",
+        goal="End-to-end isolated island promotion gate",
+        request_id="open-ig-e2e",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{shlex.quote(sys.executable)} eval.py",
+            "direction": "maximize",
+            "worker_count": 2,
+            "max_total_workers": 4,
+            "swarm_mode": "isolated",
+            "stagger_seconds": 0,
+            "referee_enabled": False,
+            "promotion_gate": {"confirm_runs": 2, "min_se_multiple": 1.0, "prior_spread": 0.05},
+        },
+    )
+    assert op_iso["ok"], op_iso
+    s1_promoted = asyncio.Event()
+    s2_w1_meta_seen: dict[str, Any] = {}
+
+    def iso_gate_agent(*, prompt: str, schema: dict, role: str, type_name: str, workspace: str, model: str):
+        async def _run():
+            if role.startswith("Relay Hint "):
+                return {"target": 0.95, "direction": "above", "hint": "push"}
+            aid = re.search(r"Relay-Climb Leg: `([^`]+)`", prompt).group(1)
+            wd = _extract_work_dir(prompt)
+            eval_cli = _extract_eval_cmd(prompt)
+            if aid == "s1-g1":
+                (wd / "solver.py").write_text("MODE = 's1_global'\n", encoding="utf-8")
+                res = _run_eval_cli(eval_cli)
+                assert res["improved_global"] is True
+                s1_promoted.set()
+                return {"outcome": "improved", "best_score": 0.90, "evals_run": 1, "summary": "global 0.90"}
+            if aid == "s2-g1":
+                await asyncio.wait_for(s1_promoted.wait(), timeout=10.0)
+                (wd / "solver.py").write_text("MODE = 'local_mirage'\n", encoding="utf-8")
+                res = _run_eval_cli(eval_cli)
+                assert res["improved_leg"] is False
+                return {"outcome": "completed", "best_score": None, "evals_run": 1, "summary": "mirage rejected"}
+            if aid == "s2-g2":
+                s2_w1_meta_seen.update(
+                    json.loads((Path(op_iso["relay_dir"]) / "islands" / "slot-02" / "meta.json").read_text())
+                )
+                (wd / "solver.py").write_text("MODE = 'global_rej_local_ok'\n", encoding="utf-8")
+                res = _run_eval_cli(eval_cli)
+                assert res["improved_global"] is False and res["improved_leg"] is True
+                return {"outcome": "improved", "best_score": 0.85, "evals_run": 1, "summary": "local 0.85"}
+            return {"outcome": "completed", "best_score": None, "evals_run": 0, "summary": aid}
+
+        return _run()
+
+    res_iso = asyncio.run(
+        relay_wf.run_relay_workflow(
+            {**op_iso["workflow_args"], "python": sys.executable},
+            agent=iso_gate_agent,
+            phase=lambda _n: None,
+            log=lambda *_a: None,
+            conversation_id="conv-ig-iso",
+            step_index=1,
+            stagger_slice_seconds=0.01,
+            pause_poll_seconds=0.05,
+        )
+    )
+    assert res_iso["ok"] is True, res_iso
+    assert s2_w1_meta_seen["score"] == pytest.approx(0.50)
+    assert s2_w1_meta_seen["stalls"] == 1
+    final_s2_meta = json.loads((Path(op_iso["relay_dir"]) / "islands" / "slot-02" / "meta.json").read_text())
+    assert final_s2_meta["score"] == pytest.approx(0.85)
+    assert final_s2_meta["stalls"] == 0
+    assert res_iso["incumbent_score"] == pytest.approx(0.90)
+    assert "s1_global" in (Path(op_iso["best_dir"]) / "solver.py").read_text(encoding="utf-8")
+    assert "global_rej_local_ok" in (Path(op_iso["relay_dir"]) / "islands" / "slot-02" / "best" / "solver.py").read_text(encoding="utf-8")
+
+    cf_sel = tmp_path / "counts_sel.json"
+    proj_sel = _make_noisy_project("selective-gate-e2e", cf_sel)
+    op_sel = _delphi(
+        proj_sel,
+        "open",
+        mode="relay_climb",
+        goal="End-to-end selective island promotion gate",
+        request_id="open-ig-sel",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{shlex.quote(sys.executable)} eval.py",
+            "direction": "maximize",
+            "worker_count": 2,
+            "max_total_workers": 4,
+            "swarm_mode": "selective",
+            "stagger_seconds": 0,
+            "referee_enabled": False,
+            "promotion_gate": {"confirm_runs": 2, "min_se_multiple": 1.0, "prior_spread": 0.05},
+        },
+    )
+    assert op_sel["ok"], op_sel
+    sel_w1_done = asyncio.Event()
+    sel_w1_count = {"n": 0}
+
+    def sel_gate_agent(*, prompt: str, schema: dict, role: str, type_name: str, workspace: str, model: str):
+        async def _run():
+            if role == "Relay Slot Charters":
+                return {"charters": ["Track A: constructive.", "Track B: local search."]}
+            aid = re.search(r"Relay-Climb Leg: `([^`]+)`", prompt).group(1)
+            wd = _extract_work_dir(prompt)
+            eval_cli = _extract_eval_cmd(prompt)
+            if aid == "s1-g1":
+                (wd / "solver.py").write_text("MODE = 's1_global'\n", encoding="utf-8")
+                _run_eval_cli(eval_cli)
+                sel_w1_count["n"] += 1
+                if sel_w1_count["n"] >= 2:
+                    sel_w1_done.set()
+                await sel_w1_done.wait()
+                return {"outcome": "improved", "best_score": 0.90, "evals_run": 1, "summary": "s1"}
+            if aid == "s2-g1":
+                (wd / "solver.py").write_text("MODE = 'local_genuine'\n", encoding="utf-8")
+                res = _run_eval_cli(eval_cli)
+                assert res["improved_leg"] is True
+                sel_w1_count["n"] += 1
+                if sel_w1_count["n"] >= 2:
+                    sel_w1_done.set()
+                await sel_w1_done.wait()
+                return {"outcome": "improved", "best_score": 0.70, "evals_run": 1, "summary": "s2"}
+            if aid == "s2-g2":
+                (wd / "solver.py").write_text("MODE = 'combine_mirage'\n", encoding="utf-8")
+                res = _run_eval_cli(eval_cli)
+                assert res["improved_global"] is False and res["improved_leg"] is False
+                return {"outcome": "completed", "best_score": None, "evals_run": 1, "summary": "combine mirage"}
+            return {"outcome": "completed", "best_score": None, "evals_run": 0, "summary": aid}
+
+        return _run()
+
+    res_sel = asyncio.run(
+        relay_wf.run_relay_workflow(
+            {**op_sel["workflow_args"], "python": sys.executable},
+            agent=sel_gate_agent,
+            phase=lambda _n: None,
+            log=lambda *_a: None,
+            conversation_id="conv-ig-sel",
+            step_index=1,
+            stagger_slice_seconds=0.01,
+            pause_poll_seconds=0.05,
+        )
+    )
+    assert res_sel["ok"] is True, res_sel
+    sel_s2_meta = json.loads((Path(op_sel["relay_dir"]) / "islands" / "slot-02" / "meta.json").read_text())
+    assert sel_s2_meta["score"] == pytest.approx(0.70)
+    assert res_sel["incumbent_score"] == pytest.approx(0.90)
+
+
+def test_relay_referee_excludes_promotion_rejected_mirages(tmp_path):
+    relay_eval = importlib.import_module("delphi.gestalt-work.relay_eval")
+    relay_wf = importlib.import_module("delphi.gestalt-work.relay_workflow")
+
+    mirage_only = [
+        {"score": 0.683, "improved": False, "promotion_rejected": True, "keep_hash": "mirage01", "duration_ms": 40}
+    ]
+    eval_sum, act_dig = relay_wf._format_referee_inputs(
+        starting_score=0.50,
+        direction="maximize",
+        unit="",
+        eval_events=mirage_only,
+        elapsed_seconds=60.0,
+        agent_id="s1-g1",
+        slot_idx=1,
+        wave=1,
+    )
+    assert "[PROMOTION_REJECTED]" in eval_sum
+    assert "[NEW BEST]" not in eval_sum
+    assert "Best verified score in leg: 0.5 (no verified improvement over inherited seed yet)" in eval_sum
+    assert "PROMOTION_REJECTED" in act_dig
+    assert "NEW_BEST" not in act_dig
+
+    mirage_then_real = mirage_only + [
+        {"score": 0.62, "improved": True, "keep_hash": "real0002", "duration_ms": 40}
+    ]
+    eval_sum2, act_dig2 = relay_wf._format_referee_inputs(
+        starting_score=0.50,
+        direction="maximize",
+        unit="",
+        eval_events=mirage_then_real,
+        elapsed_seconds=90.0,
+        agent_id="s1-g1",
+        slot_idx=1,
+        wave=1,
+    )
+    assert "eval#1:0.683 [PROMOTION_REJECTED]" in eval_sum2
+    assert "eval#2:0.62 [NEW BEST]" in eval_sum2
+    assert "Best verified score in leg: 0.62 (improved over inherited seed in this leg)" in eval_sum2
+    assert "eval#1 hash=mirage01 score=0.683 (PROMOTION_REJECTED, 40ms)" in act_dig2
+    assert "eval#2 hash=real0002 score=0.62 (NEW_BEST, 40ms)" in act_dig2
+
+    cf = tmp_path / "mirage_ref_counts.json"
+    cf.write_text("{}", encoding="utf-8")
+    proj = _init_git_repo(
+        tmp_path / "mirage-ref-live",
+        {
+            ".gitignore": ".work/\n.kvasir/\n",
+            "solver.py": "MODE = 'base'\n",
+            "eval.py": (
+                "import json, pathlib, solver\n"
+                f"cf = pathlib.Path({str(cf)!r})\n"
+                "counts = json.loads(cf.read_text())\n"
+                "m = solver.MODE\n"
+                "n = counts.get(m, 0)\n"
+                "counts[m] = n + 1\n"
+                "cf.write_text(json.dumps(counts))\n"
+                "if m == 'base': score = 0.50\n"
+                "elif m == 'mirage': score = [0.95, 0.55, 0.55][min(n, 2)]\n"
+                "else: score = 0.50\n"
+                "print(f'kvasir_score={score}')\n"
+            ),
+        },
+    )
+    opened = _delphi(
+        proj,
+        "open",
+        mode="relay_climb",
+        goal="Ensure rejected mirage is flagged in eval_events.jsonl and excluded from referee NEW BEST",
+        request_id="open-mir-ref",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{shlex.quote(sys.executable)} eval.py",
+            "direction": "maximize",
+            "worker_count": 2,
+            "promotion_gate": {"confirm_runs": 2, "min_se_multiple": 1.0, "prior_spread": 0.5},
+        },
+    )
+    assert opened["ok"], opened
+    run_id = opened["run_id"]
+    assert _delphi(proj, "prepare", run_id=run_id, agent_id="s1-g1", request_id="p-mr-1")["ok"]
+    assert _delphi(proj, "record", run_id=run_id, agent_id="s1-g1", status="started", host_agent_id="wf:mr1", request_id="r-mr-1")["ok"]
+    staged = relay_eval.stage_relay_leg(proj, run_id, "s1-g1", seed_score=0.50)
+    (Path(staged["work_dir"]) / "solver.py").write_text("MODE = 'mirage'\n", encoding="utf-8")
+    res = relay_eval.evaluate_relay_candidate(proj, run_id, "s1-g1")
+    assert res["improved_global"] is False
+    assert res["improved_leg"] is False
+
+    events = [
+        json.loads(line)
+        for line in (Path(staged["host_leg_dir"]) / "eval_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(events) == 1
+    assert events[0]["promotion_rejected"] is True
+    assert events[0]["improved"] is False
+    live_sum, live_dig = relay_wf._format_referee_inputs(
+        starting_score=0.50,
+        direction="maximize",
+        unit="",
+        eval_events=events,
+        elapsed_seconds=30.0,
+        agent_id="s1-g1",
+        slot_idx=1,
+        wave=1,
+    )
+    assert "[PROMOTION_REJECTED]" in live_sum
+    assert "[NEW BEST]" not in live_sum
+    assert "no verified improvement over inherited seed yet" in live_sum
+    assert "PROMOTION_REJECTED" in live_dig
+
+
+def test_relay_unstarted_leg_skips_harvest_stalls_wipes_partial_and_survives_bridge_error(tmp_path, monkeypatch):
+    relay_wf = importlib.import_module("delphi.gestalt-work.relay_workflow")
+
+    proj_unstarted = _init_git_repo(
+        tmp_path / "unstarted-relay",
+        {
+            ".gitignore": ".work/\n.kvasir/\n",
+            "solver.py": "def solve():\n    return 100.0\n",
+            "eval.py": "import solver\nprint(f'kvasir_score={solver.solve()}')\n",
+        },
+    )
+    op_u = _delphi(
+        proj_unstarted,
+        "open",
+        mode="relay_climb",
+        goal="Unstarted staging failures must not inflate stalls, waves, or retired_reason",
+        request_id="open-unstarted",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{shlex.quote(sys.executable)} eval.py",
+            "direction": "minimize",
+            "worker_count": 2,
+            "max_total_workers": 6,
+            "swarm_mode": "isolated",
+            "stagger_seconds": 0,
+            "referee_enabled": False,
+        },
+    )
+    assert op_u["ok"], op_u
+    run_u = op_u["run_id"]
+    relay_dir_u = Path(op_u["relay_dir"])
+
+    orig_stage = relay_wf.CliBridge.relay_stage
+    orig_record = relay_wf.CliBridge.record
+    orig_harvest = relay_wf.CliBridge.relay_harvest
+    harvest_calls: list[str] = []
+
+    async def stage_with_ro_migrant(self, agent_id: str, **kwargs: Any) -> dict[str, Any]:
+        res = await orig_stage(self, agent_id, **kwargs)
+        if res.get("ok"):
+            ro_dir = Path(res["leg_root"]) / "migrant_ref"
+            ro_dir.mkdir(parents=True, exist_ok=True)
+            ro_file = ro_dir / "solver.py"
+            ro_file.write_text("READONLY = True\n", encoding="utf-8")
+            os.chmod(ro_file, 0o444)
+            os.chmod(ro_dir, 0o555)
+        return res
+
+    async def fail_record_started(self, agent_id: str, status: str, **kwargs: Any) -> dict[str, Any]:
+        if status == "started":
+            return {"ok": False, "error": "simulated start record failure"}
+        return await orig_record(self, agent_id, status, **kwargs)
+
+    async def spy_harvest(self, agent_id: str, **kwargs: Any) -> dict[str, Any]:
+        harvest_calls.append(agent_id)
+        return await orig_harvest(self, agent_id, **kwargs)
+
+    monkeypatch.setattr(relay_wf.CliBridge, "relay_stage", stage_with_ro_migrant)
+    monkeypatch.setattr(relay_wf.CliBridge, "record", fail_record_started)
+    monkeypatch.setattr(relay_wf.CliBridge, "relay_harvest", spy_harvest)
+
+    res_u = asyncio.run(
+        relay_wf.run_relay_workflow(
+            {**op_u["workflow_args"], "python": sys.executable},
+            agent=lambda **_kw: (_ for _ in ()).throw(AssertionError("worker must not launch")),
+            phase=lambda _n: None,
+            log=lambda *_a: None,
+            conversation_id="conv-unstarted",
+            step_index=1,
+            stagger_slice_seconds=0.01,
+            pause_poll_seconds=0.05,
+        )
+    )
+    monkeypatch.undo()
+    assert res_u["ok"] is True, res_u
+    assert res_u["status"] == "partial"
+    assert harvest_calls == []
+    for slot_res in res_u["slot_results"]:
+        assert slot_res["waves"] == 0
+        assert slot_res["failed_legs"] == 2
+        assert slot_res["stop_reason"] == "consecutive_failures"
+    st_u = _delphi(proj_unstarted, "status", run_id=run_u)
+    assert st_u["relay_progress"]["pool_consecutive_stalls"] == 0
+    for s_idx in (1, 2):
+        meta = json.loads((relay_dir_u / "islands" / f"slot-{s_idx:02d}" / "meta.json").read_text())
+        assert meta["stalls"] == 0
+    for w in st_u["workers"]:
+        assert w["status"] == "not_started"
+        assert w["retired_reason"] is None
+    assert not (relay_dir_u / "legs").exists() or list((relay_dir_u / "legs").iterdir()) == []
+    for leg_dir in (relay_dir_u / "host-legs").iterdir():
+        assert not (leg_dir / "seed_snapshot").exists()
+
+    proj_br = _init_git_repo(
+        tmp_path / "finally-bridge-err",
+        {
+            ".gitignore": ".work/\n.kvasir/\n",
+            "solver.py": "def solve():\n    return 100.0\n",
+            "eval.py": "import solver\nprint(f'kvasir_score={solver.solve()}')\n",
+        },
+    )
+    op_br = _delphi(
+        proj_br,
+        "open",
+        mode="relay_climb",
+        goal="Transient finally bridge error must not kill slot with slot_exception",
+        request_id="open-br-1",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{shlex.quote(sys.executable)} eval.py",
+            "direction": "minimize",
+            "worker_count": 1,
+            "max_total_workers": 2,
+            "stagger_seconds": 0,
+            "referee_enabled": False,
+        },
+    )
+    assert op_br["ok"], op_br
+    br_logs: list[str] = []
+    flaky_state = {"harvest_calls": 0, "record_end_calls": 0}
+
+    async def flaky_record(self, agent_id: str, status: str, **kwargs: Any) -> dict[str, Any]:
+        if status == "ended" and flaky_state["record_end_calls"] == 0:
+            flaky_state["record_end_calls"] += 1
+            raise RuntimeError("transient record bridge error")
+        return await orig_record(self, agent_id, status, **kwargs)
+
+    async def flaky_harvest(self, agent_id: str, **kwargs: Any) -> dict[str, Any]:
+        flaky_state["harvest_calls"] += 1
+        if flaky_state["harvest_calls"] == 1:
+            raise RuntimeError("transient harvest bridge error")
+        return await orig_harvest(self, agent_id, **kwargs)
+
+    monkeypatch.setattr(relay_wf.CliBridge, "record", flaky_record)
+    monkeypatch.setattr(relay_wf.CliBridge, "relay_harvest", flaky_harvest)
+
+    def ok_worker(**_kw: Any):
+        async def _run():
+            return {"outcome": "completed", "best_score": None, "evals_run": 0, "summary": "ok"}
+
+        return _run()
+
+    res_br = asyncio.run(
+        relay_wf.run_relay_workflow(
+            {**op_br["workflow_args"], "python": sys.executable},
+            agent=ok_worker,
+            phase=lambda _n: None,
+            log=br_logs.append,
+            conversation_id="conv-br-1",
+            step_index=1,
+            stagger_slice_seconds=0.01,
+            pause_poll_seconds=0.05,
+        )
+    )
+    monkeypatch.undo()
+    assert res_br["ok"] is True, res_br
+    assert res_br["slot_results"][0]["stop_reason"] == "budget_exhausted"
+    assert res_br["slot_results"][0]["waves"] == 2
+    assert any("transient harvest bridge error" in entry for entry in br_logs)
+    assert any("transient record bridge error" in entry for entry in br_logs)
+    assert not (Path(op_br["relay_dir"]) / "legs").exists() or list((Path(op_br["relay_dir"]) / "legs").iterdir()) == []
+
+    proj_br2 = _init_git_repo(
+        tmp_path / "finally-bridge-persist",
+        {
+            ".gitignore": ".work/\n.kvasir/\n",
+            "solver.py": "def solve():\n    return 100.0\n",
+            "eval.py": "import solver\nprint(f'kvasir_score={solver.solve()}')\n",
+        },
+    )
+    op_br2 = _delphi(
+        proj_br2,
+        "open",
+        mode="relay_climb",
+        goal="Repeated finally bridge errors stop at MAX_CONSECUTIVE_FAILURES instead of slot_exception",
+        request_id="open-br-2",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{shlex.quote(sys.executable)} eval.py",
+            "direction": "minimize",
+            "worker_count": 1,
+            "max_total_workers": 4,
+            "stagger_seconds": 0,
+            "referee_enabled": False,
+        },
+    )
+
+    async def always_fail_harvest(self, agent_id: str, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("persistent harvest error")
+
+    monkeypatch.setattr(relay_wf.CliBridge, "relay_harvest", always_fail_harvest)
+    res_br2 = asyncio.run(
+        relay_wf.run_relay_workflow(
+            {**op_br2["workflow_args"], "python": sys.executable},
+            agent=ok_worker,
+            phase=lambda _n: None,
+            log=lambda *_a: None,
+            conversation_id="conv-br-2",
+            step_index=1,
+            stagger_slice_seconds=0.01,
+            pause_poll_seconds=0.05,
+        )
+    )
+    monkeypatch.undo()
+    assert res_br2["ok"] is True, res_br2
+    assert res_br2["slot_results"][0]["stop_reason"] == "consecutive_failures"
+    assert res_br2["slot_results"][0]["waves"] == 2
+
+
+def test_async_resume_loads_persisted_instructions_and_falls_back_cleanly(tmp_path):
+    async_wf = importlib.import_module("delphi.gestalt-work.async_workflow")
+
+    project = tmp_path / "async-persisted-instr"
+    project.mkdir()
+    opened = _delphi(
+        project,
+        "open",
+        mode="async_collaboration",
+        goal="Preserve full prepared instructions on async workflow resume",
+        request_id="open-as-instr",
+        input={"worker_count": 2},
+    )
+    assert opened["ok"], opened
+    run_id = opened["run_id"]
+
+    p1 = _delphi(project, "prepare", run_id=run_id, agent_id="worker-1", request_id="pre-i1")
+    p2 = _delphi(project, "prepare", run_id=run_id, agent_id="worker-2", request_id="pre-i2")
+    assert p1["ok"] and p2["ok"]
+    instr1 = Path(p1["receipt_path"]).with_name("instructions.md")
+    instr2 = Path(p2["receipt_path"]).with_name("instructions.md")
+    assert instr1.is_file() and instr2.is_file()
+    instr2.unlink()
+
+    seen_prompts: dict[str, str] = {}
+
+    def capture_agent(*, prompt: str, schema: dict, role: str, type_name: str, workspace: str, model: str):
+        aid = role.split()[-1]
+        seen_prompts[aid] = prompt
+
+        async def _run():
+            target = p1["file_path"] if aid == "worker-1" else p2["file_path"]
+            Path(target).write_text(f"# {aid} deliverable\n", encoding="utf-8")
+            return {"status": "completed", "file_path": target, "summary": f"done {aid}"}
+
+        return _run()
+
+    handoff = asyncio.run(
+        async_wf.run_async_workflow(
+            {
+                **opened["workflow_args"],
+                "python": sys.executable,
+                "worker_tasks": {
+                    "worker-1": "Audit auth token expiry",
+                    "worker-2": "Fallback worker focus",
+                },
+            },
+            agent=capture_agent,
+            phase=lambda _n: None,
+            log=lambda *_a: None,
+            conversation_id="conv-as-instr",
+            step_index=1,
+        )
+    )
+    assert handoff["ok"] is True, handoff
+    assert "CLI fallback argv:" in seen_prompts["worker-1"]
+    assert "Input templates directory:" in seen_prompts["worker-1"]
+    assert "Template files:" in seen_prompts["worker-1"]
+    assert "Initial direction:" in seen_prompts["worker-1"]
+    assert seen_prompts["worker-1"].count("Current focused contribution: Audit auth token expiry") == 1
+
+    assert "Fallback CLI call JSON:" in seen_prompts["worker-2"]
+    assert "Current focused contribution: Fallback worker focus" in seen_prompts["worker-2"]
+
+    instr1.write_text(
+        instr1.read_text(encoding="utf-8") + "\nCurrent focused contribution: Audit auth token expiry\n",
+        encoding="utf-8",
+    )
+    reconciled_dedup = async_wf._reconcile_prepared_instructions(
+        {"agent_id": "worker-1", "receipt_path": p1["receipt_path"], "file_path": p1["file_path"]},
+        goal="Preserve full prepared instructions on async workflow resume",
+        project=project,
+        run_id=run_id,
+        task_override="Audit auth token expiry",
+    )
+    assert reconciled_dedup.count("Current focused contribution: Audit auth token expiry") == 1

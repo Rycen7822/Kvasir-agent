@@ -72,11 +72,24 @@ def _reconcile_prepared_instructions(
     run_id: str,
     task_override: str | None,
 ) -> str:
+    raw_anchor = str(existing.get("receipt_path") or existing.get("file_path") or "").strip()
+    worker_dir = Path(raw_anchor).parent if raw_anchor else None
+    instructions_path = (worker_dir / "instructions.md") if worker_dir is not None else None
+    if instructions_path is not None and instructions_path.is_file():
+        try:
+            persisted = instructions_path.read_text(encoding="utf-8")
+        except OSError:
+            persisted = ""
+        if persisted.strip():
+            body = persisted.rstrip() + "\n"
+            if task_override:
+                marker = f"Current focused contribution: {task_override}"
+                if marker not in body:
+                    body += f"\n{marker}\n"
+            return body
     policy = _POLICY_PATH.read_text(encoding="utf-8") if _POLICY_PATH.is_file() else ""
-    receipt_path = str(existing.get("receipt_path") or "")
-    worker_dir = Path(receipt_path).parent if receipt_path else Path(str(existing.get("file_path") or "")).parent
-    call_json = worker_dir / "call.json"
-    cli_hint = f"\nFallback CLI call JSON: {call_json}\n" if call_json.is_file() else ""
+    call_json = (worker_dir / "call.json") if worker_dir is not None else None
+    cli_hint = f"\nFallback CLI call JSON: {call_json}\n" if (call_json is not None and call_json.is_file()) else ""
     task_line = f"\nCurrent focused contribution: {task_override}\n" if task_override else ""
     return (
         f"# Gestalt-Work: {existing['agent_id']}\n\nOriginal task:\n{goal}\n\n"
