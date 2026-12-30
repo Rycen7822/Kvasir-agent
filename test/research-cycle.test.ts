@@ -1150,3 +1150,264 @@ test('finish separates non-completed denominator runs into attempt_receipts, rep
   assert.ok(badById.get('FINAL').run_ids.includes(failRunId));
   assert.ok(badClaimMap.editorial_gaps.includes(`incumbent_run_not_completed:${failRunId}`));
 });
+
+test('resume on expired or mid-receipt-expiring deadline never locks tools and terminal stop restores tools',async t=>{
+  const lockExists=(dir:string)=>access(join(dir,'writer.lock')).then(()=>true,()=>false);
+  const {project,ctx,cycle,backend,active}=await setup(t,async()=>reply('Advisory'));
+  const expiredStore=await CycleStore.create(project,'Already expired',{rounds:3,minutes:5,launches:1},['read','bash','ka_experiment']);
+  expiredStore.state.status='paused';
+  expiredStore.state.deadline=Date.now()-1_000;
+  await expiredStore.save();
+  await expiredStore.release();
+
+  const resExpired=await cycle.resume(ctx,expiredStore.state.id);
+  assert.equal(resExpired.status,'limited');
+  assert.deepEqual(active(),['read','bash','ka_experiment']);
+  assert.equal(await lockExists(expiredStore.directory),false);
+
+  const origCall=backend.call.bind(backend);
+  backend.call=async(name:string,args:Payload)=>{
+    if(name==='ka_research_status' && args.run_id){
+      await new Promise(resolve=>setTimeout(resolve,80));
+    }
+    return origCall(name,args);
+  };
+  const racingStore=await CycleStore.create(project,'Expires during receipts',{rounds:3,minutes:5,launches:1},['read','bash','ka_experiment']);
+  const runKey=`${racingStore.state.id}-r1`;
+  racingStore.state.status='paused';
+  racingStore.state.requests=[{key:runKey,runId:'run_race_1'}];
+  racingStore.state.deadline=Date.now()+20;
+  await racingStore.save();
+  await racingStore.release();
+  backend.runs.set('run_race_1',{run_id:'run_race_1',status:'running'});
+
+  const resRacing=await cycle.resume(ctx,racingStore.state.id);
+  assert.equal(resRacing.status,'limited');
+  assert.deepEqual(active(),['read','bash','ka_experiment']);
+  assert.equal(await lockExists(racingStore.directory),false);
+
+  (cycle as any).pi.setActiveTools(['ka_research_step','read']);
+  assert.deepEqual(active(),['ka_research_step','read']);
+  const stopped=await cycle.stop();
+  assert.equal(stopped.status,'limited');
+  assert.deepEqual(active(),['read','bash','ka_experiment']);
+  assert.equal(await lockExists(racingStore.directory),false);
+});
+
+test('decision blocks promoting narrowed_diagnostic or secondary_only prior rounds even when scopeStatus is omitted or reset to original',async t=>{
+  const {cycle,ctx}=await setup(t,async role=>reply(role==='critic'?'Advisory':'Completed round.'));
+  await cycle.start(ctx,'Enforce prior round scope on incumbent promotion',{rounds:5,minutes:10,launches:2});
+
+  await cycle.decision('execute','Run diagnostic subset check',ctx,undefined,{
+    direction:'d1',intent:'discriminate',scopeStatus:'narrowed_diagnostic',
+  });
+  await cycle.boundary(boundary(),ctx);
+
+  await assert.rejects(
+    cycle.decision('finish','Try promoting diagnostic round on finish',ctx,undefined,{
+      incumbent:{summary:'Diagnostic mirage',metric:'0.99'},
+    }),
+    /narrowed_diagnostic/,
+  );
+  assert.equal(cycle.store!.state.incumbent,undefined);
+  assert.equal(cycle.store!.state.ledger![0].incumbent,undefined);
+
+  await assert.rejects(
+    cycle.decision('execute','Try promoting diagnostic round while setting next scope original',ctx,undefined,{
+      direction:'d1',intent:'explore_new',scopeStatus:'original',
+      incumbent:{summary:'Diagnostic mirage 2',metric:'0.99'},
+    }),
+    /narrowed_diagnostic/,
+  );
+  assert.equal(cycle.store!.state.incumbent,undefined);
+  assert.equal(cycle.store!.state.ledger![0].incumbent,undefined);
+  assert.equal(cycle.store!.state.round,1);
+
+  await cycle.decision('execute','Run secondary metric round',ctx,undefined,{
+    direction:'d1',intent:'discriminate',scopeStatus:'secondary_only',
+  });
+  await cycle.boundary(boundary(),ctx);
+
+  await assert.rejects(
+    cycle.decision('finish','Try promoting secondary_only round on finish',ctx,undefined,{
+      incumbent:{summary:'Secondary mirage',metric:'0.98'},
+    }),
+    /secondary_only/,
+  );
+  assert.equal(cycle.store!.state.incumbent,undefined);
+  assert.equal(cycle.store!.state.ledger![1].incumbent,undefined);
+
+  await cycle.decision('execute','Run full original target benchmark',ctx,undefined,{
+    direction:'d1',intent:'verify_robustness',scopeStatus:'original',
+  });
+  await cycle.boundary(boundary(),ctx);
+
+  const fin=await cycle.decision('finish','Verified on original target.',ctx,undefined,{
+    incumbent:{summary:'Verified original winner',metric:'0.93'},
+  });
+  assert.equal(fin.status,'completed');
+  const finalState=cycle.store!.state;
+  assert.equal(finalState.incumbent?.round,3);
+  assert.equal(finalState.ledger![2].incumbent,true);
+});
+
+test('writer.lock is released after pause, finish, limit, interrupt, and stop, allowing another cycle host to resume safely',async t=>{
+  const lockExists=(dir:string)=>access(join(dir,'writer.lock')).then(()=>true,()=>false);
+  const project=await mkdtemp(join(tmpdir(),'kvasir-lock-lifecycle-'));
+  t.after(async()=>{await rm(project,{recursive:true,force:true});});
+
+  const makeHost=(worker:Worker)=>{
+    let activeTools=['read','bash','ka_experiment'];
+    const pi={
+      getAllTools:()=>[{name:'read'}],
+      getActiveTools:()=>activeTools,
+      setActiveTools:(tools:string[])=>{activeTools=[...tools];},
+      sendMessage:()=>{},
+    } as unknown as ExtensionAPI;
+    const ctx={
+      cwd:project,
+      abort:()=>{},
+      sessionManager:{getSessionFile:()=>'/session/host.jsonl'},
+    } as unknown as ExtensionCommandContext;
+    const backend=new RecordedBackend();
+    const cycle=new ResearchCycle(pi,backend,worker);
+    t.after(async()=>{await cycle.shutdown();});
+    return {cycle,ctx,backend,active:()=>activeTools};
+  };
+
+  let startedExec!:()=>void, releaseExec!:()=>void;
+  const execBegun=new Promise<void>(resolve=>{startedExec=resolve;});
+  const execPending=new Promise<void>(resolve=>{releaseExec=resolve;});
+
+  const host1=makeHost(async()=>reply('Host 1 reply'));
+  const host2=makeHost(async role=>{
+    if(role==='executor'){ startedExec(); await execPending; }
+    return reply('Host 2 reply');
+  });
+
+  await host1.cycle.start(host1.ctx,'Cross-session handoff',{rounds:4,minutes:10,launches:2});
+  const cid=host1.cycle.store!.state.id;
+  const dir=host1.cycle.store!.directory;
+  assert.equal(await lockExists(dir),true);
+
+  await host1.cycle.pause();
+  assert.equal(host1.cycle.status().status,'paused');
+  assert.equal(await lockExists(dir),false);
+
+  await host2.cycle.resume(host2.ctx,cid);
+  assert.equal(host2.cycle.status().status,'active');
+  assert.equal(await lockExists(dir),true);
+
+  await assert.rejects(host1.cycle.stop(),/already owned/);
+  assert.equal(await lockExists(dir),true);
+
+  await host1.cycle.shutdown();
+  assert.equal(await lockExists(dir),true);
+  assert.equal(JSON.parse(await readFile(join(dir,'state.json'),'utf8')).status,'active');
+
+  const inv=host2.cycle.decision('execute','Long round',host2.ctx);
+  await execBegun;
+  await host2.cycle.pause();
+  assert.equal(host2.cycle.active,true);
+  assert.equal(await lockExists(dir),true);
+  releaseExec();
+  await inv;
+  await host2.cycle.boundary(boundary(),host2.ctx);
+  assert.equal(host2.cycle.status().status,'paused');
+  assert.equal(await lockExists(dir),false);
+
+  const stoppedPaused=await host2.cycle.stop();
+  assert.equal(stoppedPaused.status,'stopped');
+  assert.equal(await lockExists(dir),false);
+  assert.equal(JSON.parse(await readFile(join(dir,'state.json'),'utf8')).status,'stopped');
+
+  const host3=makeHost(async()=>reply('Host 3 reply'));
+  await host3.cycle.start(host3.ctx,'Terminal transitions release lock',{rounds:2,minutes:10,launches:1});
+  const dir3=host3.cycle.store!.directory;
+  await host3.cycle.decision('finish','Completed cleanly.',host3.ctx);
+  assert.equal(await lockExists(dir3),false);
+
+  await host3.cycle.start(host3.ctx,'Budget limit releases lock',{rounds:1,minutes:10,launches:1});
+  const dir4=host3.cycle.store!.directory;
+  host3.cycle.store!.state.deadline=Date.now()-1;
+  await assert.rejects(host3.cycle.decision('execute','Over budget',host3.ctx),/Research budget exhausted/);
+  assert.equal(host3.cycle.status().status,'limited');
+  assert.equal(await lockExists(dir4),false);
+
+  await host3.cycle.start(host3.ctx,'Provider error interrupt releases lock',{rounds:2,minutes:10,launches:1});
+  const dir5=host3.cycle.store!.directory;
+  await host3.cycle.boundary({message:{role:'assistant',content:[],stopReason:'error',errorMessage:'Boom'},messageEntryId:'e1'} as unknown as TurnEndEvent,host3.ctx);
+  assert.equal(host3.cycle.status().status,'interrupted');
+  assert.equal(await lockExists(dir5),false);
+
+  await host3.cycle.start(host3.ctx,'No-tool-call pause releases lock',{rounds:2,minutes:10,launches:1});
+  const dir6=host3.cycle.store!.directory;
+  await host3.cycle.boundary({message:{role:'assistant',content:[{type:'text',text:'No decision'}],stopReason:'stop'},messageEntryId:'e2'} as unknown as TurnEndEvent,host3.ctx);
+  assert.equal(host3.cycle.status().status,'paused');
+  assert.equal(await lockExists(dir6),false);
+
+  let stopStarted!:()=>void;
+  const stopBegun=new Promise<void>(resolve=>{stopStarted=resolve;});
+  const host4=makeHost(async(role,_prompt,options)=>{
+    if(role==='critic') return reply('Advisory');
+    stopStarted();
+    await new Promise<void>((_resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('Aborted')),{once:true}));
+    return reply('Unreachable');
+  });
+  await host4.cycle.start(host4.ctx,'Stop mid-execution releases after investigation settles',{rounds:2,minutes:10,launches:1});
+  const dir7=host4.cycle.store!.directory;
+  const activeInv=host4.cycle.decision('execute','Running work',host4.ctx);
+  await stopBegun;
+  await host4.cycle.stop();
+  await activeInv;
+  assert.equal(host4.cycle.status().status,'stopped');
+  assert.equal(await lockExists(dir7),false);
+});
+
+test('Backend decodes multi-byte UTF-8 stdout and stderr cleanly across split chunks without U+FFFD corruption',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'kvasir-backend-utf8-'));
+  t.after(async()=>{await rm(dir,{recursive:true,force:true});});
+  const fakePy=join(dir,'fake_backend.py');
+  await writeFile(
+    fakePy,
+    [
+      '#!/usr/bin/env python3',
+      'import json, sys, time',
+      'req = json.loads(sys.stdin.read())',
+      'if req.get("mode") == "stderr":',
+      '    msg = ("错误诊断🧪" * 300).encode("utf-8")',
+      '    sys.stderr.buffer.write(msg[:1])',
+      '    sys.stderr.buffer.flush()',
+      '    time.sleep(0.02)',
+      '    sys.stderr.buffer.write(msg[1:])',
+      '    sys.stderr.buffer.flush()',
+      '    sys.exit(1)',
+      'text = ("中文测试数据🔬" * 5000)',
+      'raw = json.dumps({"ok": True, "text": text}, ensure_ascii=False).encode("utf-8")',
+      'cut = raw.index("中".encode("utf-8")) + 1',
+      'cut2 = raw.index("🔬".encode("utf-8")) + 2',
+      'for part in (raw[:cut], raw[cut:cut2], raw[cut2:]):',
+      '    sys.stdout.buffer.write(part)',
+      '    sys.stdout.buffer.flush()',
+      '    time.sleep(0.02)',
+    ].join('\n') + '\n',
+  );
+  await chmod(fakePy,0o755);
+
+  const backend=new Backend(fakePy);
+  const expected='中文测试数据🔬'.repeat(5000);
+  const res=await backend.request({mode:'stdout'});
+  assert.equal(res.ok,true);
+  assert.equal(res.text,expected);
+  assert.equal(res.text.includes('\uFFFD'),false);
+
+  await assert.rejects(
+    backend.request({mode:'stderr'}),
+    (err:unknown)=>{
+      assert.ok(err instanceof Error);
+      assert.ok(err.message.includes('错误诊断🧪'));
+      assert.equal(err.message.includes('\uFFFD'),false);
+      return true;
+    },
+  );
+});

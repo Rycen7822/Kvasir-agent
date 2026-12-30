@@ -24,6 +24,8 @@ export class Backend {
       const timer = setTimeout(() => { failure = new Error("Kvasir backend timed out"); child.kill("SIGKILL"); }, 60_000);
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
       child.stdout.on("data", chunk => {
         stdout += chunk;
         if (stdout.length > 2_000_000) { failure = new Error("Backend response exceeds limit"); child.kill("SIGKILL"); }

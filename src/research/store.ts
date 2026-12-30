@@ -436,6 +436,7 @@ export class CycleStore {
   readonly directory: string;
   readonly state: CycleState;
   constructor(directory: string, state: CycleState) { this.directory = directory; this.state = state; }
+  get isLocked() { return this.locked; }
 
   static async create(
     project: string,
@@ -628,7 +629,7 @@ export class CycleStore {
   }
 
   async release() {
-    try { await this.writing; }
+    try { await this.writing.catch(() => {}); }
     finally {
       if (this.locked) {
         this.locked = false;

@@ -446,6 +446,7 @@ export class ResearchCycle {
   private deadlineTimer?: ReturnType<typeof setTimeout>;
   private investigation?: Promise<void>;
   private closing?: Promise<void>;
+  private lockHolders = 0;
 
   private pi: ExtensionAPI;
   private backend: Backend;
@@ -453,7 +454,24 @@ export class ResearchCycle {
   constructor(pi: ExtensionAPI, backend: Backend, worker: Worker) { this.pi = pi; this.backend = backend; this.worker = worker; }
   get active() { return this.store?.state.status === "active"; }
 
+  private canRelease(store = this.store): boolean {
+    return Boolean(
+      store &&
+      store === this.store &&
+      store.isLocked &&
+      !this.active &&
+      !this.busy &&
+      !this.investigation &&
+      !this.preparing &&
+      !this.closing &&
+      this.lockHolders === 0,
+    );
+  }
+  private async releaseIfIdle(store = this.store) {
+    if (this.canRelease(store)) await store!.release();
+  }
   private activate() {
+    if (!this.active) { this.restore(); return; }
     this.pi.setActiveTools(["ka_research_step", ...this.pi.getAllTools().filter(tool => tool.name === "read").map(tool => tool.name)]);
   }
   private restore() {
@@ -467,11 +485,14 @@ export class ResearchCycle {
       if (!this.active) return;
       if (Date.now() < this.store!.state.deadline) { this.armDeadline(ctx); return; }
       const store = this.store!;
-      this.cancellation.abort(); ctx.abort();
-      this.closing = this.limit().then(() => this.stopRuns(store)).catch(async error => {
+      this.cancellation.abort(); ctx.abort?.();
+      this.closing = this.limit(false).then(() => this.stopRuns(store)).catch(async error => {
         store.state.error = `Time limit reached; cleanup requires attention: ${String(error)}`;
         await store.save().catch(() => {});
-      }).finally(() => { this.closing = undefined; });
+      }).finally(async () => {
+        this.closing = undefined;
+        await this.releaseIfIdle(store);
+      });
     }, Math.max(1, Math.min(remaining, 2_147_483_647)));
     this.deadlineTimer.unref();
   }
@@ -487,12 +508,20 @@ export class ResearchCycle {
     const ready = await this.backend.call("ka_research_status", { project: ctx.cwd });
     if (!ready.ok) throw new Error("Initialize this project manually before starting a research cycle");
     await this.store?.release();
-    this.store = await CycleStore.create(ctx.cwd, goal, limits, this.pi.getActiveTools(), contract);
-    this.store.state.sessionFile = ctx.sessionManager.getSessionFile();
-    this.cancellation = new AbortController(); this.armDeadline(ctx); this.activate();
-    await this.prepare(ctx);
-    if (this.active) { this.bootstrap = true; this.pi.sendMessage(this.marker(), { triggerTurn: true }); }
-    return this.status();
+    const store = await CycleStore.create(ctx.cwd, goal, limits, this.pi.getActiveTools(), contract);
+    this.store = store;
+    this.lockHolders++;
+    try {
+      store.state.sessionFile = ctx.sessionManager.getSessionFile();
+      this.cancellation = new AbortController(); this.armDeadline(ctx); this.activate();
+      await this.prepare(ctx);
+      if (this.active) { this.bootstrap = true; this.pi.sendMessage(this.marker(), { triggerTurn: true }); }
+      else { await this.closing; this.restore(); }
+      return this.status();
+    } finally {
+      this.lockHolders--;
+      await this.releaseIfIdle(store);
+    }
   }
 
   async resume(ctx: ExtensionCommandContext, id: string) {
@@ -503,21 +532,47 @@ export class ResearchCycle {
     const store = await CycleStore.load(ctx.cwd, id);
     if (["completed", "stopped", "limited"].includes(store.state.status)) throw new Error("This research cycle has ended; start a new bounded cycle");
     await store.acquire(); this.store = store;
-    this.store.state.previousTools = this.pi.getActiveTools();
-    this.store.state.status = "active"; this.store.state.pauseRequested = false;
-    this.cancellation = new AbortController();
-    this.armDeadline(ctx);
+    this.lockHolders++;
     try {
-      const receipts = await this.receipts();
-      await store.file("recovery.md", JSON.stringify(receipts, null, 2));
-    } catch (error) { await this.interrupt(error); throw error; }
-    if (store.state.phase === "executing") {
-      store.state.error = "Prior executor interrupted; inspect saved handover/session and existing runs before another investigation.";
-      store.state.phase = "ready";
+      store.state.previousTools = this.pi.getActiveTools();
+      if (store.exhausted()) {
+        await this.limit();
+        return this.status();
+      }
+      store.state.status = "active"; store.state.pauseRequested = false;
+      this.cancellation = new AbortController();
+      this.armDeadline(ctx);
+      try {
+        const receipts = await this.receipts();
+        if (this.active) await store.file("recovery.md", JSON.stringify(receipts, null, 2));
+      } catch (error) { await this.interrupt(error); throw error; }
+      if (!this.active) {
+        await this.closing;
+        this.restore();
+        return this.status();
+      }
+      if (store.exhausted()) {
+        await this.limit();
+        return this.status();
+      }
+      if (store.state.phase === "executing") {
+        store.state.error = "Prior executor interrupted; inspect saved handover/session and existing runs before another investigation.";
+        store.state.phase = "ready";
+      }
+      await store.save();
+      if (!this.active) {
+        await this.closing;
+        this.restore();
+        return this.status();
+      }
+      this.activate(); await this.prepare(ctx);
+      if (this.active) { this.bootstrap = true; this.pi.sendMessage(this.marker(), { triggerTurn: true }); }
+      else { await this.closing; this.restore(); }
+      return this.status();
+    } finally {
+      this.lockHolders--;
+      await this.releaseIfIdle(store);
     }
-    await store.save(); this.activate(); await this.prepare(ctx);
-    if (this.active) { this.bootstrap = true; this.pi.sendMessage(this.marker(), { triggerTurn: true }); }
-    return this.status();
   }
 
   status() {
@@ -532,35 +587,78 @@ export class ResearchCycle {
 
   async pause() {
     if (!this.store || !this.active) return this.status();
-    this.store.state.pauseRequested = true;
-    if (!this.busy && this.store.state.phase !== "executing") {
-      this.store.state.status = "paused"; this.cancellation.abort(); this.restore();
+    const store = this.store;
+    this.lockHolders++;
+    try {
+      store.state.pauseRequested = true;
+      if (!this.busy && store.state.phase !== "executing") {
+        store.state.status = "paused"; this.cancellation.abort(); this.restore();
+        await this.preparing?.catch(() => {});
+      }
+      await store.save();
+      return this.status();
+    } finally {
+      this.lockHolders--;
+      await this.releaseIfIdle(store);
     }
-    await this.store.save(); return this.status();
   }
 
   async stop() {
     if (!this.store) return this.status();
-    if (["completed", "limited", "stopped"].includes(this.store.state.status)) {
-      await this.closing; await this.stopRuns(); return this.status();
+    const store = this.store;
+    this.lockHolders++;
+    try {
+      await this.closing;
+      if (["completed", "limited", "stopped"].includes(store.state.status)) {
+        if (store.state.requests.length) {
+          if (!store.isLocked) await store.acquire();
+          await this.stopRuns(store);
+        }
+        return this.status();
+      }
+      if (!store.isLocked) {
+        await store.acquire();
+        const latest = await CycleStore.load(store.state.project, store.state.id);
+        const prevTools = store.state.previousTools;
+        const target = store.state as unknown as Record<string, unknown>;
+        for (const key of Object.keys(target)) delete target[key];
+        Object.assign(store.state, latest.state, { previousTools: prevTools });
+        if (["completed", "limited", "stopped"].includes(store.state.status)) {
+          if (store.state.requests.length) await this.stopRuns(store);
+          return this.status();
+        }
+      }
+      store.state.status = "stopped"; this.cancellation.abort();
+      await this.preparing?.catch(() => {});
+      await store.save(); await this.stopRuns(store);
+      return this.status();
+    } finally {
+      this.lockHolders--;
+      this.restore();
+      await this.releaseIfIdle(store);
     }
-    this.store.state.status = "stopped"; this.cancellation.abort();
-    try { await this.store.save(); await this.stopRuns(); } finally { this.restore(); }
-    return this.status();
   }
 
   async shutdown() {
     if (!this.store) return;
+    const store = this.store;
+    this.lockHolders++;
     try {
       this.cancellation.abort();
+      const ownsCycle = this.active || this.busy || Boolean(this.investigation || this.preparing || this.closing) || store.isLocked;
+      if (!ownsCycle) return;
       if (this.active) {
-        this.store.state.status = "interrupted"; await this.store.save();
+        store.state.status = "interrupted"; await store.save();
       }
       await this.investigation;
       await this.preparing?.catch(() => {});
       await this.closing;
-      await this.stopRuns();
-    } finally { this.restore(); await this.store.release(); }
+      if (store.isLocked) await this.stopRuns(store);
+    } finally {
+      this.lockHolders--;
+      this.restore();
+      await this.releaseIfIdle(store);
+    }
   }
 
   async detach() {
@@ -570,10 +668,11 @@ export class ResearchCycle {
 
   private async interrupt(error: unknown) {
     if (!this.store) return;
-    if (this.active) this.store.state.status = "interrupted";
-    this.store.state.error = String(error).slice(0, 2000);
+    const store = this.store;
+    if (this.active) store.state.status = "interrupted";
+    store.state.error = String(error).slice(0, 2000);
     this.cancellation.abort();
-    try { await this.store.save(); } finally { this.restore(); }
+    try { await store.save(); } finally { this.restore(); await this.releaseIfIdle(store); }
   }
 
   async input(event: { source: string; text: string }) {
@@ -610,7 +709,7 @@ export class ResearchCycle {
     if (this.active && this.store.state.phase === "deciding" && event.message.role === "assistant" && !event.message.content.some(item => item.type === "toolCall")) {
       this.store.state.status = "paused";
       this.store.state.error = "Actor returned without an execute/finish decision; paused without retrying.";
-      await this.store.save(); this.restore();
+      await this.store.save(); this.restore(); await this.releaseIfIdle(this.store);
     }
     if (this.bootstrap) {
       this.bootstrap = false;
@@ -645,10 +744,15 @@ export class ResearchCycle {
         throw new Error(`Invalid run_id: ${rid}`);
       }
     }
+    const prev = (store.state.ledger || []).find(entry => entry.round === store.state.round);
+    const effectiveScope =
+      options?.scopeStatus === "narrowed_diagnostic" || options?.scopeStatus === "secondary_only"
+        ? options.scopeStatus
+        : prev?.scopeStatus;
     validateDirectionGate(store.state, {
       direction: options?.direction,
       decision: action === "execute" ? options?.decision : undefined,
-      scopeStatus: options?.scopeStatus,
+      scopeStatus: effectiveScope,
       incumbent: options?.incumbent,
     });
     if (options?.incumbent) {
@@ -675,7 +779,6 @@ export class ResearchCycle {
       (options?.diagnosticLead && !options.diagnosticLead.gitRef),
     );
     const defaultGitRef = needGit ? await gitHead(store.state.project) : undefined;
-    const prev = (store.state.ledger || []).find(entry => entry.round === store.state.round);
     let ledgerChanged = false;
     if (prev && options?.prevOutcome) {
       prev.outcome = options.prevOutcome;
@@ -717,6 +820,7 @@ export class ResearchCycle {
     }
     if (ledgerChanged) await store.saveLedger();
     if (action === "finish") {
+      this.busy = true;
       try {
         let receipts = store.state.requests.length ? await this.receipts() : [];
         const runningIds = new Set(
@@ -848,6 +952,8 @@ export class ResearchCycle {
         }, null, 2) + "\n");
         const claimMapVerification = await this.verifyClaimMap(store.state.project, claimMapPath);
         if (!this.active) {
+          await this.closing;
+          this.restore();
           return {
             ok: true,
             status: store.state.status,
@@ -865,6 +971,13 @@ export class ResearchCycle {
           claim_map_verification: claimMapVerification,
         };
       } catch (error) { await this.interrupt(error); throw error; }
+      finally {
+        this.busy = false;
+        if (!this.active) {
+          this.restore();
+          await this.releaseIfIdle(store);
+        }
+      }
     }
     this.busy = true;
     let finished!: () => void;
@@ -993,7 +1106,18 @@ export class ResearchCycle {
         await store.saveLedger();
         store.state.phase = "ready"; await store.save();
       } catch (error) { await this.interrupt(error); throw error; }
-      finally { this.busy = false; finished(); this.investigation = undefined; if (!this.active) this.restore(); }
+      finally {
+        this.busy = false;
+        this.investigation = undefined;
+        try {
+          if (!this.active) {
+            this.restore();
+            await this.releaseIfIdle(store);
+          }
+        } finally {
+          finished();
+        }
+      }
     }
     return { ok: true, outcome, result_path: resultAbs, ledger_path: join(store.directory, "ledger.md"), cycle_id: store.state.id, round: store.state.round };
   }
@@ -1111,20 +1235,26 @@ export class ResearchCycle {
     }
   }
 
-  private async limit() {
-    this.store!.state.status = "limited";
-    const inc = this.store!.state.incumbent ? `\nCurrent incumbent: ${JSON.stringify(this.store!.state.incumbent)}\n` : "";
-    const lastResult = this.store!.state.result
-      ? await this.store!.resolvePath(this.store!.state.result).catch(() => this.store!.state.result!)
-      : join(this.store!.directory, this.store!.roundPath("result.md"));
-    await this.store!.file("report.md", `Research budget exhausted.\n\nLast result: ${lastResult}${inc}\nLedger: ${join(this.store!.directory, "ledger.md")}\nAn interrupted investigation may still be saving its partial handover.\n`);
-    await this.store!.save(); this.restore();
+  private async limit(release = true) {
+    const store = this.store!;
+    store.state.status = "limited";
+    const inc = store.state.incumbent ? `\nCurrent incumbent: ${JSON.stringify(store.state.incumbent)}\n` : "";
+    const lastResult = store.state.result
+      ? await store.resolvePath(store.state.result).catch(() => store.state.result!)
+      : join(store.directory, store.roundPath("result.md"));
+    await store.file("report.md", `Research budget exhausted.\n\nLast result: ${lastResult}${inc}\nLedger: ${join(store.directory, "ledger.md")}\nAn interrupted investigation may still be saving its partial handover.\n`);
+    await store.save(); this.restore();
+    if (release) await this.releaseIfIdle(store);
   }
 
   private async prepare(ctx: ExtensionContext) {
     if (this.preparing) return this.preparing;
+    const store = this.store;
     this.preparing = this.prepareObservation(ctx).catch(async error => { await this.interrupt(error); throw error; })
-      .finally(() => { this.preparing = undefined; });
+      .finally(async () => {
+        this.preparing = undefined;
+        await this.releaseIfIdle(store);
+      });
     return this.preparing;
   }
 
@@ -1169,13 +1299,17 @@ export class ResearchCycle {
     if (store.exhausted()) { await this.limit(); return; }
     if (store.state.goal !== selectionGoal) assessment += "\n\nUser instructions changed during selection; follow the latest goal above.";
     const currentReceipts = receipts.some(receipt => !TERMINAL.has(receipt.status)) ? await this.receipts() : receipts;
+    if (!this.active) { this.restore(); return; }
     const next = `rounds/${String(store.state.round + 1).padStart(4, "0")}`;
     const assessmentPath = await store.file(`${next}/assessment.md`, assessment + "\n\n## Original evidence\n" + evidence);
     const policy = await readFile(new URL("../../policies/actor.md", import.meta.url), "utf8");
     this.observation = `${policy}\n\n${facts(currentReceipts)}\n\n## Advisory critique\n${assessment}\nCritique file: ${assessmentPath}\n\n## Original selected evidence\n${evidence}\n`;
     const observationRel = `${next}/observation.md`;
     await store.file(observationRel, this.observation);
+    if (!this.active) { this.restore(); return; }
     store.state.observation = observationRel;
-    store.state.phase = "deciding"; await store.save(); this.activate();
+    store.state.phase = "deciding"; await store.save();
+    if (this.active) this.activate();
+    else this.restore();
   }
 }
