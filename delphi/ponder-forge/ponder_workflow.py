@@ -77,8 +77,9 @@ _GOAL_LINE_RE = re.compile(r"^Original question:\s*(.+)$", re.MULTILINE)
 _PROFILE_LINE_RE = re.compile(r"^Profile:\s*(.+)$", re.MULTILINE)
 _CONSTRAINTS_LINE_RE = re.compile(r"^Constraints:\s*(.+)$", re.MULTILINE)
 
+_NEW_BOARD_TASK_SCHEMA = _obj({"description": _S, "owners": _SL, "resolution": _enum(_RESOLUTIONS), "notes": _S}, ("description",))
 _BOARD_TASK_SCHEMA = _obj({"id": _S, "description": _S, "owners": _SL, "replace_owners": _B, "resolution": _enum(_RESOLUTIONS), "notes": _S})
-PLANNER_SCHEMA = _obj({"tasks": _arr(_BOARD_TASK_SCHEMA, minItems=1, maxItems=15), "rationale": _S}, ("tasks",))
+PLANNER_SCHEMA = _obj({"tasks": _arr(_NEW_BOARD_TASK_SCHEMA, minItems=1, maxItems=15), "rationale": _S}, ("tasks",))
 COORDINATOR_ACTION_SCHEMA = _obj(
     {
         "action": _enum(("dispatch_wave", "local_verify", "draft_and_verify", "partial_finish")),
@@ -219,6 +220,11 @@ def _extract_run_context(run_dir: Path, args: dict[str, Any]) -> dict[str, str]:
     return {"goal": goal or "(inspect controller.md for original question)", "profile": profile, "constraints": constraints, "controller_path": str(controller_path) if controller_path.is_file() else ""}
 
 
+def _load_full_reports(status: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_reports = _base.load_index_json(status.get("history_index_path")).get("reports")
+    return [r for r in raw_reports if isinstance(r, dict)] if isinstance(raw_reports, list) else list(status.get("reports") or [])
+
+
 def _load_full_board_and_claims(status: dict[str, Any], run_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     raw_board = _base.load_index_json(status.get("history_index_path")).get("task_board")
     task_board = raw_board if isinstance(raw_board, list) else list(status.get("task_board") or [])
@@ -232,14 +238,19 @@ def _load_full_board_and_claims(status: dict[str, Any], run_dir: Path) -> tuple[
     return task_board, claims
 
 
-def _normalize_board_updates(raw_items: Any) -> list[dict[str, Any]]:
+def _normalize_board_updates(raw_items: Any, *, valid_board_ids: set[str] | None = None) -> list[dict[str, Any]]:
     if not isinstance(raw_items, list):
         return []
     cleaned: list[dict[str, Any]] = []
     for item in raw_items:
         if not isinstance(item, dict):
             continue
-        entry = {k: item[k].strip() for k in ("id", "description") if isinstance(item.get(k), str) and item[k].strip()}
+        entry: dict[str, Any] = {}
+        if isinstance(raw_id := item.get("id"), str) and (tid := raw_id.strip()):
+            if valid_board_ids is None or tid in valid_board_ids:
+                entry["id"] = tid
+        if isinstance(raw_desc := item.get("description"), str) and (desc := raw_desc.strip()):
+            entry["description"] = desc
         if not entry:
             continue
         if owners := _base.clean_str_list(item.get("owners")):
@@ -262,9 +273,16 @@ def _normalize_claims(
     default_origins: list[str],
     valid_board_ids: set[str],
     valid_report_ids: set[str],
+    valid_claim_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if not isinstance(raw_claims, list):
         return []
+    batch_ids = {
+        str(item.get("claim_id") or "").strip()
+        for item in raw_claims
+        if isinstance(item, dict) and str(item.get("claim_id") or "").strip() and str(item.get("statement") or "").strip()
+    }
+    allowed_deps = (valid_claim_ids | batch_ids) if valid_claim_ids is not None else None
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in raw_claims:
@@ -288,7 +306,7 @@ def _normalize_claims(
             record["evidence_origins"] = origins
         if isinstance(btid := item.get("board_task_id") or default_board_task_id, str) and btid in valid_board_ids:
             record["board_task_id"] = btid
-        if deps := [d for d in _base.clean_str_list(item.get("depends_on")) if d != cid]:
+        if deps := [d for d in _base.clean_str_list(item.get("depends_on"), allowed=allowed_deps) if d != cid]:
             record["depends_on"] = deps
         for forbidden in _FORBIDDEN_CLAIM_TRUST_FIELDS:
             record.pop(forbidden, None)
@@ -603,10 +621,10 @@ class _PonderRunner:
             + (f"Profile: {self.run_ctx['profile']}\n" if self.run_ctx["profile"] else "")
             + (f"Constraints: {self.run_ctx['constraints']}\n" if self.run_ctx["constraints"] else "")
             + (f"Controller policy file: {self.run_ctx['controller_path']}\n" if self.run_ctx["controller_path"] else "")
-            + "\nDecompose the research question into concise, independent, verifiable sub-questions for the Ponder task board. Return structured JSON matching the schema."
+            + "\nDecompose the research question into concise, independent, verifiable sub-questions for the Ponder task board (omit `id`; the service assigns board task IDs). Return structured JSON matching the schema."
         )
         planned_raw, _ = await self._invoke(prompt, PLANNER_SCHEMA, "Wave 0 Planner", self.tiers["planner"])
-        tasks = _normalize_board_updates(planned_raw.get("tasks") if isinstance(planned_raw, dict) else []) or [{"description": self.run_ctx["goal"], "owners": [], "resolution": "open"}]
+        tasks = _normalize_board_updates(planned_raw.get("tasks") if isinstance(planned_raw, dict) else [], valid_board_ids=set()) or [{"description": self.run_ctx["goal"], "owners": [], "resolution": "open"}]
         res = await self.bridge.plan(tasks)
         if not res.get("ok"):
             raise RuntimeError(f"Wave 0 plan failed: {res.get('error')}")
@@ -631,7 +649,7 @@ class _PonderRunner:
             f"You are the fresh Ponder-Forge Coordinator (effort={self.config['effort']}).\nOriginal question: {self.run_ctx['goal']}\n"
             + (f"Constraints: {self.run_ctx['constraints']}\n" if self.run_ctx["constraints"] else "")
             + (f"Controller policy file: {self.run_ctx['controller_path']}\n" if self.run_ctx["controller_path"] else "")
-            + f"{budget_note}\nAnti-echo rule: count distinct primary origins, never worker headcount; follow-up waves automatically receive the Already-Held Sources Manifest; mark resolved board questions via `board_updates` before `draft_and_verify`.\n"
+            + f"{budget_note}\nAnti-echo rule: count distinct primary origins, never worker headcount; follow-up waves automatically receive the Already-Held Sources Manifest; mark resolved board questions via `board_updates` (use existing `task_board` `id` values to update tasks, omit `id` to add new tasks) before `draft_and_verify`.\n"
             + repair_block
             + "\n# Compact Run Status\n"
             + json.dumps(compact_status, ensure_ascii=False, indent=2)
@@ -701,7 +719,9 @@ class _PonderRunner:
         claims_registered: list[str] = []
         if pending_claims:
             refreshed = await self.bridge.status(limit=50)
-            valid_report_ids = {r["report_id"] for r in (refreshed.get("reports") or []) if r.get("report_id")} | {d["report_id"] for d in collected if d.get("report_id")}
+            _, existing_claims = _load_full_board_and_claims(refreshed, self.run_dir)
+            known_claim_ids = {c["claim_id"] for c in existing_claims if c.get("claim_id")}
+            valid_report_ids = {r["report_id"] for r in _load_full_reports(refreshed) if r.get("report_id")} | {d["report_id"] for d in collected if d.get("report_id")}
             for assignment, output, delivery in pending_claims:
                 normalized = _normalize_claims(
                     output.get("claims_extracted"),
@@ -710,12 +730,15 @@ class _PonderRunner:
                     default_origins=_base.clean_str_list(output.get("evidence_origins"), unique=False),
                     valid_board_ids=valid_board_ids,
                     valid_report_ids=valid_report_ids,
+                    valid_claim_ids=known_claim_ids,
                 )
                 if not normalized:
                     continue
                 reg = await self.bridge.update({"op": "register_claims", "claims": normalized})
                 if reg.get("ok"):
-                    claims_registered.extend(reg.get("registered") or [])
+                    registered = list(reg.get("registered") or [])
+                    claims_registered.extend(registered)
+                    known_claim_ids.update(registered)
                 else:
                     self.log(f"Wave {wave_index} register_claims warning for {assignment['agent']}: {reg.get('error')}")
 
@@ -785,11 +808,23 @@ class _PonderRunner:
 
         return {"assignment": assignment, "delivery": delivery, "reconciled": reconciled, "verdict_res": verdict_res, "cross_check_warnings": warnings}
 
-    async def _run_local_verify(self, *, conflict: str, report_ids: list[str], task_ids: list[str], registered_claim_ids: set[str]) -> None:
-        dedup_reports = _base.clean_str_list(report_ids)
+    async def _run_local_verify(
+        self,
+        *,
+        conflict: str,
+        report_ids: list[str],
+        report_producers: dict[str, str],
+        task_ids: list[str],
+        registered_claim_ids: set[str],
+    ) -> bool:
+        dedup_reports = _base.clean_str_list(report_ids, allowed=set(report_producers))
+        if len(dedup_reports) < 2 or len({report_producers[rid] for rid in dedup_reports}) < 2:
+            self.log(f"Wave {self.waves_used} local_verify skipped: requires >=2 valid reports from different assignments.")
+            return False
+        conflict_text = conflict.strip() or "Resolve conflict between reports"
         stage = await self._run_verifier_stage(
             mode="local",
-            verify_payload={"mode": "local", "conflict": conflict.strip(), "report_ids": dedup_reports, **({"task_ids": task_ids} if task_ids else {})},
+            verify_payload={"mode": "local", "conflict": conflict_text, "report_ids": dedup_reports, **({"task_ids": task_ids} if task_ids else {})},
             role_title=f"W{self.waves_used} Local Verifier",
             model=self.tiers["local_verifier"],
             schema=VERIFIER_RESULT_SCHEMA,
@@ -798,6 +833,7 @@ class _PonderRunner:
             strict_record=False,
         )
         self.log(f"Wave {self.waves_used} local_verify collected report {stage['delivery'].get('report_id')}.")
+        return True
 
     async def _finish_partial(self, reason: str, summary: str = "") -> dict[str, Any]:
         status = await self.bridge.status(limit=50)
@@ -820,7 +856,7 @@ class _PonderRunner:
             status = await self.bridge.status(limit=50)
             task_board, claims = _load_full_board_and_claims(status, self.run_dir)
             registered_ids = {c["claim_id"] for c in claims if c.get("claim_id")}
-            valid_report_ids = {r["report_id"] for r in (status.get("reports") or []) if r.get("report_id")}
+            valid_report_ids = {r["report_id"] for r in _load_full_reports(status) if r.get("report_id")}
 
             synth_mode_note = (
                 "Synthesize a complete, evidence-grounded Markdown answer into the draft path below.\n"
@@ -934,13 +970,15 @@ class _PonderRunner:
             task_board, claims = _load_full_board_and_claims(status, self.run_dir)
             coord = await self._run_coordinator(_compact_status_view(status, task_board, claims))
 
-            if board_updates := _normalize_board_updates(coord.get("board_updates")):
+            valid_board_ids = {t["id"] for t in task_board if t.get("id")}
+            if board_updates := _normalize_board_updates(coord.get("board_updates"), valid_board_ids=valid_board_ids):
                 plan_res = await self.bridge.plan(board_updates)
                 if not plan_res.get("ok"):
                     self.log(f"Coordinator board_updates warning: {plan_res.get('error')}")
                 else:
                     status = await self.bridge.status(limit=50)
                     task_board, claims = _load_full_board_and_claims(status, self.run_dir)
+                    valid_board_ids = {t["id"] for t in task_board if t.get("id")}
 
             action, rationale = str(coord.get("action") or "partial_finish").strip(), str(coord.get("rationale") or "")
 
@@ -951,7 +989,6 @@ class _PonderRunner:
                 if self.waves_used >= max_waves:
                     return await self._finish_partial("budget_exhausted_during_research_repair" if self.research_repair_context is not None else "wave_budget_exhausted", rationale)
                 self.waves_used += 1
-                valid_board_ids = {t["id"] for t in task_board if t.get("id")}
                 if action == "dispatch_wave":
                     self.phase(f"Wave {self.waves_used}: Dispatch Workers")
                     wave_res = await self._run_dispatch_wave(coord.get("tasks") if isinstance(coord.get("tasks"), list) else [], valid_board_ids)
@@ -959,13 +996,16 @@ class _PonderRunner:
                         self.research_repair_context = None
                 else:
                     self.phase(f"Wave {self.waves_used}: Local Verify")
-                    await self._run_local_verify(
-                        conflict=str(coord.get("conflict") or "Resolve conflict between reports"),
+                    report_producers = {r["report_id"]: str(r.get("task_id") or "") for r in _load_full_reports(status) if r.get("report_id")}
+                    ran_local = await self._run_local_verify(
+                        conflict=str(coord.get("conflict") or "").strip() or "Resolve conflict between reports",
                         report_ids=coord.get("report_ids") if isinstance(coord.get("report_ids"), list) else [],
+                        report_producers=report_producers,
                         task_ids=_base.clean_str_list(coord.get("task_ids"), unique=False, allowed=valid_board_ids),
                         registered_claim_ids={c["claim_id"] for c in claims if c.get("claim_id")},
                     )
-                    self.research_repair_context = None
+                    if ran_local:
+                        self.research_repair_context = None
                 continue
 
             if action == "draft_and_verify":

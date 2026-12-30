@@ -784,3 +784,130 @@ def test_ponder_workflow_cross_check_fail_closed_and_budget_exhaustion_partials(
     final_d = Path(res_d["final_file_path"]).read_text(encoding="utf-8")
     assert "upstream_dataset_missing" in final_d
     assert "Benchmark archive is absent from workspace." in final_d
+
+
+def test_ponder_workflow_sanitizes_invented_ids_in_planner_board_local_verify_and_claims(tmp_path):
+    mod = _load_ponder_workflow()
+    planner_item_schema = mod.PLANNER_SCHEMA["properties"]["tasks"]["items"]
+    assert "id" not in planner_item_schema["properties"]
+    assert "description" in planner_item_schema["required"]
+
+    project = tmp_path / "ponder-id-sanitize"
+    state_dir, opened = _open_ponder_run(
+        project,
+        goal="Diagnose failures without crashing on model-invented IDs",
+        effort="high",
+    )
+    run_id = opened["run_id"]
+    coord_calls = 0
+    logs: list[str] = []
+
+    def mock_agent(*, prompt, schema, role, type_name, workspace, model):
+        nonlocal coord_calls
+
+        async def _run():
+            nonlocal coord_calls
+            if role == "Wave 0 Planner":
+                return {
+                    "rationale": "Decomposed into two tasks with model-invented IDs.",
+                    "tasks": [
+                        {"id": "T1", "description": "Audit comparator parity", "owners": [], "replace_owners": False, "resolution": "open", "notes": "Check baselines"},
+                        {"id": "T2", "description": "Audit bundle trigger rate", "owners": [], "replace_owners": False, "resolution": "open", "notes": "Check hooks"},
+                    ],
+                }
+
+            if role.startswith("Coordinator"):
+                coord_calls += 1
+                st = _delphi_call(
+                    project,
+                    state_dir,
+                    {"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id},
+                )
+                board = st["task_board"]
+                if coord_calls == 1:
+                    assert len(board) == 2
+                    assert all(t["id"].startswith("pf_node_") for t in board)
+                    return {
+                        "action": "dispatch_wave",
+                        "board_updates": [
+                            {"id": board[0]["id"], "resolution": "in_progress"},
+                            {"id": "T3", "description": "Cross-check power floor", "resolution": "open"},
+                            {"id": "pf_node_nonexistent", "resolution": "resolved"},
+                        ],
+                        "tasks": [
+                            {"agent": "auditor", "prompt": "Audit parity and bundles.", "task_ids": [board[0]["id"], "T1"]},
+                        ],
+                    }
+                if coord_calls == 2:
+                    assert len(board) == 3
+                    assert any(t["description"] == "Cross-check power floor" for t in board)
+                    assert board[0]["resolution"] == "in_progress"
+                    return {
+                        "action": "local_verify",
+                        "conflict": "   ",
+                        "report_ids": ["rep_nonexistent_1", "rep_nonexistent_2"],
+                    }
+                return {
+                    "action": "draft_and_verify",
+                    "board_updates": [{"id": t["id"], "resolution": "resolved"} for t in board],
+                }
+
+            if role == "W1 auditor":
+                return {
+                    "summary": "Found root cause.",
+                    "body": "# Audit\nVerified comparator parity and power floor.",
+                    "evidence_kind": "verified_code",
+                    "outcome": "supported",
+                    "claims_extracted": [
+                        {
+                            "claim_id": "C1",
+                            "statement": "Comparator parity holds on Dev s9001.",
+                            "evidence_kind": "verified_code",
+                            "board_task_id": "T1",
+                            "depends_on": ["C_NONEXISTENT"],
+                        },
+                        {
+                            "claim_id": "C2",
+                            "statement": "Bundle hooks stayed dormant due to gate mismatch.",
+                            "evidence_kind": "verified_code",
+                            "depends_on": ["C1", "C_ALSO_MISSING"],
+                        },
+                    ],
+                }
+
+            if role.endswith("Synthesizer"):
+                return {
+                    "summary": "Synthesized verified diagnosis.",
+                    "draft_markdown": "# Diagnosis\nBoth C1 and C2 verified from code inspection.\n",
+                }
+
+            if role.endswith("Final Verifier"):
+                return {
+                    "verdict": "pass",
+                    "repair_kind": "none",
+                    "rationale": "Claims verified.",
+                    "findings": [],
+                    "confirmed_claim_ids": ["C1", "C2"],
+                }
+
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _MockHandle(_run(), f"san-{coord_calls}-{role}")
+
+    result = asyncio.run(
+        mod.run_ponder_workflow(
+            {**opened["workflow_args"], "python": sys.executable, "max_waves": 3, "enable_stage2_check_report": False},
+            agent=mock_agent,
+            parallel=_mock_parallel,
+            log=lambda *parts: logs.append(" ".join(str(p) for p in parts)),
+        )
+    )
+
+    assert result["ok"] is True
+    assert result["status"] == "completed"
+    assert any("local_verify skipped" in line for line in logs)
+    claims_path = Path(opened["workflow_args"]["project"]) / ".kvasir" / "delphi" / "ponder_forge" / "runs" / run_id / "claims.json"
+    claims_by_id = {c["claim_id"]: c for c in json.loads(claims_path.read_text(encoding="utf-8"))}
+    assert set(claims_by_id) == {"C1", "C2"}
+    assert claims_by_id["C1"]["depends_on"] == []
+    assert claims_by_id["C2"]["depends_on"] == ["C1"]
