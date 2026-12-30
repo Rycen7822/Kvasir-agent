@@ -1444,3 +1444,104 @@ def test_deep_stage2_explicit_override_clears_stale_audit_block_while_same_card_
     assert res_same["coverage_complete"] is False
     assert res_same["proposal_revisions"] == 0
     assert res_same["audit_blocked_artifact_ids"] == blk_same["audit_blocked_artifact_ids"]
+
+
+def test_open_discussion_r2_does_not_leak_withheld_r1_citations_via_auto_covered_sources(tmp_path):
+    wf = _load_ideaspark_wf()
+    project = tmp_path / "od-no-covered-leak"
+    opened = _open_room(project, "open_discussion", "Prevent withheld r1 citations leaking to r2", "req_od_noleak")
+    seed = tmp_path / "seed.md"
+    seed.write_text("# Seed Idea\nCore mechanism without prior-art leak.\n", encoding="utf-8")
+
+    author_prompts: list[str] = []
+    r3_prompts: list[str] = []
+    r1_blocking_path: str | None = None
+
+    async def mock_agent(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        nonlocal r1_blocking_path
+        out_path = _extract_output_path(prompt)
+        if role == "r1 PriorArtBreaker":
+            assert out_path is not None
+            r1_blocking_path = str(out_path)
+            out_path.write_text(
+                "# PriorArtBreaker r1\n\n"
+                "Withheld prior art: https://arxiv.org/abs/2409.12345v2 and "
+                "https://doi.org/10.1234/withheld.scoop and https://example.org/withheld-alias.\n",
+                encoding="utf-8",
+            )
+            return {
+                "has_blocking_objection": True,
+                "defect_classes": ["impossibility"],
+                "primary_origins": ["arxiv:2409.12345"],
+                "blocking_objections": ["Exact scoop in arxiv:2409.12345"],
+                "summary": "Blocking prior-art citation.",
+            }
+        if role == "r1 SkepticalAC":
+            if out_path is not None:
+                out_path.write_text("# SkepticalAC r1\n\nClarify evaluation protocol.\n", encoding="utf-8")
+            return {
+                "has_blocking_objection": False,
+                "defect_classes": ["regime"],
+                "primary_origins": ["eval-clarity-note"],
+                "summary": "Non-blocking clarity note.",
+            }
+        if role == "ObjectionValidator":
+            if out_path is not None:
+                out_path.write_text("# ObjectionValidation\n\nCandidate from withheld scoop.\n", encoding="utf-8")
+            return {
+                "route_rejection_supported": False,
+                "feedback_candidates": [{"id": "FB-1", "kind": "diagnosis", "text": "Address arxiv:2409.12345."}],
+                "summary": "1 candidate.",
+            }
+        if role == "FeedbackAuditor":
+            if out_path is not None:
+                out_path.write_text("# FeedbackAudit\n\nWithheld FB-1.\n", encoding="utf-8")
+            return {
+                "issue_review_assessment": "upheld",
+                "route_rejection_upheld": False,
+                "bundle_status": "released",
+                "released_feedback_ids": [],
+                "withheld_feedback_ids": ["FB-1"],
+                "summary": "All blocking feedback withheld.",
+            }
+        if role == "AuthorAdvocate":
+            author_prompts.append(prompt)
+            if out_path is not None:
+                out_path.write_text("# Rebuttal r2\n\nAddressed non-blocking clarity note.\n", encoding="utf-8")
+            return {"summary": "Rebuttal complete."}
+        if role.startswith("r3 "):
+            r3_prompts.append(prompt)
+            if out_path is not None:
+                out_path.write_text(f"# {role}\n\nRe-review complete.\n", encoding="utf-8")
+            return {"coverage_complete": True, "summary": "Done."}
+        if role == "Gatekeeper":
+            if out_path is not None:
+                out_path.write_text("# Gatekeeper r4\n\nAccept.\n", encoding="utf-8")
+            return {"gate_type": "overall", "decision": "accepted", "rationale": "Verified.", "coverage_complete": True, "summary": "Accepted."}
+        raise AssertionError(f"Unexpected role: {role}")
+
+    res = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {
+                **opened["workflow_args"],
+                "python": sys.executable,
+                "seed_idea_path": str(seed),
+                "reviewers": ["PriorArtBreaker", "SkepticalAC"],
+                "auto_close_gate": True,
+            },
+            agent=mock_agent,
+            parallel=_mock_parallel,
+        )
+    )
+    assert res["ok"] is True
+    assert r1_blocking_path is not None
+    assert len(author_prompts) == 1
+    r2_prompt = author_prompts[0]
+    assert "# Already-Covered Sources" not in r2_prompt
+    assert "2409.12345" not in r2_prompt
+    assert "10.1234/withheld.scoop" not in r2_prompt
+    assert "example.org/withheld-alias" not in r2_prompt
+    assert r1_blocking_path not in r2_prompt
+    assert "eval-clarity-note" in r2_prompt
+    assert len(r3_prompts) == 2
+    assert all(r1_blocking_path in p for p in r3_prompts)

@@ -783,6 +783,7 @@ class _IdeaSparkRunner:
                 "Anti-spin & anti-bloat rule: Do NOT bolt on unmotivated modules/losses for regime edge cases; "
                 "do NOT treat narrowing the core claim as a verified repair of the original claim."
             ),
+            auto_covered_sources=False,
         )
         await self.checkpoint(phase="rebuttal", next_action="r3_rereview")
 

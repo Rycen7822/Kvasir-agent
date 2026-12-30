@@ -789,6 +789,25 @@ def test_api_delivery_containment_atomic_update_relative_db_and_reviewer_exempti
         assert "already_covered_sources" not in rev_prep
         assert "Already-Covered Sources" not in rev_prep["instructions"]
 
+    for req_suffix, role, artifact_type, phase in (
+        ("author-advocate", "AuthorAdvocate", "RevisionPlan", "other"),
+        ("rebuttal-type", "Helper", "Rebuttal", "other"),
+        ("rebuttal-phase", "SchemaSurgeon", "RevisionPlan", "rebuttal"),
+    ):
+        reb_prep = dispatch_call({
+            "project": str(project),
+            "workflow": "idea_spark",
+            "action": "prepare",
+            "room_id": od_room,
+            "agent_id": f"reb-{req_suffix}",
+            "role": role,
+            "request_id": f"prep-od-{req_suffix}",
+            "input": {"task": "Respond to approved feedback", "title": "Response", "artifact_type": artifact_type, "phase": phase},
+        })
+        assert reb_prep["ok"] is True
+        assert "already_covered_sources" not in reb_prep
+        assert "Already-Covered Sources" not in reb_prep["instructions"]
+
     with pytest.raises(ValueError, match="action=finish"):
         dispatch_call({
             "project": str(project),

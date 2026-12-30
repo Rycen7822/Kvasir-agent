@@ -53,8 +53,9 @@ _NO_AUTO_COVERED_ROLES = frozenset({
     "experimentplanner",
     "adjudicator",
     "breadthadjudicator",
+    "authoradvocate",
 })
-_REVIEW_PHASES = frozenset({"review", "re_review", "stage1_review", "stage1_rereview"})
+_REVIEW_PHASES = frozenset({"review", "re_review", "stage1_review", "stage1_rereview", "rebuttal"})
 
 
 def _resolve_reference_links(content: str) -> str:
@@ -283,7 +284,7 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
             role_key in _NO_AUTO_COVERED_ROLES
             or role_key.endswith(("reviewer", "auditor", "validator", "breaker"))
             or payload.get("phase") in _REVIEW_PHASES
-            or payload.get("artifact_type") == "MetaReview"
+            or payload.get("artifact_type") in {"MetaReview", "Rebuttal"}
         )
         if "already_covered_sources" in payload:
             raw_covered = payload.get("already_covered_sources") or []
