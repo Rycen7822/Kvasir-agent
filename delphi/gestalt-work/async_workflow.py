@@ -197,13 +197,13 @@ async def run_async_workflow(
                     continue
                 if w_status == "running":
                     if _base.has_nonempty_file(existing.get("file_path")):
-                        await bridge.record(agent_id, "ended")
+                        await _common.record_terminal_outcome(bridge, agent_id, "ended", log=log)
                         await bridge.release_abandoned(agent_id)
                         prior_records.append(
                             _worker_record(agent_id, "ended", existing, summary="Recovered deliverable from previously running worker.")
                         )
                     else:
-                        await bridge.record(agent_id, "failed")
+                        await _common.record_terminal_outcome(bridge, agent_id, "failed", log=log)
                         await bridge.release_abandoned(agent_id)
                         prior_records.append(
                             _worker_record(agent_id, "failed", existing, summary="Reconciled abandoned running worker from prior interrupted run.")
@@ -253,11 +253,10 @@ async def run_async_workflow(
             finally:
                 final_st = terminal_status or ("failed" if started else "not_started")
                 try:
-                    rec_end = await bridge.record(agent_id, final_st)
-                    if not rec_end.get("ok") and final_st == "not_started":
-                        await bridge.record(agent_id, "cancelled")
-                        await bridge.release_abandoned(agent_id)
-                    elif started:
+                    recorded_ok, recorded_st = await _common.record_terminal_outcome(
+                        bridge, agent_id, final_st, log=log
+                    )
+                    if started or (recorded_ok and recorded_st == "cancelled"):
                         await bridge.release_abandoned(agent_id)
                 except Exception as cleanup_exc:
                     log(f"[{agent_id}] cleanup warning: {cleanup_exc}")

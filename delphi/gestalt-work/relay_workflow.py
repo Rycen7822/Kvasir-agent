@@ -472,6 +472,24 @@ def _force_rmtree_local(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def _wipe_partial_leg_dirs(relay_dir: Path, agent_id: str, host_leg_dir: Path | None = None) -> None:
+    eff_host_leg = host_leg_dir if host_leg_dir is not None else (relay_dir / "host-legs" / agent_id)
+    for partial in (
+        relay_dir / "legs" / agent_id,
+        eff_host_leg / "verify_tmp",
+        eff_host_leg / "seed_snapshot",
+    ):
+        _force_rmtree_local(partial)
+
+
+def _worker_slot_idx(worker: dict[str, Any], agent_id: str) -> int | None:
+    ordinal = worker.get("ordinal")
+    if isinstance(ordinal, int) and ordinal >= 1:
+        return ordinal
+    match = _common.SLOT_AGENT_RE.match(agent_id)
+    return int(match.group(1)) if match else None
+
+
 def _collect_referee_audit(relay_dir: Path) -> list[dict[str, Any]]:
     host_legs = relay_dir / "host-legs"
     if not host_legs.is_dir():
@@ -697,6 +715,8 @@ async def run_relay_workflow(
             raise RuntimeError(f"Failed to read initial run status for {run_id}: {init_status.get('error')}")
         if init_status.get("mode") != "relay_climb":
             raise RuntimeError(f"Run {run_id} is mode={init_status.get('mode')!r}; expected mode='relay_climb'")
+        if init_status.get("status") != "active":
+            raise RuntimeError(f"Run {run_id} is not active (status={init_status.get('status')!r})")
 
         worker_count = int(init_status["worker_count"])
         config = dict(init_status.get("config") or {})
@@ -785,6 +805,150 @@ async def run_relay_workflow(
                     islands_state[s_idx] = state_entry
                     _atomic_write_json(meta_path, state_entry)
 
+        async def _apply_harvest_to_island(
+            *,
+            slot_idx: int | None,
+            host_leg_dir: Path,
+            harvested: dict[str, Any],
+            starting_score: float,
+            leg_stop_reason: str,
+            had_exception: bool,
+            is_combine_leg: bool = False,
+            combine_peer_exact_digest: str | None = None,
+        ) -> tuple[int, int]:
+            if swarm_mode not in {"isolated", "selective"} or slot_idx is None or slot_idx not in islands_state:
+                return 0, 0
+            slot_root = relay_dir / "islands" / f"slot-{slot_idx:02d}"
+            island_dir = slot_root / "best"
+            slot_meta_path = slot_root / "meta.json"
+            leg_best = harvested.get("leg_best_score")
+            leg_best_hash = str(harvested.get("leg_best_hash") or "")
+            leg_best_exact = str(harvested.get("leg_best_exact_digest") or "")
+            non_baseline_evals = int(harvested.get("non_baseline_eval_count", 0))
+            cp_dir = host_leg_dir / "best_candidate"
+            acc_delta = 0
+            rej_delta = 0
+            async with island_lock:
+                cur_state = islands_state[slot_idx]
+                if swarm_mode == "selective" and is_combine_leg and combine_peer_exact_digest:
+                    if (leg_stop_reason != "plateau_reset" and not had_exception) or non_baseline_evals >= 1:
+                        seen_list = list(cur_state.get("seen_digests") or [])
+                        if combine_peer_exact_digest not in seen_list:
+                            seen_list.append(combine_peer_exact_digest)
+                            cur_state["seen_digests"] = seen_list
+
+                if swarm_mode == "selective" and is_combine_leg:
+                    accepted = bool(
+                        leg_best is not None
+                        and cp_dir.is_dir()
+                        and _engine.is_better(float(leg_best), float(starting_score), direction)
+                        and bool(leg_best_exact)
+                        and leg_best_exact != combine_peer_exact_digest
+                    )
+                else:
+                    accepted = bool(
+                        leg_best is not None
+                        and cp_dir.is_dir()
+                        and _engine.is_better(float(leg_best), float(cur_state["score"]), direction)
+                    )
+
+                if accepted and leg_best is not None:
+                    if swarm_mode == "selective":
+                        snap_digest = leg_best_exact or leg_best_hash or uuid.uuid4().hex[:16]
+                        next_dir = _write_immutable_snapshot(
+                            cp_dir, slot_root / "snapshots", snap_digest, keep_files
+                        )
+                        cur_state["snapshot_dir"] = str(next_dir)
+                        cur_state["exact_keep_digest"] = snap_digest
+                    else:
+                        _copy_keep_files_local(cp_dir, island_dir, keep_files)
+                        next_dir = island_dir
+                        cur_state["exact_keep_digest"] = leg_best_exact
+                    cur_state["seed_dir"] = str(next_dir)
+                    cur_state["score"] = float(leg_best)
+                    cur_state["keep_hash"] = leg_best_hash
+                    cur_state["score_history"].append(float(leg_best))
+                    cur_state["stalls"] = 0
+                    if is_combine_leg:
+                        acc_delta = 1
+                else:
+                    cur_state["stalls"] = int(cur_state.get("stalls", 0)) + 1
+                    if is_combine_leg:
+                        rej_delta = 1
+                _atomic_write_json(slot_meta_path, cur_state)
+            return acc_delta, rej_delta
+
+        stale_workers = _common.find_stale_workers(init_status, index_init)
+        for stale in stale_workers:
+            w_id = str(stale["agent_id"])
+            w_status = str(stale.get("status") or "")
+            w_host_leg = relay_dir / "host-legs" / w_id
+            target_st = "failed" if w_status == "running" else "not_started"
+            recorded_ok, recorded_st = await _common.record_terminal_outcome(bridge, w_id, target_st, log=log)
+            was_running = w_status == "running" or (recorded_ok and recorded_st == "cancelled")
+            if was_running:
+                leg_meta = _read_json_dict(w_host_leg / "leg_meta.json")
+                stale_seed_hash = str(leg_meta.get("seed_hash") or "") or None
+                raw_seed_score = leg_meta.get("seed_score")
+                stale_start_score = (
+                    float(raw_seed_score)
+                    if raw_seed_score is not None and not isinstance(raw_seed_score, bool)
+                    else None
+                )
+                try:
+                    harvested = await bridge.relay_harvest(
+                        w_id,
+                        seed_hash=stale_seed_hash,
+                        starting_score=stale_start_score,
+                        stop_reason="reconciled_resume",
+                        metadata={"reconciled_on_resume": True},
+                        timeout=harvest_timeout,
+                    )
+                except Exception as harv_exc:
+                    harvested = {"ok": False, "error": str(harv_exc)[:300]}
+                    log(f"[{w_id}] resume relay-harvest raised: {harvested['error']}")
+                if not harvested.get("ok"):
+                    log(f"[{w_id}] resume relay-harvest failed: {harvested.get('error')}")
+                    try:
+                        _wipe_partial_leg_dirs(relay_dir, w_id, w_host_leg)
+                    except Exception:
+                        pass
+                else:
+                    w_slot = _worker_slot_idx(stale, w_id)
+                    stale_is_combine = bool(swarm_mode == "selective" and leg_meta.get("migrant_ref_dir"))
+                    stale_peer_exact = str(leg_meta.get("seed_exact_digest") or "") if stale_is_combine else None
+                    eff_start = (
+                        stale_start_score
+                        if stale_start_score is not None
+                        else (float(islands_state[w_slot]["score"]) if w_slot in islands_state else baseline_score)
+                    )
+                    await _apply_harvest_to_island(
+                        slot_idx=w_slot,
+                        host_leg_dir=w_host_leg,
+                        harvested=harvested,
+                        starting_score=eff_start,
+                        leg_stop_reason="reconciled_resume",
+                        had_exception=True,
+                        is_combine_leg=stale_is_combine,
+                        combine_peer_exact_digest=stale_peer_exact,
+                    )
+            else:
+                try:
+                    _wipe_partial_leg_dirs(relay_dir, w_id, w_host_leg)
+                except Exception as wipe_exc:
+                    log(f"[{w_id}] resume partial leg cleanup warning: {str(wipe_exc)[:300]}")
+            log(f"Reconciled stale {w_status} leg {w_id} -> {recorded_st} before relay resume")
+
+        if stale_workers:
+            refreshed = await bridge.status()
+            if not refreshed.get("ok"):
+                raise RuntimeError(f"Failed to refresh status after relay resume reconciliation for {run_id}: {refreshed.get('error')}")
+            init_status = refreshed
+            index_init = _load_index_json(init_status.get("index_path"))
+            initial_gen_by_slot = _initial_slot_generations(
+                index_init.get("workers") or init_status.get("workers") or []
+            )
+
         slot_charters: list[str] | None = None
         charter_fallback: str | None = None
         if swarm_mode == "selective":
@@ -856,9 +1020,6 @@ async def run_relay_workflow(
             combines_rejected = 0
             consecutive_failures = 0
             stop_reason = "completed"
-            slot_root = relay_dir / "islands" / f"slot-{slot_idx:02d}"
-            island_dir = slot_root / "best"
-            slot_meta_path = slot_root / "meta.json"
             slot_charter_text = (
                 slot_charters[slot_idx - 1] if (swarm_mode == "selective" and charters_active and slot_charters) else None
             )
@@ -1115,7 +1276,7 @@ async def run_relay_workflow(
                             tier=hint_tier,
                         )
                     except asyncio.CancelledError:
-                        await bridge.record(agent_id, "not_started")
+                        await _common.record_terminal_outcome(bridge, agent_id, "not_started", log=log)
                         raise
                     except Exception:
                         target_hint = _engine.fallback_stretch_target(direction, starting_score, hint_tier)
@@ -1319,29 +1480,15 @@ async def run_relay_workflow(
                 finally:
                     bridge_cleanup_failed = False
                     final_status = terminal_status or ("failed" if started else "not_started")
-                    recorded_terminal = False
-                    for attempt in range(2):
-                        try:
-                            rec_end = await bridge.record(agent_id, final_status)
-                            if rec_end.get("ok"):
-                                recorded_terminal = True
-                                break
-                            log(f"[{agent_id}] warning: record({final_status}) failed: {rec_end.get('error')}")
-                        except Exception as rec_exc:
-                            log(f"[{agent_id}] warning: record({final_status}) raised: {str(rec_exc)[:300]}")
-                        if attempt == 0:
-                            await asyncio.sleep(0.05)
+                    recorded_terminal, _ = await _common.record_terminal_outcome(
+                        bridge, agent_id, final_status, log=log
+                    )
                     if not recorded_terminal:
                         bridge_cleanup_failed = True
 
                     if not started:
                         try:
-                            for partial in (
-                                relay_dir / "legs" / agent_id,
-                                host_leg_dir / "verify_tmp",
-                                host_leg_dir / "seed_snapshot",
-                            ):
-                                _force_rmtree_local(partial)
+                            _wipe_partial_leg_dirs(relay_dir, agent_id, host_leg_dir)
                         except Exception as wipe_exc:
                             log(f"[{agent_id}] warning: partial leg cleanup failed: {str(wipe_exc)[:300]}")
                     else:
@@ -1376,70 +1523,25 @@ async def run_relay_workflow(
                             log(f"[{agent_id}] warning: relay-harvest raised: {harvested['error']}")
 
                         if not harvested.get("ok"):
+                            bridge_cleanup_failed = True
                             log(f"[{agent_id}] warning: relay-harvest failed: {harvested.get('error')}")
                             try:
-                                for partial in (
-                                    relay_dir / "legs" / agent_id,
-                                    host_leg_dir / "verify_tmp",
-                                    host_leg_dir / "seed_snapshot",
-                                ):
-                                    _force_rmtree_local(partial)
+                                _wipe_partial_leg_dirs(relay_dir, agent_id, host_leg_dir)
                             except Exception:
                                 pass
-                        elif swarm_mode in {"isolated", "selective"} and slot_idx in islands_state:
-                            leg_best = harvested.get("leg_best_score")
-                            leg_best_hash = str(harvested.get("leg_best_hash") or "")
-                            leg_best_exact = str(harvested.get("leg_best_exact_digest") or "")
-                            non_baseline_evals = int(harvested.get("non_baseline_eval_count", 0))
-                            cp_dir = host_leg_dir / "best_candidate"
-                            async with island_lock:
-                                cur_state = islands_state[slot_idx]
-                                if swarm_mode == "selective" and is_combine_leg and combine_peer_exact_digest:
-                                    if (leg_stop_reason != "plateau_reset" and not had_exception) or non_baseline_evals >= 1:
-                                        seen_list = list(cur_state.get("seen_digests") or [])
-                                        if combine_peer_exact_digest not in seen_list:
-                                            seen_list.append(combine_peer_exact_digest)
-                                            cur_state["seen_digests"] = seen_list
-
-                                if swarm_mode == "selective" and is_combine_leg:
-                                    accepted = bool(
-                                        leg_best is not None
-                                        and cp_dir.is_dir()
-                                        and _engine.is_better(float(leg_best), float(starting_score), direction)
-                                        and bool(leg_best_exact)
-                                        and leg_best_exact != combine_peer_exact_digest
-                                    )
-                                else:
-                                    accepted = bool(
-                                        leg_best is not None
-                                        and cp_dir.is_dir()
-                                        and _engine.is_better(float(leg_best), float(cur_state["score"]), direction)
-                                    )
-
-                                if accepted and leg_best is not None:
-                                    if swarm_mode == "selective":
-                                        snap_digest = leg_best_exact or leg_best_hash or uuid.uuid4().hex[:16]
-                                        next_dir = _write_immutable_snapshot(
-                                            cp_dir, slot_root / "snapshots", snap_digest, keep_files
-                                        )
-                                        cur_state["snapshot_dir"] = str(next_dir)
-                                        cur_state["exact_keep_digest"] = snap_digest
-                                    else:
-                                        _copy_keep_files_local(cp_dir, island_dir, keep_files)
-                                        next_dir = island_dir
-                                        cur_state["exact_keep_digest"] = leg_best_exact
-                                    cur_state["seed_dir"] = str(next_dir)
-                                    cur_state["score"] = float(leg_best)
-                                    cur_state["keep_hash"] = leg_best_hash
-                                    cur_state["score_history"].append(float(leg_best))
-                                    cur_state["stalls"] = 0
-                                    if is_combine_leg:
-                                        combines_accepted += 1
-                                else:
-                                    cur_state["stalls"] = int(cur_state.get("stalls", 0)) + 1
-                                    if is_combine_leg:
-                                        combines_rejected += 1
-                                _atomic_write_json(slot_meta_path, cur_state)
+                        else:
+                            acc_d, rej_d = await _apply_harvest_to_island(
+                                slot_idx=slot_idx,
+                                host_leg_dir=host_leg_dir,
+                                harvested=harvested,
+                                starting_score=starting_score,
+                                leg_stop_reason=leg_stop_reason,
+                                had_exception=had_exception,
+                                is_combine_leg=is_combine_leg,
+                                combine_peer_exact_digest=combine_peer_exact_digest,
+                            )
+                            combines_accepted += acc_d
+                            combines_rejected += rej_d
 
                 if started:
                     waves_run += 1
@@ -1492,22 +1594,42 @@ async def run_relay_workflow(
         final_phase = str(final_status.get("phase", "exploring"))
         referee_events = _collect_referee_audit(relay_dir)
 
+        eval_count = int(final_relay.get("eval_count", 0))
+        total_waves = sum(int(s.get("waves", 0)) for s in slot_results)
+        total_failed_legs = sum(int(s.get("failed_legs", 0)) for s in slot_results)
         failed_slots = [
             s
             for s in slot_results
             if s.get("stop_reason") in _common.FAILED_SLOT_STOP_REASONS
         ]
+        prepare_stopped_slots = [
+            s for s in slot_results if s.get("stop_reason") == "prepare_stopped"
+        ]
         if final_phase == "stopping":
             finish_status = "stopped"
             finish_reason = "Run stopped via phase=stopping."
-        elif failed_slots and (
-            len(failed_slots) == len(slot_results) or int(final_relay.get("eval_count", 0)) == 0
-        ):
+        elif failed_slots and (len(failed_slots) == len(slot_results) or eval_count == 0):
             finish_status = "partial"
             if len(failed_slots) == len(slot_results):
                 finish_reason = f"All {len(failed_slots)} slot(s) failed."
             else:
                 finish_reason = f"{len(failed_slots)} slot(s) failed with zero verified evaluations."
+        elif total_waves == 0 and (prepare_stopped_slots or total_failed_legs > 0):
+            finish_status = "partial"
+            parts: list[str] = []
+            if prepare_stopped_slots:
+                parts.append(f"{len(prepare_stopped_slots)} slot(s) stopped during prepare")
+            if total_failed_legs > 0:
+                parts.append(f"{total_failed_legs} failed leg(s)")
+            finish_reason = "Zero waves completed: " + ", ".join(parts) + "."
+        elif eval_count == 0 and (total_failed_legs > 0 or prepare_stopped_slots):
+            finish_status = "partial"
+            parts = []
+            if total_failed_legs > 0:
+                parts.append(f"{total_failed_legs} failed leg(s)")
+            if prepare_stopped_slots:
+                parts.append(f"{len(prepare_stopped_slots)} slot(s) stopped during prepare")
+            finish_reason = "Zero verified evaluations: " + ", ".join(parts) + "."
         else:
             finish_status = "completed"
             finish_reason = ""

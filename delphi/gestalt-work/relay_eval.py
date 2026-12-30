@@ -19,6 +19,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from delphi._workflow_base import atomic_write_text  # noqa: E402
 from kvasir_agent.services.clean_overlay import (  # noqa: E402
     chmod_tree_readonly,
     copy_clean_tree,
@@ -110,13 +111,7 @@ def _relay_root(project_path: Path, run_id: str) -> Path:
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -137,10 +132,12 @@ def _file_lock(lock_path: Path):
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def _parse_finite_float(token: str) -> float | None:
+def _finite_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
     try:
-        val = float(token.strip())
-    except ValueError:
+        val = float(raw)
+    except (TypeError, ValueError):
         return None
     return val if math.isfinite(val) else None
 
@@ -162,7 +159,7 @@ def _parse_tagged_score(line: str) -> float | None:
             after = line[idx + len(prefix) :].strip()
             token = after.split()[0] if after.split() else after
             cleaned = token.rstrip(",;")
-            val = _parse_finite_float(cleaned)
+            val = _finite_float(cleaned)
             if val is not None:
                 return val
             search_end = idx
@@ -181,8 +178,7 @@ def _parse_json_score(line: str) -> float | None:
     raw = parsed["score"]
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    val = float(raw)
-    return val if math.isfinite(val) else None
+    return _finite_float(raw)
 
 
 def parse_score(stdout: str) -> float | None:
@@ -200,7 +196,7 @@ def parse_score(stdout: str) -> float | None:
         js = _parse_json_score(line)
         if js is not None:
             return js
-    return _parse_finite_float(non_empty[-1])
+    return _finite_float(non_empty[-1])
 
 
 def _combine_output_tail(stdout: str, stderr: str) -> str:
@@ -233,7 +229,7 @@ def _reap_process_group(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
             pass
         try:
             return proc.communicate(timeout=2.0)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
@@ -244,7 +240,10 @@ def _reap_process_group(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 pass
-            return b"", b""
+            return (
+                exc.output if isinstance(exc.output, bytes) else b"",
+                exc.stderr if isinstance(exc.stderr, bytes) else b"",
+            )
 
 
 def evaluate_clean_overlay(
@@ -596,16 +595,6 @@ def _read_json_file(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _finite_float(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if math.isfinite(val) else None
-
-
 def _local_leg_reference(
     host_leg_dir: Path,
     leg_meta: dict[str, Any],
@@ -661,15 +650,13 @@ def _relay_local_observations(
     cand_obs = [
         {"score": float(r[0]), "code_digest": str(r[2] or r[1])}
         for r in all_rows
-        if (exact_keep_digest and r[2] == exact_keep_digest)
-        or (not r[2] and r[1] == keep_hash)
+        if store._matches_relay_digest(r[1], r[2], keep_hash, exact_keep_digest)
     ]
 
     ref_rows = [
         {"score": float(r[0]), "code_digest": str(r[2] or r[1])}
         for r in all_rows
-        if (ref_exact and r[2] == ref_exact)
-        or (not ref_exact and ref_hash and r[1] == ref_hash)
+        if store._matches_relay_digest(r[1], r[2], ref_hash, ref_exact)
     ]
     use_ref_rows = False
     if ref_rows:
@@ -915,6 +902,125 @@ def _clear_screening_lead_on_error(
         pass
 
 
+def _run_local_promotion_gate(
+    store: GestaltStore,
+    run_id: str,
+    relay_dir: Path,
+    *,
+    agent_id: str,
+    slot_idx: int,
+    wave: int,
+    eval_id: str,
+    keep_hash: str,
+    exact_keep_digest: str,
+    direction: str,
+    gate_cfg: dict[str, Any],
+    ref_score: float,
+    ref_hash: str,
+    ref_exact: str,
+    base_dir: Path,
+    cand_source: Path,
+    keep_files: list[str],
+    eval_cmd: str,
+    verify_scratch: Path,
+    timeout_seconds: int,
+    had_snapshot_before: bool,
+    snapshot_dir: Path,
+    updated_candidate_snapshot: bool,
+    host_leg_dir: Path,
+    duration_ms: int,
+    elapsed_secs: float | None,
+    rec: dict[str, Any],
+    prior_confirm_results: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    fresh_results: list[dict[str, Any]] = []
+    try:
+        if not prior_confirm_results:
+            with store.connect() as conn:
+                cand_obs_pre, inc_obs_pre, _ = _relay_local_observations(
+                    conn,
+                    store,
+                    run_id,
+                    keep_hash=keep_hash,
+                    exact_keep_digest=exact_keep_digest,
+                    ref_score=ref_score,
+                    ref_hash=ref_hash,
+                    ref_exact=ref_exact,
+                )
+            pair_det = (
+                deduplicate_observations(cand_obs_pre)[1]
+                and deduplicate_observations(inc_obs_pre)[1]
+            )
+            if not pair_det:
+                for _ in range(int(gate_cfg.get("confirm_runs", 2))):
+                    fresh_results.append(
+                        evaluate_clean_overlay(
+                            base_dir,
+                            cand_source,
+                            keep_files,
+                            eval_cmd,
+                            verify_scratch,
+                            timeout_seconds,
+                        )
+                    )
+        eff_confirm = fresh_results if fresh_results else list(prior_confirm_results or [])
+        record_rows = (prior_confirm_results is None) or bool(fresh_results)
+        with _file_lock(relay_dir / "relay.lock"):
+            local_res = _evaluate_local_promotion(
+                store,
+                run_id,
+                agent_id=agent_id,
+                slot_idx=slot_idx,
+                wave=wave,
+                keep_hash=keep_hash,
+                exact_keep_digest=exact_keep_digest,
+                confirm_results=eff_confirm,
+                direction=direction,
+                gate_cfg=gate_cfg,
+                ref_score=ref_score,
+                ref_hash=ref_hash,
+                ref_exact=ref_exact,
+                record_confirm_rows=record_rows,
+                had_snapshot_before=had_snapshot_before,
+                snapshot_dir=snapshot_dir,
+                cand_source=cand_source,
+                keep_files=keep_files,
+                updated_candidate_snapshot=updated_candidate_snapshot,
+            )
+    except BaseException:
+        _clear_screening_lead_on_error(
+            store,
+            run_id,
+            relay_dir,
+            keep_hash=keep_hash,
+            eval_id=eval_id,
+            snapshot_dir=snapshot_dir,
+        )
+        raise
+
+    local_confirmed_score = float(local_res["confirmed_score"])
+    promoted_local = bool(local_res["promoted_local"])
+    checkpointed = _checkpoint_leg_best(
+        host_leg_dir,
+        cand_source,
+        keep_files,
+        direction,
+        score=local_confirmed_score,
+        keep_hash=keep_hash,
+        exact_keep_digest=exact_keep_digest,
+        duration_ms=duration_ms,
+        elapsed_secs=elapsed_secs,
+        allow_checkpoint=promoted_local,
+        promotion_rejected=not promoted_local,
+    )
+    if promoted_local:
+        rec["score"] = local_confirmed_score
+        rec["improved_leg"] = checkpointed
+    else:
+        rec["improved_leg"] = False
+    return local_res["decision"]
+
+
 def evaluate_relay_candidate(
     project: str | Path,
     run_id: str,
@@ -1077,6 +1183,33 @@ def evaluate_relay_candidate(
                     force_rmtree(old_dir)
 
         if gate_cfg:
+            local_gate_args: dict[str, Any] = {}
+            if island_mode and local_ref_score is not None:
+                local_gate_args = {
+                    "agent_id": agent_id,
+                    "slot_idx": slot_idx,
+                    "wave": wave,
+                    "eval_id": str(rec["eval_id"]),
+                    "keep_hash": keep_hash,
+                    "exact_keep_digest": exact_keep_digest,
+                    "direction": direction,
+                    "gate_cfg": gate_cfg,
+                    "ref_score": float(local_ref_score),
+                    "ref_hash": local_ref_hash,
+                    "ref_exact": local_ref_exact,
+                    "base_dir": base_dir,
+                    "cand_source": cand_source,
+                    "keep_files": keep_files,
+                    "eval_cmd": eval_cmd,
+                    "verify_scratch": verify_scratch,
+                    "timeout_seconds": timeout_seconds,
+                    "had_snapshot_before": had_snapshot_before,
+                    "snapshot_dir": snapshot_dir,
+                    "host_leg_dir": host_leg_dir,
+                    "duration_ms": duration_ms,
+                    "elapsed_secs": elapsed_secs,
+                    "rec": rec,
+                }
             if not rec.get("deferred_promotion"):
                 if not island_mode:
                     checkpointed_leg_best = _checkpoint_leg_best(
@@ -1107,99 +1240,13 @@ def evaluate_relay_candidate(
                     )
                     rec["improved_leg"] = False
                 else:
-                    local_confirm_results: list[dict[str, Any]] = []
-                    try:
-                        with store.connect() as conn:
-                            cand_obs_pre, inc_obs_pre, _ = _relay_local_observations(
-                                conn,
-                                store,
-                                run_id,
-                                keep_hash=keep_hash,
-                                exact_keep_digest=exact_keep_digest,
-                                ref_score=float(local_ref_score),
-                                ref_hash=local_ref_hash,
-                                ref_exact=local_ref_exact,
-                            )
-                        pair_det = (
-                            deduplicate_observations(cand_obs_pre)[1]
-                            and deduplicate_observations(inc_obs_pre)[1]
-                        )
-                        if not pair_det:
-                            for _ in range(int(gate_cfg.get("confirm_runs", 2))):
-                                local_confirm_results.append(
-                                    evaluate_clean_overlay(
-                                        base_dir,
-                                        cand_source,
-                                        keep_files,
-                                        eval_cmd,
-                                        verify_scratch,
-                                        timeout_seconds,
-                                    )
-                                )
-                        with _file_lock(relay_dir / "relay.lock"):
-                            local_res = _evaluate_local_promotion(
-                                store,
-                                run_id,
-                                agent_id=agent_id,
-                                slot_idx=slot_idx,
-                                wave=wave,
-                                keep_hash=keep_hash,
-                                exact_keep_digest=exact_keep_digest,
-                                confirm_results=local_confirm_results,
-                                direction=direction,
-                                gate_cfg=gate_cfg,
-                                ref_score=float(local_ref_score),
-                                ref_hash=local_ref_hash,
-                                ref_exact=local_ref_exact,
-                                record_confirm_rows=True,
-                                had_snapshot_before=had_snapshot_before,
-                                snapshot_dir=snapshot_dir,
-                                cand_source=cand_source,
-                                keep_files=keep_files,
-                                updated_candidate_snapshot=bool(rec.get("updated_candidate_snapshot")),
-                            )
-                    except BaseException:
-                        _clear_screening_lead_on_error(
-                            store,
-                            run_id,
-                            relay_dir,
-                            keep_hash=keep_hash,
-                            eval_id=str(rec["eval_id"]),
-                            snapshot_dir=snapshot_dir,
-                        )
-                        raise
-                    local_promotion_decision = local_res["decision"]
-                    local_confirmed_score = float(local_res["confirmed_score"])
-                    if local_res["promoted_local"]:
-                        checkpointed_leg_best = _checkpoint_leg_best(
-                            host_leg_dir,
-                            cand_source,
-                            keep_files,
-                            direction,
-                            score=local_confirmed_score,
-                            keep_hash=keep_hash,
-                            exact_keep_digest=exact_keep_digest,
-                            duration_ms=duration_ms,
-                            elapsed_secs=elapsed_secs,
-                            allow_checkpoint=True,
-                        )
-                        rec["score"] = local_confirmed_score
-                        rec["improved_leg"] = checkpointed_leg_best
-                    else:
-                        _checkpoint_leg_best(
-                            host_leg_dir,
-                            cand_source,
-                            keep_files,
-                            direction,
-                            score=local_confirmed_score,
-                            keep_hash=keep_hash,
-                            exact_keep_digest=exact_keep_digest,
-                            duration_ms=duration_ms,
-                            elapsed_secs=elapsed_secs,
-                            allow_checkpoint=False,
-                            promotion_rejected=True,
-                        )
-                        rec["improved_leg"] = False
+                    local_promotion_decision = _run_local_promotion_gate(
+                        store,
+                        run_id,
+                        relay_dir,
+                        updated_candidate_snapshot=bool(rec.get("updated_candidate_snapshot")),
+                        **local_gate_args,
+                    )
             else:
                 confirm_results: list[dict[str, Any]] = []
                 try:
@@ -1264,90 +1311,14 @@ def evaluate_relay_candidate(
                     rec["score"] = confirmed_score
                     rec["improved_leg"] = checkpointed_leg_best
                 elif island_mode and local_ref_score is not None:
-                    extra_local_results: list[dict[str, Any]] = []
-                    if not confirm_results:
-                        with store.connect() as conn:
-                            cand_obs_pre, inc_obs_pre, _ = _relay_local_observations(
-                                conn,
-                                store,
-                                run_id,
-                                keep_hash=keep_hash,
-                                exact_keep_digest=exact_keep_digest,
-                                ref_score=float(local_ref_score),
-                                ref_hash=local_ref_hash,
-                                ref_exact=local_ref_exact,
-                            )
-                        pair_det = (
-                            deduplicate_observations(cand_obs_pre)[1]
-                            and deduplicate_observations(inc_obs_pre)[1]
-                        )
-                        if not pair_det:
-                            for _ in range(int(gate_cfg.get("confirm_runs", 2))):
-                                extra_local_results.append(
-                                    evaluate_clean_overlay(
-                                        base_dir,
-                                        cand_source,
-                                        keep_files,
-                                        eval_cmd,
-                                        verify_scratch,
-                                        timeout_seconds,
-                                    )
-                                )
-                    eff_local_confirm = extra_local_results if extra_local_results else confirm_results
-                    with _file_lock(relay_dir / "relay.lock"):
-                        local_res = _evaluate_local_promotion(
-                            store,
-                            run_id,
-                            agent_id=agent_id,
-                            slot_idx=slot_idx,
-                            wave=wave,
-                            keep_hash=keep_hash,
-                            exact_keep_digest=exact_keep_digest,
-                            confirm_results=eff_local_confirm,
-                            direction=direction,
-                            gate_cfg=gate_cfg,
-                            ref_score=float(local_ref_score),
-                            ref_hash=local_ref_hash,
-                            ref_exact=local_ref_exact,
-                            record_confirm_rows=bool(extra_local_results),
-                            had_snapshot_before=had_snapshot_before,
-                            snapshot_dir=snapshot_dir,
-                            cand_source=cand_source,
-                            keep_files=keep_files,
-                            updated_candidate_snapshot=False,
-                        )
-                    local_promotion_decision = local_res["decision"]
-                    local_confirmed_score = float(local_res["confirmed_score"])
-                    if local_res["promoted_local"]:
-                        checkpointed_leg_best = _checkpoint_leg_best(
-                            host_leg_dir,
-                            cand_source,
-                            keep_files,
-                            direction,
-                            score=local_confirmed_score,
-                            keep_hash=keep_hash,
-                            exact_keep_digest=exact_keep_digest,
-                            duration_ms=duration_ms,
-                            elapsed_secs=elapsed_secs,
-                            allow_checkpoint=True,
-                        )
-                        rec["score"] = local_confirmed_score
-                        rec["improved_leg"] = checkpointed_leg_best
-                    else:
-                        _checkpoint_leg_best(
-                            host_leg_dir,
-                            cand_source,
-                            keep_files,
-                            direction,
-                            score=local_confirmed_score,
-                            keep_hash=keep_hash,
-                            exact_keep_digest=exact_keep_digest,
-                            duration_ms=duration_ms,
-                            elapsed_secs=elapsed_secs,
-                            allow_checkpoint=False,
-                            promotion_rejected=True,
-                        )
-                        rec["improved_leg"] = False
+                    local_promotion_decision = _run_local_promotion_gate(
+                        store,
+                        run_id,
+                        relay_dir,
+                        updated_candidate_snapshot=False,
+                        prior_confirm_results=confirm_results,
+                        **local_gate_args,
+                    )
                 else:
                     _checkpoint_leg_best(
                         host_leg_dir,

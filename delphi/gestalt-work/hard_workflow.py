@@ -893,6 +893,8 @@ async def run_hard_workflow(
             raise RuntimeError(f"Failed to read initial run status for {run_id}: {init_status.get('error')}")
         if init_status.get("mode") != "hard":
             raise RuntimeError(f"Run {run_id} is mode={init_status.get('mode')!r}; expected mode='hard'")
+        if init_status.get("status") != "active":
+            raise RuntimeError(f"Run {run_id} is not active (status={init_status.get('status')!r})")
 
         run_dir = state_dir / "gestalt-work" / "runs" / run_id
         init_index = _load_index_json(init_status.get("index_path"))
@@ -912,6 +914,43 @@ async def run_hard_workflow(
         referee_interval_seconds = int(config.get("referee_interval_seconds", _referee.DEFAULT_REFEREE_INTERVAL_SECONDS))
         plateau_threshold = int(config.get("plateau_threshold", _referee.DEFAULT_PLATEAU_THRESHOLD))
         worker_home_isolation = bool(config.get("worker_home_isolation", True))
+
+        stale_workers = _common.find_stale_workers(init_status, init_index)
+        reconciled_failed_workers = 0
+        for stale in stale_workers:
+            w_id = str(stale["agent_id"])
+            w_status = str(stale.get("status") or "")
+            target_st = "failed" if w_status == "running" else "not_started"
+            recorded_ok, recorded_st = await _common.record_terminal_outcome(bridge, w_id, target_st, log=log)
+            if w_status == "running" or (recorded_ok and recorded_st == "cancelled"):
+                reconciled_failed_workers += 1
+                try:
+                    rel = await bridge.release_abandoned(w_id)
+                    if rel.get("ok") and rel.get("released_task_ids"):
+                        log(f"[{w_id}] released orphaned claims on resume: {rel['released_task_ids']}")
+                except Exception as rel_exc:
+                    log(f"[{w_id}] resume release_abandoned warning: {str(rel_exc)[:200]}")
+            if workspace_mode == "git":
+                try:
+                    cln = await bridge.worktree_cleanup(w_id)
+                    if cln.get("ok") and cln.get("archived_patch"):
+                        log(f"[{w_id}] archived stale uncommitted diff on resume: {cln['archived_patch']}")
+                except Exception as wt_exc:
+                    log(f"[{w_id}] resume worktree_cleanup warning: {str(wt_exc)[:200]}")
+            if worker_home_isolation:
+                try:
+                    _isolation.cleanup_isolated_home(project / ".work" / "gestalt-work" / run_id / "homes" / w_id)
+                except Exception as home_exc:
+                    log(f"[{w_id}] resume isolated home cleanup warning: {str(home_exc)[:200]}")
+            log(f"Reconciled stale {w_status} worker {w_id} -> {recorded_st} before fleet resume")
+
+        if stale_workers:
+            refreshed = await bridge.status()
+            if not refreshed.get("ok"):
+                raise RuntimeError(f"Failed to refresh status after resume reconciliation for {run_id}: {refreshed.get('error')}")
+            init_status = refreshed
+            init_index = _load_index_json(init_status.get("index_path"))
+
         init_workers = init_index.get("workers") or init_status.get("workers") or []
         initial_gen_by_slot = _initial_slot_generations(init_workers)
         effective_wake_poll = (
@@ -1299,18 +1338,30 @@ async def run_hard_workflow(
                     terminal_status = "failed" if started else "not_started"
                     log(f"[{agent_id}] generation failed (isolated): {str(exc)[:300]}")
                 finally:
+                    bridge_cleanup_failed = False
                     try:
-                        await bridge.record(agent_id, terminal_status or ("failed" if started else "not_started"))
+                        final_st = terminal_status or ("failed" if started else "not_started")
+                        recorded_ok, recorded_st = await _common.record_terminal_outcome(
+                            bridge, agent_id, final_st, log=log
+                        )
+                        if not recorded_ok:
+                            bridge_cleanup_failed = True
                         if referee_triggered_reset and started:
                             _persist_worker_retired_reason(state_dir, run_id, agent_id, "plateau_reset")
-                        if started:
-                            rel = await bridge.release_abandoned(agent_id)
-                            if rel.get("ok") and rel.get("released_task_ids"):
-                                log(f"[{agent_id}] released orphaned claims: {rel['released_task_ids']}")
+                        if started or (recorded_ok and recorded_st == "cancelled"):
+                            try:
+                                rel = await bridge.release_abandoned(agent_id)
+                                if rel.get("ok") and rel.get("released_task_ids"):
+                                    log(f"[{agent_id}] released orphaned claims: {rel['released_task_ids']}")
+                            except Exception as rel_exc:
+                                log(f"[{agent_id}] warning: release_abandoned raised: {str(rel_exc)[:200]}")
                         if workspace_mode == "git" and worktree_created:
-                            cln = await bridge.worktree_cleanup(agent_id)
-                            if cln.get("ok") and cln.get("archived_patch"):
-                                log(f"[{agent_id}] archived uncommitted diff: {cln['archived_patch']}")
+                            try:
+                                cln = await bridge.worktree_cleanup(agent_id)
+                                if cln.get("ok") and cln.get("archived_patch"):
+                                    log(f"[{agent_id}] archived uncommitted diff: {cln['archived_patch']}")
+                            except Exception as wt_exc:
+                                log(f"[{agent_id}] warning: worktree_cleanup raised: {str(wt_exc)[:200]}")
                     finally:
                         if worker_home_isolation:
                             try:
@@ -1350,8 +1401,8 @@ async def run_hard_workflow(
                         slot_consecutive_stalls = 0
                     elif not made_commit_progress:
                         slot_consecutive_stalls += 1
-                elif had_exception:
-                    if db_tasks_completed > 0:
+                elif had_exception or bridge_cleanup_failed:
+                    if db_tasks_completed > 0 and not bridge_cleanup_failed:
                         consecutive_failures = 0
                         consecutive_blocked = 0
                         slot_consecutive_stalls = 0
@@ -1457,6 +1508,11 @@ async def run_hard_workflow(
             if final_phase == "stopping":
                 review_markdown = "_Independent landing reviewer skipped because run phase is `stopping`._"
                 log("Skipping landing reviewer (phase=stopping)")
+            elif final_status.get("status") != "active":
+                review_markdown = (
+                    f"_Independent landing reviewer skipped because run is already `{final_status.get('status')}`._"
+                )
+                log(f"Skipping landing reviewer (status={final_status.get('status')})")
             else:
                 log("Running independent read-only landing reviewer")
                 reviewer_prompt = build_reviewer_prompt(
@@ -1493,7 +1549,10 @@ async def run_hard_workflow(
             for s in slot_results
             if s.get("stop_reason") in _common.FAILED_SLOT_STOP_REASONS
         ]
-        any_failed_gen = any(int(s.get("failed_generations", 0)) > 0 for s in slot_results)
+        any_failed_gen = (
+            any(int(s.get("failed_generations", 0)) > 0 for s in slot_results)
+            or reconciled_failed_workers > 0
+        )
         total_referee_resets = sum(int(s.get("referee_resets", 0)) for s in slot_results)
         any_blocked_exit = (
             int(fleet_state.get("blocked_exits", 0)) > 0
@@ -1583,7 +1642,7 @@ async def run_hard_workflow(
                 "manual_merge_cmd": f"{_manual_fetch_cmd(repo, branch)} && git merge {shlex.quote(branch)}",
             }
         if reviewer_on_landing:
-            summary["reviewer_ran"] = final_phase != "stopping"
+            summary["reviewer_ran"] = final_phase != "stopping" and final_status.get("status") == "active"
 
         log(
             f"Finalized run={run_id} status={finish_status} phase={final_phase} "

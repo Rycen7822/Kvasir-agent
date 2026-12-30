@@ -230,6 +230,66 @@ async def load_landing_status(
     return final_status, index_data
 
 
+async def record_terminal_outcome(
+    bridge: Any,
+    agent_id: str,
+    status: str,
+    *,
+    log: Callable[..., Any] | None = None,
+) -> tuple[bool, str]:
+    """Record a terminal worker status with one retry and `not_started` -> `cancelled` fallback."""
+
+    async def _try_record(target: str) -> bool:
+        for attempt in range(2):
+            try:
+                res = await bridge.record(agent_id, target)
+                if isinstance(res, dict) and res.get("ok"):
+                    return True
+                err = res.get("error") if isinstance(res, dict) else res
+                if log is not None:
+                    log(f"[{agent_id}] warning: record({target}) failed: {err}")
+            except Exception as exc:
+                if log is not None:
+                    log(f"[{agent_id}] warning: record({target}) raised: {str(exc)[:300]}")
+            if attempt == 0:
+                await asyncio.sleep(0.05)
+        return False
+
+    if await _try_record(status):
+        return True, status
+    if status == "not_started" and await _try_record("cancelled"):
+        return True, "cancelled"
+    return False, status
+
+
+def find_stale_workers(
+    status_view: dict[str, Any],
+    index_data: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return pre-existing `prepared`/`running` workers, preferring live status over index."""
+    live_workers = status_view.get("workers") or []
+    index_workers = (index_data.get("workers") or []) if isinstance(index_data, dict) else []
+    live_by_id = {
+        str(w["agent_id"]): w
+        for w in live_workers
+        if isinstance(w, dict) and w.get("agent_id")
+    }
+    stale: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for source in (live_workers, index_workers):
+        for worker in source:
+            if not isinstance(worker, dict) or not worker.get("agent_id"):
+                continue
+            aid = str(worker["agent_id"])
+            if aid in seen:
+                continue
+            effective = live_by_id.get(aid, worker)
+            if str(effective.get("status") or "") in {"prepared", "running"}:
+                seen.add(aid)
+                stale.append(effective)
+    return stale
+
+
 async def finalize_landing(
     bridge: Any,
     *,
@@ -241,11 +301,11 @@ async def finalize_landing(
     finish_reason: str,
     log: Callable[..., Any],
 ) -> tuple[bool, str, str, str | None]:
-    atomic_write_text(report_path, report_md)
     final_delivery_path = str(report_path)
     finish_ok = True
     finish_error: str | None = None
     if final_status.get("status") == "active":
+        atomic_write_text(report_path, report_md)
         finish_res = await bridge.finish(report_path, status=finish_status, reason=finish_reason)
         if finish_res.get("ok"):
             final_delivery_path = str(finish_res.get("file_path") or report_path)
@@ -254,6 +314,8 @@ async def finalize_landing(
             finish_error = str(finish_res.get("error") or "finish failed")
             log(f"Warning: finish() returned error: {finish_error}")
     else:
+        if not report_path.is_file():
+            atomic_write_text(report_path, report_md)
         log(f"Run {run_id} already finalized with status={final_status.get('status')}; skipped finish()")
         finish_status = str(final_status.get("status"))
     return finish_ok, finish_status, final_delivery_path, finish_error
@@ -364,8 +426,10 @@ async def cleanup_unfinished_workers(
         w_status = worker.get("status")
         w_id = worker.get("agent_id")
         if w_id and w_status in {"prepared", "running"}:
-            await bridge.record(w_id, "failed" if w_status == "running" else "not_started")
-            if release_abandoned and w_status == "running":
+            recorded_ok, recorded_st = await record_terminal_outcome(
+                bridge, str(w_id), "failed" if w_status == "running" else "not_started"
+            )
+            if release_abandoned and (w_status == "running" or (recorded_ok and recorded_st == "cancelled")):
                 await bridge.release_abandoned(w_id)
             cleaned_any = True
     if cleaned_any:
