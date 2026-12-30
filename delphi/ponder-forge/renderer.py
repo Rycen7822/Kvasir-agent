@@ -1,6 +1,7 @@
 """Save the coordinator's complete answer, claim map, and honest partial outcomes."""
 from __future__ import annotations
 import json
+from pathlib import Path
 try:
     from .claims import build_claim_map, evaluate_claim_trust
     from .gates import evaluate_gate
@@ -32,6 +33,7 @@ def render_final_report(
     claim_map: list[dict] | None = None,
     editorial_gaps: list[str] | None = None,
     embedded_receipts: list[dict] | None = None,
+    project: str | Path | None = None,
 ) -> dict:
     run = store.get_run(run_id)
     if not run:
@@ -55,6 +57,14 @@ def render_final_report(
         draft += f"\n\n## Partial result\nReason: {reason}\n"
         if gate["pending_tasks"]:
             draft += "\nUnresolved questions:\n" + "\n".join(f"- {x['description']} ({x['resolution']})" for x in gate["pending_tasks"]) + "\n"
+    directory = store.run_dir(run_id)
+    final_path = (directory / "final.md").resolve()
+    deliverable_path = str(final_path)
+    if project is not None:
+        try:
+            deliverable_path = final_path.relative_to(Path(project).expanduser().resolve()).as_posix()
+        except ValueError:
+            deliverable_path = str(final_path)
     claim_map_doc = build_claim_map(
         store,
         run_id,
@@ -63,8 +73,9 @@ def render_final_report(
         editorial_gaps=editorial_gaps,
         embedded_receipts=embedded_receipts,
         trust=trust,
+        deliverable_path=deliverable_path,
+        allow_untrusted=partial,
     )
-    directory = store.run_dir(run_id)
     directory.mkdir(parents=True, exist_ok=True)
     artifacts = {
         "final.md": draft,

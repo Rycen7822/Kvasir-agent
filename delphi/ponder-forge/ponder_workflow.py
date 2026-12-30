@@ -9,6 +9,7 @@ Uses ONLY Python standard library modules, loads `delphi/_workflow_base.py` via
 from __future__ import annotations
 
 from collections.abc import Callable
+import hashlib
 import importlib.util
 import json
 import os
@@ -69,7 +70,12 @@ _BLOCKED_TRUST_STATES = frozenset({"revoked", "suspended", "stale_dependency"})
 _FORBIDDEN_CLAIM_TRUST_FIELDS = frozenset({
     "current_trust", "satisfaction", "derived_status", "blocked_by",
     "laundered_from", "distinct_origin_count", "supporter_report_count", "single_origin_echo_risk",
+    "superseded_by", "retired", "active",
 })
+_SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_NON_CORE_WS = re.compile(r"\s+")
+_ATTACH_RE = re.compile(r'<attach\s+agent=[\"\']([^\"\']+)[\"\']\s*/>')
+_CLAIM_REGISTER_CHUNK = 100
 
 _VERDICT_STRICTNESS = {"pass": 0, "inconclusive": 1, "revise": 2}
 _REPAIR_STRICTNESS = {"none": 0, "presentation": 1, "research": 2}
@@ -95,7 +101,7 @@ COORDINATOR_ACTION_SCHEMA = _obj(
     ("action",),
 )
 _EXTRACTED_CLAIM_SCHEMA = _obj(
-    {"claim_id": _S, "statement": _S, "evidence_kind": _enum(_EVIDENCE_KINDS), "scope": _S, "assumptions": _SL, "supporting_report_ids": _SL, "evidence_origins": _SL, "board_task_id": _S, "depends_on": _SL},
+    {"claim_id": _S, "statement": _S, "evidence_kind": _enum(_EVIDENCE_KINDS), "scope": _S, "assumptions": _SL, "supporting_report_ids": _SL, "evidence_origins": _SL, "board_task_id": _S, "depends_on": _SL, "supersedes": _SL},
     ("claim_id", "statement"),
 )
 WORKER_RESULT_SCHEMA = _obj(
@@ -226,8 +232,12 @@ def _load_full_reports(status: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _load_full_board_and_claims(status: dict[str, Any], run_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    raw_board = _base.load_index_json(status.get("history_index_path")).get("task_board")
+    index = _base.load_index_json(status.get("history_index_path"))
+    raw_board = index.get("task_board")
     task_board = raw_board if isinstance(raw_board, list) else list(status.get("task_board") or [])
+    raw_claims = index.get("claims")
+    if isinstance(raw_claims, list):
+        return task_board, [item for item in raw_claims if isinstance(item, dict)]
     claims: list[dict[str, Any]] = []
     if (claims_path := run_dir / "claims.json").is_file():
         try:
@@ -236,6 +246,87 @@ def _load_full_board_and_claims(status: dict[str, Any], run_dir: Path) -> tuple[
         except (OSError, ValueError):
             pass
     return task_board, claims
+
+
+def _canonical_text(value: str) -> str:
+    return _NON_CORE_WS.sub(" ", value.strip().lower()).strip(" .;,:")
+
+
+def _support_body_hash(
+    statement: str,
+    evidence_kind: str = "analytical",
+    scope: str = "",
+    assumptions: list[str] | None = None,
+) -> str:
+    norm_assumptions = sorted(_canonical_text(item) for item in (assumptions or []) if isinstance(item, str) and item.strip())
+    payload = {
+        "statement": _canonical_text(statement),
+        "evidence_kind": evidence_kind,
+        "scope": _canonical_text(scope),
+        "assumptions": norm_assumptions,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _sanitize_claim_id(raw: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.:-]+", "_", raw.strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    candidate = (cleaned or fallback)[:128]
+    return candidate if _SAFE_ID.fullmatch(candidate) else fallback[:128]
+
+
+def _disambiguate_claim_id(base: str, taken: set[str], *, agent_token: str = "") -> str:
+    if agent_token:
+        stem = f"{base[:max(1, 127 - len(agent_token))]}_{agent_token}"
+        if stem not in taken and _SAFE_ID.fullmatch(stem):
+            return stem
+    idx = 2
+    prefix = f"{base[:max(1, 118 - len(agent_token))]}_{agent_token}" if agent_token else base[:118]
+    while True:
+        candidate = f"{prefix}_{idx}"[:128]
+        if candidate not in taken and _SAFE_ID.fullmatch(candidate):
+            return candidate
+        idx += 1
+
+
+def _can_reach(adj: dict[str, list[str]], start: str, target: str) -> bool:
+    if start == target:
+        return True
+    visited: set[str] = set()
+    stack = [start]
+    while stack:
+        node = stack.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        for nxt in adj.get(node, ()):
+            if nxt == target:
+                return True
+            if nxt not in visited:
+                stack.append(nxt)
+    return False
+
+
+def _toposort_claims(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_id = {r["claim_id"]: r for r in records}
+    ordered: list[dict[str, Any]] = []
+    state: dict[str, int] = {}
+
+    def visit(cid: str) -> None:
+        if state.get(cid, 0) != 0:
+            return
+        state[cid] = 1
+        rec = by_id[cid]
+        for ref in (*(rec.get("depends_on") or ()), *(rec.get("supersedes") or ())):
+            if ref in by_id and state.get(ref, 0) == 0:
+                visit(ref)
+        state[cid] = 2
+        ordered.append(rec)
+
+    for rec in records:
+        visit(rec["claim_id"])
+    return ordered
 
 
 def _normalize_board_updates(raw_items: Any, *, valid_board_ids: set[str] | None = None) -> list[dict[str, Any]]:
@@ -274,44 +365,145 @@ def _normalize_claims(
     valid_board_ids: set[str],
     valid_report_ids: set[str],
     valid_claim_ids: set[str] | None = None,
+    existing_claims: dict[str, dict[str, Any]] | None = None,
+    agent_prefix: str = "",
 ) -> list[dict[str, Any]]:
     if not isinstance(raw_claims, list):
         return []
-    batch_ids = {
-        str(item.get("claim_id") or "").strip()
-        for item in raw_claims
-        if isinstance(item, dict) and str(item.get("claim_id") or "").strip() and str(item.get("statement") or "").strip()
-    }
-    allowed_deps = (valid_claim_ids | batch_ids) if valid_claim_ids is not None else None
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for item in raw_claims:
+    existing_map = existing_claims or {}
+    known_ids: set[str] = set(existing_map) | (set(valid_claim_ids) if valid_claim_ids is not None else set())
+    agent_token = re.sub(r"[^A-Za-z0-9.-]+", "_", agent_prefix.strip()).strip("_")[:24] if agent_prefix else ""
+
+    staged: list[dict[str, Any]] = []
+    raw_to_final: dict[str, str] = {}
+    taken_in_batch: set[str] = set()
+    for idx, item in enumerate(raw_claims):
         if not isinstance(item, dict):
             continue
-        cid, statement = str(item.get("claim_id") or "").strip(), str(item.get("statement") or "").strip()
-        if not cid or not statement or cid in seen:
+        raw_cid = str(item.get("claim_id") or "").strip()
+        statement = str(item.get("statement") or "").strip()
+        if not raw_cid or not statement:
             continue
-        seen.add(cid)
-        ek = str(item.get("evidence_kind") or "analytical").strip()
-        record: dict[str, Any] = {"claim_id": cid, "statement": statement, "evidence_kind": ek if ek in _EVIDENCE_KINDS else "analytical"}
-        if isinstance(item.get("scope"), str) and item["scope"].strip():
-            record["scope"] = item["scope"].strip()
-        if assumptions := _base.clean_str_list(item.get("assumptions"), unique=False):
-            record["assumptions"] = assumptions
-        if isinstance(rid := item.get("report_id") or default_report_id, str) and rid in valid_report_ids:
-            record["report_id"] = rid
-        if sup := _base.clean_str_list(item.get("supporting_report_ids"), allowed=valid_report_ids):
-            record["supporting_report_ids"] = sup
-        if origins := (_base.clean_str_list(item.get("evidence_origins")) if isinstance(item.get("evidence_origins"), list) else list(dict.fromkeys(default_origins))):
+        sanitized = _sanitize_claim_id(raw_cid, f"C{idx + 1}")
+        ek_raw = str(item.get("evidence_kind") or "analytical").strip()
+        ek = ek_raw if ek_raw in _EVIDENCE_KINDS else "analytical"
+        scope = item["scope"].strip() if isinstance(item.get("scope"), str) and item["scope"].strip() else ""
+        assumptions = _base.clean_str_list(item.get("assumptions"), unique=False)
+        body_hash = _support_body_hash(statement, ek, scope, assumptions)
+
+        if raw_cid in raw_to_final:
+            prev_entry = next((s for s in staged if s["claim_id"] == raw_to_final[raw_cid]), None)
+            if prev_entry is not None and prev_entry["body_hash"] == body_hash:
+                continue
+
+        prior = existing_map.get(sanitized)
+        collides_existing = prior is not None and prior.get("support_body_hash") != body_hash
+        if sanitized in taken_in_batch or collides_existing:
+            final_cid = _disambiguate_claim_id(sanitized, known_ids | taken_in_batch, agent_token=agent_token)
+        else:
+            final_cid = sanitized
+        taken_in_batch.add(final_cid)
+        raw_to_final.setdefault(raw_cid, final_cid)
+        raw_to_final.setdefault(sanitized, final_cid)
+
+        sup_raw = item.get("supersedes")
+        if isinstance(sup_raw, str):
+            sup_raw = [sup_raw]
+        staged.append({
+            "raw_cid": raw_cid,
+            "sanitized": sanitized,
+            "claim_id": final_cid,
+            "statement": statement,
+            "evidence_kind": ek,
+            "scope": scope,
+            "assumptions": assumptions,
+            "body_hash": body_hash,
+            "report_id": item.get("report_id") or default_report_id,
+            "supporting_report_ids": item.get("supporting_report_ids"),
+            "evidence_origins": item.get("evidence_origins"),
+            "board_task_id": item.get("board_task_id") or default_board_task_id,
+            "raw_depends_on": _base.clean_str_list(item.get("depends_on")),
+            "raw_supersedes": _base.clean_str_list(sup_raw),
+        })
+
+    if not staged:
+        return []
+
+    def _resolve_refs() -> None:
+        batch_ids = {s["claim_id"] for s in staged}
+        allowed_all = (known_ids | batch_ids) if (valid_claim_ids is not None or existing_claims is not None) else None
+        for s in staged:
+            cid = s["claim_id"]
+            deps: list[str] = []
+            for raw_dep in s["raw_depends_on"]:
+                mapped = raw_to_final.get(raw_dep) or raw_to_final.get(_sanitize_claim_id(raw_dep, raw_dep)) or raw_dep
+                if mapped != cid and (allowed_all is None or mapped in allowed_all) and mapped not in deps:
+                    deps.append(mapped)
+            s["depends_on"] = deps
+            sups: list[str] = []
+            for raw_sup in s["raw_supersedes"]:
+                mapped = raw_sup if raw_sup in existing_map else (raw_to_final.get(raw_sup) or raw_sup)
+                if mapped != cid and (allowed_all is None or mapped in allowed_all) and mapped not in sups:
+                    sups.append(mapped)
+            s["supersedes"] = sups
+
+    for _ in range(len(staged) + 1):
+        _resolve_refs()
+        renamed = False
+        for s in staged:
+            cid = s["claim_id"]
+            prior = existing_map.get(cid)
+            if prior is None:
+                continue
+            prior_deps = list(prior.get("depends_on") or [])
+            prior_sup = list(prior.get("supersedes") or [])
+            if prior.get("support_body_hash") != s["body_hash"] or prior_deps != s["depends_on"] or prior_sup != s["supersedes"]:
+                new_cid = _disambiguate_claim_id(s["sanitized"], known_ids | taken_in_batch, agent_token=agent_token)
+                taken_in_batch.add(new_cid)
+                s["claim_id"] = new_cid
+                raw_to_final[s["raw_cid"]] = new_cid
+                raw_to_final[s["sanitized"]] = new_cid
+                renamed = True
+        if not renamed:
+            break
+
+    dep_adj: dict[str, list[str]] = {cid: list(c.get("depends_on") or []) for cid, c in existing_map.items()}
+    sup_adj: dict[str, list[str]] = {cid: list(c.get("supersedes") or []) for cid, c in existing_map.items()}
+    out: list[dict[str, Any]] = []
+    for s in staged:
+        cid = s["claim_id"]
+        acyclic_deps: list[str] = []
+        for dep in s["depends_on"]:
+            if dep != cid and not _can_reach(dep_adj, dep, cid):
+                acyclic_deps.append(dep)
+                dep_adj.setdefault(cid, []).append(dep)
+        acyclic_sups: list[str] = []
+        for sup in s["supersedes"]:
+            if sup != cid and not _can_reach(sup_adj, sup, cid):
+                acyclic_sups.append(sup)
+                sup_adj.setdefault(cid, []).append(sup)
+
+        record: dict[str, Any] = {"claim_id": cid, "statement": s["statement"], "evidence_kind": s["evidence_kind"]}
+        if s["scope"]:
+            record["scope"] = s["scope"]
+        if s["assumptions"]:
+            record["assumptions"] = s["assumptions"]
+        if isinstance(s["report_id"], str) and s["report_id"] in valid_report_ids:
+            record["report_id"] = s["report_id"]
+        if sup_rids := _base.clean_str_list(s["supporting_report_ids"], allowed=valid_report_ids):
+            record["supporting_report_ids"] = sup_rids
+        if origins := (_base.clean_str_list(s["evidence_origins"]) if isinstance(s["evidence_origins"], list) else list(dict.fromkeys(default_origins))):
             record["evidence_origins"] = origins
-        if isinstance(btid := item.get("board_task_id") or default_board_task_id, str) and btid in valid_board_ids:
-            record["board_task_id"] = btid
-        if deps := [d for d in _base.clean_str_list(item.get("depends_on"), allowed=allowed_deps) if d != cid]:
-            record["depends_on"] = deps
+        if isinstance(s["board_task_id"], str) and s["board_task_id"] in valid_board_ids:
+            record["board_task_id"] = s["board_task_id"]
+        if acyclic_deps:
+            record["depends_on"] = acyclic_deps
+        if acyclic_sups:
+            record["supersedes"] = acyclic_sups
         for forbidden in _FORBIDDEN_CLAIM_TRUST_FIELDS:
             record.pop(forbidden, None)
         out.append(record)
-    return out
+    return _toposort_claims(out)
 
 
 def _extract_worker_metadata(output: dict[str, Any]) -> dict[str, Any]:
@@ -381,9 +573,11 @@ def _reconcile_verdict(
     *,
     mode: str,
     registered_claim_ids: set[str],
+    stage1_verdict: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     warnings: list[str] = []
     verdict = v if (v := str(structured.get("verdict") or "").strip().lower()) in _VERDICTS else "revise"
+    initial_verdict = verdict
     repair_kind = rk if (rk := str(structured.get("repair_kind") or "").strip().lower()) in _REPAIR_KINDS else ("presentation" if verdict == "revise" else "none")
     rationale = str(structured.get("rationale") or "").strip() or f"{mode} verifier summary"
 
@@ -393,7 +587,7 @@ def _reconcile_verdict(
         cs if (cs := str(structured.get("confirmation_status") or "").strip().lower()) in _CONFIRMATION_STATUSES else "needs_correction"
     ) if mode == "check_report" else None
 
-    if isinstance(parsed_suggestion, dict) and parsed_suggestion.get("parsed_ok"):
+    if isinstance(parsed_suggestion, dict):
         p_verdict, p_repair = parsed_suggestion.get("verdict"), parsed_suggestion.get("repair_kind")
         if p_verdict in _VERDICTS and _VERDICT_STRICTNESS[p_verdict] > _VERDICT_STRICTNESS[verdict]:
             warnings.append(f"cross_check_upgraded_verdict:{verdict}->{p_verdict}")
@@ -427,9 +621,17 @@ def _reconcile_verdict(
         repair_kind = "research" if revoked_ids else "presentation"
     if verdict == "inconclusive" and repair_kind not in {"none", "research"}:
         repair_kind = "research" if blocking else "none"
-    if mode == "check_report" and conf_status == "confirmed" and blocking:
-        warnings.append("fail_closed_confirmed_with_blocking_findings")
-        conf_status = "needs_correction"
+    if mode == "check_report" and conf_status == "confirmed":
+        if stage1_verdict is not None:
+            if verdict != stage1_verdict.get("verdict") or repair_kind != stage1_verdict.get("repair_kind"):
+                warnings.append("fail_closed_confirmed_disagrees_with_stage1")
+                conf_status = "needs_correction"
+            elif stage1_verdict.get("verdict") == "pass" and blocking:
+                warnings.append("fail_closed_confirmed_with_blocking_findings")
+                conf_status = "needs_correction"
+        elif initial_verdict == "pass" and blocking:
+            warnings.append("fail_closed_confirmed_with_blocking_findings")
+            conf_status = "needs_correction"
 
     reconciled: dict[str, Any] = {"verdict": verdict, "repair_kind": repair_kind, "rationale": rationale, "findings": findings, "confirmed_claim_ids": confirmed}
     if mode == "check_report":
@@ -450,14 +652,20 @@ def _evaluate_gate_routing(
     claim_counts = cs.get("claim_counts") or {}
     open_challenges_count = int(cs.get("open_challenges_count") or 0)
     needs_research_repair = bool(cs.get("needs_research_repair"))
-    blocked_claims = [c["claim_id"] for c in claims if c.get("current_trust") in _BLOCKED_TRUST_STATES] or [s for s in sorted(_BLOCKED_TRUST_STATES) if claim_counts.get(s, 0) > 0]
+    active_claims = [c for c in claims if c.get("active", True)]
+    blocked_claims = (
+        [c["claim_id"] for c in active_claims if c.get("current_trust") in _BLOCKED_TRUST_STATES]
+        if claims
+        else [s for s in sorted(_BLOCKED_TRUST_STATES) if claim_counts.get(s, 0) > 0]
+    )
 
     latest_final = stage1_verdict.get("latest_final_verdict") or cs.get("latest_final_verdict") or {"verdict": stage1_verdict.get("verdict"), "repair_kind": stage1_verdict.get("repair_kind")}
     latest_conf = stage2_verdict.get("latest_confirmation") or {k: stage2_verdict.get(k) for k in ("confirmation_status", "verdict", "repair_kind")} if isinstance(stage2_verdict, dict) else None
     conf_needs_correction = bool(latest_conf and latest_conf.get("confirmation_status") == "needs_correction")
+    effective_verdict = latest_conf.get("verdict") if conf_needs_correction and latest_conf else latest_final.get("verdict")
     effective_repair = latest_conf.get("repair_kind") if conf_needs_correction and latest_conf else latest_final.get("repair_kind")
-    honest_inconclusive = bool(latest_final.get("verdict") == "inconclusive" and latest_final.get("repair_kind") == "none" and not conf_needs_correction)
-    unverified_substantive = [] if honest_inconclusive else [c["claim_id"] for c in claims if c.get("current_trust") == "unverified" and c.get("evidence_kind") in _SUBSTANTIVE_EVIDENCE_KINDS]
+    honest_inconclusive = bool(effective_verdict == "inconclusive" and effective_repair == "none")
+    unverified_substantive = [] if honest_inconclusive else [c["claim_id"] for c in active_claims if c.get("current_trust") == "unverified" and c.get("evidence_kind") in _SUBSTANTIVE_EVIDENCE_KINDS]
 
     blockers = [
         *([] if not pending_tasks else [f"pending_board_tasks:{len(pending_tasks)}"]),
@@ -466,12 +674,13 @@ def _evaluate_gate_routing(
         *([] if not needs_research_repair else ["needs_research_repair"]),
         *([] if not unverified_substantive else [f"unverified_claims:{','.join(unverified_substantive)}"]),
     ]
-    if conf_needs_correction:
-        blockers.append("check_report_needs_correction")
-    elif latest_final.get("verdict") == "revise":
-        blockers.append(f"final_verdict_revise:{latest_final.get('repair_kind')}")
-    elif latest_final.get("verdict") == "inconclusive" and latest_final.get("repair_kind") == "research":
+    if effective_verdict == "revise":
+        prefix = "check_report_revise" if conf_needs_correction else "final_verdict_revise"
+        blockers.append(f"{prefix}:{effective_repair}")
+    elif effective_verdict == "inconclusive" and effective_repair == "research":
         blockers.append("inconclusive_needs_research")
+    elif conf_needs_correction and effective_verdict not in {"pass", "inconclusive"}:
+        blockers.append("check_report_needs_correction")
 
     route = (
         "pass"
@@ -497,7 +706,16 @@ def _compact_status_view(status: dict[str, Any], task_board: list[dict[str, Any]
         "effort": status.get("effort"),
         "task_board": [{"id": t.get("id"), "description": str(t.get("description") or "")[:240], "resolution": t.get("resolution"), "owners": t.get("owners", []), "notes": str(t.get("notes") or "")[:200]} for t in task_board],
         "claims_summary": status.get("claims_summary") or {},
-        "claims": [{"claim_id": c.get("claim_id"), "statement": str(c.get("statement") or "")[:240], "evidence_kind": c.get("evidence_kind"), "current_trust": c.get("current_trust"), "blocked_by": c.get("blocked_by", []), "single_origin_echo_risk": c.get("single_origin_echo_risk", False)} for c in claims[:50]],
+        "claims": [{
+            "claim_id": c.get("claim_id"),
+            "statement": str(c.get("statement") or "")[:240],
+            "evidence_kind": c.get("evidence_kind"),
+            "current_trust": c.get("current_trust"),
+            "active": c.get("active", True),
+            "superseded_by": c.get("superseded_by", []),
+            "blocked_by": c.get("blocked_by", []),
+            "single_origin_echo_risk": c.get("single_origin_echo_risk", False),
+        } for c in claims[:50]],
         "echo_summary": status.get("echo_summary") or {},
         "reports": [{k: r.get(k) for k in ("report_id", "task_id", "role", "title", "file_path")} for r in (status.get("reports") or [])],
     }
@@ -523,18 +741,27 @@ def _build_partial_markdown(run_ctx: dict[str, str], status: dict[str, Any], tas
     return "\n".join(lines)
 
 
-def _filter_claim_map(raw_claim_map: Any, registered_claim_ids: set[str], valid_report_ids: set[str]) -> list[dict[str, Any]] | None:
+def _filter_claim_map(
+    raw_claim_map: Any,
+    registered_claim_ids: set[str],
+    valid_report_ids: set[str],
+    *,
+    inactive_claim_ids: set[str] | None = None,
+) -> list[dict[str, Any]] | None:
     if not isinstance(raw_claim_map, list):
         return None
+    blocked_ids = inactive_claim_ids or set()
     cleaned: list[dict[str, Any]] = []
+    seen_cids: set[str] = set()
     for row in raw_claim_map:
         if not isinstance(row, dict):
             continue
         cid, loc = str(row.get("claim_id") or "").strip(), str(row.get("location") or "").strip()
-        if not cid or not loc:
+        if not cid or not loc or not _SAFE_ID.fullmatch(cid) or cid in seen_cids or cid in blocked_ids:
             continue
         if cid in registered_claim_ids:
             cleaned.append({"claim_id": cid, "location": loc})
+            seen_cids.add(cid)
         elif isinstance(row.get("report_id"), str) and row["report_id"] in valid_report_ids:
             entry = {"claim_id": cid, "location": loc, "report_id": row["report_id"]}
             if isinstance(row.get("statement"), str):
@@ -542,7 +769,69 @@ def _filter_claim_map(raw_claim_map: Any, registered_claim_ids: set[str], valid_
             if isinstance(row.get("evidence_kind"), str) and row["evidence_kind"] in _EVIDENCE_KINDS:
                 entry["evidence_kind"] = row["evidence_kind"]
             cleaned.append(entry)
+            seen_cids.add(cid)
     return cleaned or None
+
+
+def _filter_embedded_receipts(
+    raw_receipts: Any,
+    *,
+    valid_verdict_ids: set[str],
+    log_fn: Callable[..., Any] | None = None,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_receipts, list):
+        return []
+    warn = log_fn or (lambda *_args: None)
+    validated: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw_receipts):
+        if not isinstance(item, dict):
+            warn(f"Dropped malformed embedded_receipt[{idx}]: not an object")
+            continue
+        kind = item.get("kind")
+        entry: dict[str, Any] | None = None
+        if kind == "verdict":
+            vid = item.get("verdict_id")
+            if isinstance(vid, str) and vid in valid_verdict_ids:
+                entry = {"kind": "verdict", "verdict_id": vid}
+            else:
+                warn(f"Dropped invalid verdict embedded_receipt[{idx}]: unknown verdict_id")
+        elif kind == "managed_run":
+            exit_code = item.get("exit_code")
+            if (
+                isinstance(item.get("run_id"), str)
+                and item["run_id"].strip()
+                and isinstance(item.get("evidence_status"), str)
+                and item["evidence_status"].strip()
+                and item.get("status") == "completed"
+                and not isinstance(exit_code, bool)
+                and exit_code == 0
+                and (item.get("stdout_sha256") or item.get("artifact_sha256") or item.get("metric") is not None)
+            ):
+                entry = dict(item)
+            else:
+                warn(f"Dropped invalid managed_run embedded_receipt[{idx}]: incomplete execution receipt")
+        elif kind == "file_hash":
+            path_str, expected_sha = item.get("path"), item.get("sha256")
+            if isinstance(path_str, str) and isinstance(expected_sha, str) and len(expected_sha) == 64:
+                target = Path(path_str)
+                try:
+                    if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == expected_sha:
+                        entry = {"kind": "file_hash", "path": path_str, "sha256": expected_sha}
+                    else:
+                        warn(f"Dropped invalid file_hash embedded_receipt[{idx}]: file missing or sha256 mismatch")
+                except OSError:
+                    warn(f"Dropped invalid file_hash embedded_receipt[{idx}]: unable to read file")
+            else:
+                warn(f"Dropped invalid file_hash embedded_receipt[{idx}]: missing path or 64-char sha256")
+        else:
+            warn(f"Dropped unsupported embedded_receipt[{idx}]: kind={kind!r}")
+        if entry is not None:
+            sig = json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            if sig not in seen:
+                seen.add(sig)
+                validated.append(entry)
+    return validated
 
 
 class _PonderRunner:
@@ -636,7 +925,9 @@ class _PonderRunner:
         repair_block = (
             "\n# MANDATORY RESEARCH REPAIR CONTEXT (DO NOT PROSE-PATCH)\n"
             + json.dumps(self.research_repair_context, ensure_ascii=False, indent=2)
-            + "\nYou must dispatch targeted research (`dispatch_wave`) or conflict arbitration (`local_verify`) to resolve the failing claims/gaps before entering `draft_and_verify`.\n"
+            + "\nClearing `needs_research_repair` requires at least one new non-verifier worker report via `dispatch_wave` "
+            "(`local_verify` alone does NOT clear `needs_research_repair`). When registering replacement claims that fix "
+            "revoked/stale claims, set `supersedes` on the new claim before entering `draft_and_verify`.\n"
             if self.research_repair_context
             else ""
         )
@@ -658,8 +949,17 @@ class _PonderRunner:
         out, _ = await self._invoke(prompt, COORDINATOR_ACTION_SCHEMA, f"Coordinator (W{self.waves_used + 1})", self.tiers["coordinator"])
         return out if isinstance(out, dict) else {"action": "partial_finish", "reason": "invalid_coordinator_output"}
 
-    async def _run_dispatch_wave(self, tasks_raw: list[dict[str, Any]], valid_board_ids: set[str]) -> dict[str, Any]:
+    async def _run_dispatch_wave(
+        self,
+        tasks_raw: list[dict[str, Any]],
+        valid_board_ids: set[str],
+        *,
+        batch_limit: int = 20,
+        collected_agents: set[str] | None = None,
+    ) -> dict[str, Any]:
         wave_index = self.waves_used
+        effective_limit = max(1, min(20, int(batch_limit or 20)))
+        known_attach_agents = collected_agents if collected_agents is not None else set()
         prepared_tasks: list[dict[str, Any]] = []
         seen_agents: set[str] = set()
         for item in tasks_raw:
@@ -667,6 +967,19 @@ class _PonderRunner:
                 continue
             name, prompt_text = str(item.get("agent") or "").strip(), str(item.get("prompt") or "").strip()
             if name and prompt_text and name not in seen_agents:
+                if len(prepared_tasks) >= effective_limit:
+                    self.log(f"Wave {wave_index} truncated dispatch_wave tasks to batch limit {effective_limit}.")
+                    break
+                if collected_agents is not None:
+                    def _strip_unresolved(match: re.Match[str]) -> str:
+                        target_agent = match.group(1)
+                        if target_agent in known_attach_agents:
+                            return match.group(0)
+                        self.log(f"Wave {wave_index} stripped unresolved <attach agent=\"{target_agent}\"/> for {name}.")
+                        return ""
+                    prompt_text = _ATTACH_RE.sub(_strip_unresolved, prompt_text).strip()
+                    if not prompt_text:
+                        continue
                 seen_agents.add(name)
                 prepared_tasks.append({"agent": name, "system_prompt": str(item.get("system_prompt") or ""), "prompt": prompt_text, "task_ids": _base.clean_str_list(item.get("task_ids"), unique=False, allowed=valid_board_ids)})
         if not prepared_tasks:
@@ -674,7 +987,9 @@ class _PonderRunner:
 
         prep = await self.bridge.prepare(prepared_tasks)
         if not prep.get("ok"):
-            raise RuntimeError(f"Wave {wave_index} prepare failed: {prep.get('error')}")
+            err = str(prep.get("error") or "prepare_failed")
+            self.log(f"Wave {wave_index} prepare failed: {err}")
+            return {"ok": False, "error": err, "collected": [], "claims_registered": []}
         assignments = list(prep.get("assignments") or [])
 
         async def _run_worker(assignment: dict[str, Any]) -> dict[str, Any]:
@@ -683,7 +998,7 @@ class _PonderRunner:
                 + "\n\n# Structured Return\nWrite your complete report to the assigned output file path above. "
                 "Return JSON with a concise `summary`, optional `body` (fallback if file writing failed), "
                 "optional `evidence_kind`, `outcome`, `confidence`, `evidence_origins`, and `claims_extracted` "
-                "(never include service-derived trust fields)."
+                "(use `supersedes` when replacing a revoked/stale claim; never include service-derived trust fields)."
             )
             handle = self.agent(prompt=worker_prompt, schema=WORKER_RESULT_SCHEMA, role=f"W{wave_index} {assignment['agent']}", type_name="self", workspace="inherit", model=self.tiers["worker"])
             try:
@@ -697,15 +1012,21 @@ class _PonderRunner:
         pending_claims: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
         for assignment, outcome in zip(assignments, outcomes):
             task_id, out_path = assignment["task_id"], Path(assignment["file_path"])
-            conv_id = outcome.get("conversation_id") or f"{self.conversation_id}:{self.step_index}:{task_id}"
+            conv_id = outcome.get("conversation_id") or f"{self.conversation_id}:{self.step_index}"
             if not outcome.get("ok"):
-                await self.bridge.record(task_id, "cancelled")
+                rec = await self.bridge.record(task_id, "cancelled")
+                if not rec.get("ok"):
+                    self.log(f"Wave {wave_index} record(cancelled) warning for {assignment['agent']}: {rec.get('error')}")
                 self.log(f"Wave {wave_index} worker {assignment['agent']} failed: {outcome.get('error')}")
                 continue
-            await self.bridge.record(task_id, "started", host_agent_id=f"wf:{conv_id}")
+            rec = await self.bridge.record(task_id, "started", host_agent_id=f"wf:{conv_id}:{task_id}")
+            if not rec.get("ok"):
+                self.log(f"Wave {wave_index} record(started) warning for {assignment['agent']}: {rec.get('error')}")
             output = outcome["output"]
             if not _base.has_nonempty_file(out_path) and not _base.ensure_delivery_file(out_path, output, body_keys=("body", "summary"), allow_empty=True):
-                await self.bridge.record(task_id, "cancelled")
+                rec = await self.bridge.record(task_id, "cancelled")
+                if not rec.get("ok"):
+                    self.log(f"Wave {wave_index} record(cancelled) warning for {assignment['agent']}: {rec.get('error')}")
                 self.log(f"Wave {wave_index} worker {assignment['agent']} produced empty output; cancelled.")
                 continue
             delivery = await self._collect_assignment(assignment, _extract_worker_metadata(output) or None)
@@ -720,7 +1041,8 @@ class _PonderRunner:
         if pending_claims:
             refreshed = await self.bridge.status(limit=50)
             _, existing_claims = _load_full_board_and_claims(refreshed, self.run_dir)
-            known_claim_ids = {c["claim_id"] for c in existing_claims if c.get("claim_id")}
+            existing_claims_by_id = {c["claim_id"]: c for c in existing_claims if c.get("claim_id")}
+            known_claim_ids = set(existing_claims_by_id)
             valid_report_ids = {r["report_id"] for r in _load_full_reports(refreshed) if r.get("report_id")} | {d["report_id"] for d in collected if d.get("report_id")}
             for assignment, output, delivery in pending_claims:
                 normalized = _normalize_claims(
@@ -731,16 +1053,35 @@ class _PonderRunner:
                     valid_board_ids=valid_board_ids,
                     valid_report_ids=valid_report_ids,
                     valid_claim_ids=known_claim_ids,
+                    existing_claims=existing_claims_by_id,
+                    agent_prefix=assignment["agent"],
                 )
                 if not normalized:
                     continue
-                reg = await self.bridge.update({"op": "register_claims", "claims": normalized})
-                if reg.get("ok"):
-                    registered = list(reg.get("registered") or [])
-                    claims_registered.extend(registered)
-                    known_claim_ids.update(registered)
-                else:
-                    self.log(f"Wave {wave_index} register_claims warning for {assignment['agent']}: {reg.get('error')}")
+                for start in range(0, len(normalized), _CLAIM_REGISTER_CHUNK):
+                    chunk = normalized[start:start + _CLAIM_REGISTER_CHUNK]
+                    reg = await self.bridge.update({"op": "register_claims", "claims": chunk})
+                    if reg.get("ok"):
+                        registered = list(reg.get("registered") or [])
+                        claims_registered.extend(registered)
+                        known_claim_ids.update(registered)
+                        for rec_item in chunk:
+                            cid = rec_item["claim_id"]
+                            existing_claims_by_id[cid] = {
+                                "claim_id": cid,
+                                "depends_on": list(rec_item.get("depends_on") or []),
+                                "supersedes": list(rec_item.get("supersedes") or []),
+                                "support_body_hash": _support_body_hash(
+                                    rec_item["statement"],
+                                    rec_item.get("evidence_kind", "analytical"),
+                                    rec_item.get("scope", ""),
+                                    rec_item.get("assumptions"),
+                                ),
+                            }
+                            known_claim_ids.add(cid)
+                    else:
+                        self.log(f"Wave {wave_index} register_claims warning for {assignment['agent']}: {reg.get('error')}")
+                        break
 
         self.log(f"Wave {wave_index} collected {len(collected)}/{len(assignments)} report(s), registered {len(claims_registered)} claim(s).")
         return {"ok": True, "collected": collected, "claims_registered": claims_registered}
@@ -755,6 +1096,7 @@ class _PonderRunner:
         schema: dict[str, Any],
         registered_claim_ids: set[str],
         confirmation_of: str | None = None,
+        stage1_verdict: dict[str, Any] | None = None,
         target_report_ids: list[str] | None = None,
         strict_record: bool = True,
     ) -> dict[str, Any]:
@@ -775,8 +1117,10 @@ class _PonderRunner:
         output, handle_conv = await self._invoke(assignment["instructions"] + "\n\n# Strict Verifier Firewall & Structured Output\n" + firewall_note, schema, role_title, model)
         if not isinstance(output, dict):
             output = {"verdict": "inconclusive", "repair_kind": "none", "rationale": str(output)} if mode == "local" else {"verdict": "revise", "repair_kind": "presentation", "rationale": str(output)}
-        conv_id = handle_conv or f"{self.conversation_id}:{self.step_index}:{assignment['task_id']}"
-        await self.bridge.record(assignment["task_id"], "started", host_agent_id=f"wf:{conv_id}")
+        conv_id = handle_conv or f"{self.conversation_id}:{self.step_index}"
+        rec = await self.bridge.record(assignment["task_id"], "started", host_agent_id=f"wf:{conv_id}:{assignment['task_id']}")
+        if not rec.get("ok"):
+            self.log(f"{role_title} record(started) warning: {rec.get('error')}")
         _base.ensure_delivery_file(assignment["file_path"], output, fallback_text=_render_verifier_fallback_markdown(output, mode=mode))
 
         delivery = await self._collect_assignment(assignment)
@@ -787,7 +1131,13 @@ class _PonderRunner:
         warnings: list[str] = []
         verdict_res: dict[str, Any] | None = None
         if strict_record or output.get("verdict") in _VERDICTS:
-            reconciled, warnings = _reconcile_verdict(output, delivery.get("parsed_verdict_suggestion"), mode=mode, registered_claim_ids=registered_claim_ids)
+            reconciled, warnings = _reconcile_verdict(
+                output,
+                delivery.get("parsed_verdict_suggestion"),
+                mode=mode,
+                registered_claim_ids=registered_claim_ids,
+                stage1_verdict=stage1_verdict,
+            )
             for w in warnings:
                 self.log(f"{role_title} cross-check warning: {w}")
             update_payload: dict[str, Any] = {
@@ -910,6 +1260,7 @@ class _PonderRunner:
                     schema=CHECK_REPORT_RESULT_SCHEMA,
                     registered_claim_ids=registered_ids,
                     confirmation_of=stage1["verdict_res"]["verdict_id"],
+                    stage1_verdict=stage1["reconciled"],
                 )
                 self._record_verdict_history("check_report", stage2)
 
@@ -920,15 +1271,39 @@ class _PonderRunner:
             )
 
             if gate["route"] == "pass":
-                receipts = [
-                    {"kind": "verdict", "verdict_id": stage1["verdict_res"]["verdict_id"]},
-                    *([{"kind": "verdict", "verdict_id": stage2["verdict_res"]["verdict_id"]}] if stage2 and stage2["verdict_res"].get("verdict_id") else []),
-                    *[r for r in (synth_out.get("embedded_receipts") or []) if isinstance(r, dict)],
-                ]
+                valid_verdict_ids = {v["verdict_id"] for v in self.verdict_history if v.get("verdict_id")}
+                if stage1["verdict_res"].get("verdict_id"):
+                    valid_verdict_ids.add(stage1["verdict_res"]["verdict_id"])
+                if stage2 and stage2["verdict_res"].get("verdict_id"):
+                    valid_verdict_ids.add(stage2["verdict_res"]["verdict_id"])
+                receipts = _filter_embedded_receipts(
+                    [
+                        {"kind": "verdict", "verdict_id": stage1["verdict_res"]["verdict_id"]},
+                        *([{"kind": "verdict", "verdict_id": stage2["verdict_res"]["verdict_id"]}] if stage2 and stage2["verdict_res"].get("verdict_id") else []),
+                        *(synth_out.get("embedded_receipts") if isinstance(synth_out.get("embedded_receipts"), list) else []),
+                    ],
+                    valid_verdict_ids=valid_verdict_ids,
+                    log_fn=self.log,
+                )
+                active_reg_ids = {
+                    c["claim_id"]
+                    for c in post_claims
+                    if c.get("claim_id") and c.get("active", True) and c.get("current_trust") not in _BLOCKED_TRUST_STATES
+                }
+                inactive_reg_ids = {
+                    c["claim_id"]
+                    for c in post_claims
+                    if c.get("claim_id") and (not c.get("active", True) or c.get("current_trust") in _BLOCKED_TRUST_STATES)
+                }
                 fin = await self.bridge.finish(
                     self.draft_path,
                     status="completed",
-                    claim_map=_filter_claim_map(synth_out.get("claim_map"), registered_ids, valid_report_ids),
+                    claim_map=_filter_claim_map(
+                        synth_out.get("claim_map"),
+                        active_reg_ids,
+                        valid_report_ids,
+                        inactive_claim_ids=inactive_reg_ids,
+                    ),
                     editorial_gaps=_base.clean_str_list(synth_out.get("editorial_gaps"), unique=False) or None,
                     embedded_receipts=receipts,
                 )
@@ -991,7 +1366,13 @@ class _PonderRunner:
                 self.waves_used += 1
                 if action == "dispatch_wave":
                     self.phase(f"Wave {self.waves_used}: Dispatch Workers")
-                    wave_res = await self._run_dispatch_wave(coord.get("tasks") if isinstance(coord.get("tasks"), list) else [], valid_board_ids)
+                    collected_agents = {str(r.get("role") or "").strip() for r in _load_full_reports(status) if r.get("role")}
+                    wave_res = await self._run_dispatch_wave(
+                        coord.get("tasks") if isinstance(coord.get("tasks"), list) else [],
+                        valid_board_ids,
+                        batch_limit=int(status.get("delegate_batch_size") or 20),
+                        collected_agents=collected_agents,
+                    )
                     if wave_res.get("ok") and wave_res.get("collected"):
                         self.research_repair_context = None
                 else:
@@ -1004,8 +1385,10 @@ class _PonderRunner:
                         task_ids=_base.clean_str_list(coord.get("task_ids"), unique=False, allowed=valid_board_ids),
                         registered_claim_ids={c["claim_id"] for c in claims if c.get("claim_id")},
                     )
-                    if ran_local:
-                        self.research_repair_context = None
+                    if ran_local and self.research_repair_context is not None:
+                        post_local = await self.bridge.status(limit=50)
+                        if post_local.get("ok") and not (post_local.get("claims_summary") or {}).get("needs_research_repair"):
+                            self.research_repair_context = None
                 continue
 
             if action == "draft_and_verify":

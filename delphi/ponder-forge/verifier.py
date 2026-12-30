@@ -1,11 +1,11 @@
 """Prepare Frontier's whole-answer verification, local arbitration, and Stage-2 report checking."""
 from __future__ import annotations
 try:
-    from .claims import partition_report_origins, sha256_text
+    from .claims import _is_verifier_report, partition_report_origins, sha256_text
     from .planner import require_active_run
     from .delegation import prepare_delegations, report_content
 except ImportError:
-    from claims import partition_report_origins, sha256_text
+    from claims import _is_verifier_report, partition_report_origins, sha256_text
     from planner import require_active_run
     from delegation import prepare_delegations, report_content
 
@@ -29,7 +29,10 @@ def verify_run(store, run_id: str, args: dict, *, allocation_ids: list[str] | No
         conflict, ids = args.get("conflict"), args.get("report_ids")
         if not isinstance(conflict, str) or not conflict.strip():
             raise ValueError("local verifier requires a specific conflict")
-        if not isinstance(ids, list) or len(set(ids)) < 2:
+        if not isinstance(ids, list) or any(not isinstance(x, str) or not x.strip() for x in ids):
+            raise ValueError("local verifier report_ids must be a list of nonempty strings")
+        ids = list(dict.fromkeys(x.strip() for x in ids))
+        if len(ids) < 2:
             raise ValueError("local verifier requires at least two different report_ids")
         reports = [store.get_report(x) for x in ids]
         if any(not x or x["run_id"] != run_id for x in reports):
@@ -76,7 +79,8 @@ def verify_run(store, run_id: str, args: dict, *, allocation_ids: list[str] | No
         first_report = store.get_report(first_report_id)
         if not first_report or first_report["run_id"] != run_id:
             raise ValueError("first_report_id must belong to this run")
-        if "verifier" not in (first_report.get("role") or "").lower():
+        first_task = store.get_task(first_report["task_id"]) if first_report.get("task_id") else None
+        if not _is_verifier_report(first_report, {first_task["task_id"]: first_task} if first_task else None):
             raise ValueError("first_report_id must reference a Stage-1 verifier report")
         name = "report_checker"
         draft_sha = sha256_text(draft)
@@ -99,4 +103,4 @@ def verify_run(store, run_id: str, args: dict, *, allocation_ids: list[str] | No
         raise ValueError("verification mode must be final, local, or check_report")
     return prepare_delegations(store, run_id, {"tasks": [{"agent": name, "prompt": prompt,
         "system_prompt": "", "task_ids": args.get("task_ids", []),
-        "frozen_inputs": frozen_inputs}]}, allocation_ids=allocation_ids)
+        "frozen_inputs": frozen_inputs, "verifier_mode": mode}]}, allocation_ids=allocation_ids)

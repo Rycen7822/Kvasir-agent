@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sqlite3
 import sys
 
 try:
@@ -204,7 +205,7 @@ def main(argv=None):
     try:
         args = build_parser().parse_args(argv)
         payload = {"success": True, **args.handler(args)}
-    except (ValueError, OSError, TypeError, KeyError) as exc:
+    except (ValueError, OSError, TypeError, KeyError, sqlite3.Error) as exc:
         payload = {"success": False, "error": str(exc)}
     print(json.dumps(payload, ensure_ascii=False))
     return 0 if payload["success"] else 1

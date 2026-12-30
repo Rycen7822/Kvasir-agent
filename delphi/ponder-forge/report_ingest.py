@@ -80,6 +80,9 @@ def ingest_report(store, payload: dict) -> dict:
             saved_title = title or task["goal"][:120]
             timestamp = now_iso()
             stored_payload = {**payload, "status": status}
+            task_raw = json.loads(task["raw_json"] or "{}")
+            if task_raw.get("verifier_mode"):
+                stored_payload["verifier_mode"] = task_raw["verifier_mode"]
             if extracted_origins:
                 stored_payload["extracted_origins"] = extracted_origins
                 stored_payload["origin_fingerprints"] = origin_fingerprints

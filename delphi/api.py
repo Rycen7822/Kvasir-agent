@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import importlib
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import json
 import os
 from pathlib import Path
@@ -99,7 +99,7 @@ def allocated(args: dict, payload: dict, execute) -> dict:
     legacy_signature = json.dumps({"arguments": args, "input": payload}, sort_keys=True, ensure_ascii=False)
     with (directory / "allocations.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with sqlite3.connect(directory / "allocations.sqlite3") as conn:
+        with closing(sqlite3.connect(directory / "allocations.sqlite3", timeout=30.0)) as conn:
             conn.execute("""create table if not exists allocations (
                 workflow text, action text, scope text, request_id text, input_json text,
                 identities_json text, result_json text,
@@ -118,7 +118,9 @@ def allocated(args: dict, payload: dict, execute) -> dict:
                 identities = {"room_id": "room_" + uuid.uuid4().hex,
                               "run_id": "run_" + uuid.uuid4().hex,
                               "artifact_id": "artifact_" + uuid.uuid4().hex,
-                              "task_ids": ["task_" + uuid.uuid4().hex for _ in range(count)]}
+                              "task_ids": ["task_" + uuid.uuid4().hex for _ in range(count)],
+                              "verdict_id": "pf_verdict_" + uuid.uuid4().hex[:12],
+                              "challenge_id": "pf_challenge_" + uuid.uuid4().hex[:12]}
                 conn.execute("insert into allocations values(?,?,?,?,?,?,NULL)",
                              (*key, signature, json.dumps(identities)))
                 conn.commit()
@@ -149,7 +151,9 @@ def dispatch_call(args: dict) -> dict:
     payload = coordination.role_input(args, payload)
     adapter.validate(args, payload)
     with coordination.native_guard(args) if args["action"] == "record" else nullcontext():
-        if args["workflow"] != "gestalt_work" and args["action"] in {"open", "prepare", "verify"}:
+        if (args["workflow"] != "gestalt_work" and args["action"] in {"open", "prepare", "verify"}) or (
+            args["workflow"] == "ponder_forge" and args["action"] == "update" and args.get("request_id")
+        ):
             result = allocated(args, payload, lambda ids: adapter.dispatch(args, payload, ids))
         else:
             result = adapter.dispatch(args, payload, {})

@@ -22,7 +22,7 @@ def evaluate_gate(store, run_id: str, *, draft: str | None = None, trust: dict |
         blockers.append(f"open_challenges:{len(trust['open_challenges'])}")
     blocked_claims = [
         c["claim_id"] for c in trust["claims"]
-        if c["current_trust"] in {"revoked", "suspended", "stale_dependency"}
+        if c.get("active", True) and c["current_trust"] in {"revoked", "suspended", "stale_dependency"}
     ]
     if blocked_claims:
         blockers.append(f"blocked_claims:{','.join(blocked_claims)}")
@@ -31,26 +31,29 @@ def evaluate_gate(store, run_id: str, *, draft: str | None = None, trust: dict |
 
     latest_final = trust["latest_final_verdict"]
     latest_conf = trust["latest_confirmation"]
+    conf_overturn = bool(latest_conf and latest_conf.get("confirmation_status") == "needs_correction")
+    effective_verdict = latest_conf.get("verdict") if conf_overturn else (latest_final.get("verdict") if latest_final else None)
+    effective_repair = latest_conf.get("repair_kind") if conf_overturn else (latest_final.get("repair_kind") if latest_final else None)
     honest_inconclusive = bool(
         latest_final
-        and latest_final.get("verdict") == "inconclusive"
-        and latest_final.get("repair_kind") == "none"
-        and not (latest_conf and latest_conf.get("confirmation_status") == "needs_correction")
+        and effective_verdict == "inconclusive"
+        and effective_repair == "none"
     )
     if not honest_inconclusive:
         unverified_claims = [
             c["claim_id"] for c in trust["claims"]
-            if c["current_trust"] == "unverified" and c.get("evidence_kind") in SUBSTANTIVE_EVIDENCE_KINDS
+            if c.get("active", True) and c["current_trust"] == "unverified" and c.get("evidence_kind") in SUBSTANTIVE_EVIDENCE_KINDS
         ]
         if unverified_claims:
             blockers.append(f"unverified_claims:{','.join(unverified_claims)}")
     if latest_final:
-        if latest_conf and latest_conf.get("confirmation_status") == "needs_correction":
-            blockers.append("check_report_needs_correction")
-        elif latest_final["verdict"] == "revise":
-            blockers.append(f"final_verdict_revise:{latest_final.get('repair_kind')}")
-        elif latest_final["verdict"] == "inconclusive" and latest_final.get("repair_kind") == "research":
+        if effective_verdict == "revise":
+            prefix = "check_report_revise" if conf_overturn else "final_verdict_revise"
+            blockers.append(f"{prefix}:{effective_repair}")
+        elif effective_verdict == "inconclusive" and effective_repair == "research":
             blockers.append("inconclusive_needs_research")
+        elif conf_overturn and effective_verdict not in {"pass", "inconclusive"}:
+            blockers.append("check_report_needs_correction")
         if draft is not None and latest_final.get("draft_sha256"):
             if sha256_text(draft) != latest_final["draft_sha256"]:
                 blockers.append("draft_changed_after_verification")

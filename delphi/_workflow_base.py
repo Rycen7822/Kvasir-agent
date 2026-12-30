@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence, Set as AbstractSet
+import contextlib
 import importlib.util
 import json
 import os
@@ -210,6 +211,14 @@ def _mcp_configured_python() -> str | None:
         return None
 
 
+async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+    with contextlib.suppress(ProcessLookupError, OSError):
+        await proc.wait()
+
+
 async def resolve_python_bin(args: dict[str, Any]) -> str:
     """Choose a Python interpreter that can run Kvasir/Delphi CLIs (needs jsonschema + yaml)."""
     raw_candidates = (
@@ -234,6 +243,7 @@ async def resolve_python_bin(args: dict[str, Any]) -> str:
             candidates.append(candidate_path)
 
     for cand in candidates:
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 cand, "-c", "import jsonschema, yaml",
@@ -241,8 +251,16 @@ async def resolve_python_bin(args: dict[str, Any]) -> str:
             )
             if await asyncio.wait_for(proc.wait(), timeout=10.0) == 0:
                 return cand
-        except (OSError, asyncio.TimeoutError):
+        except asyncio.TimeoutError:
+            if proc is not None:
+                await _terminate_subprocess(proc)
             continue
+        except OSError:
+            continue
+        except BaseException:
+            if proc is not None:
+                await _terminate_subprocess(proc)
+            raise
     return candidates[0] if candidates else sys.executable
 
 
@@ -293,9 +311,11 @@ class SubprocessJsonBridge:
         try:
             out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await _terminate_subprocess(proc)
             return {"ok": False, "error_type": "timeout", "error": f"CLI timed out after {effective_timeout:.0f}s"}
+        except BaseException:
+            await _terminate_subprocess(proc)
+            raise
         return parse_json_stdout(
             out_bytes.decode("utf-8", errors="replace"),
             err_bytes.decode("utf-8", errors="replace"),

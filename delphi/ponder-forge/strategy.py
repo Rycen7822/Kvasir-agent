@@ -153,16 +153,16 @@ state gate as proof that a scientific claim has been verified.
     return prompt + render_team_effort(team_effort(run))
 
 
-def worker_prompt(name: str, role: str = "") -> str:
+def worker_prompt(name: str, role: str = "", *, verifier_mode: str | None = None) -> str:
     lower = name.lower()
     is_verifier = False
-    if "report_checker" in lower:
+    if verifier_mode == "check_report" or (verifier_mode is None and "report_checker" in lower):
         prompt = CHECK_REPORT_VERIFIER
         is_verifier = True
-    elif "local_verifier" in lower:
+    elif verifier_mode == "local" or (verifier_mode is None and "local_verifier" in lower):
         prompt = LOCAL_VERIFIER
         is_verifier = True
-    elif "verifier" in lower:
+    elif verifier_mode == "final" or (verifier_mode is None and "final_verifier" in lower):
         prompt = FINAL_VERIFIER
         is_verifier = True
     else:

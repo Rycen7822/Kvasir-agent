@@ -1,7 +1,7 @@
 """Durable delivery handoffs. The native host owns execution and communication."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import fcntl
 import os
@@ -83,7 +83,8 @@ class Handoffs:
         self.directory = Path(os.environ["DELPHI_HOME"]) / "mcp"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / "coordination.sqlite3"
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path, timeout=30.0)) as conn:
+            conn.execute("PRAGMA busy_timeout = 30000")
             conn.executescript("""
                 create table if not exists deliveries (
                     workflow text, scope text, delivery_id text, data_json text,
@@ -100,13 +101,17 @@ class Handoffs:
 
     @contextmanager
     def connect(self, *, write=False):
-        conn = sqlite3.connect(self.path, timeout=10)
+        conn = sqlite3.connect(self.path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA busy_timeout = 30000")
             conn.execute("begin immediate" if write else "begin")
             yield conn
             if write:
                 conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -192,6 +197,9 @@ class Handoffs:
         elif target == "not_started":
             if previous not in {"prepared", "not_started"}:
                 raise ValueError("not_started is only for an unlaunched attempt")
+        elif target == "cancelled":
+            if previous not in {"prepared", "running", "cancelled"}:
+                raise ValueError("Cannot cancel a delivery that already reached another terminal outcome")
         elif previous not in {"running", target}:
             raise ValueError("Record the actual native start before its terminal outcome")
         return current
@@ -287,7 +295,7 @@ def capture(args: dict, payload: dict, result: dict) -> dict:
         except ValueError:
             return result
         journal.record(delivery_id, args["status"], args.get("host_agent_id"))
-    elif result.get("success", result.get("ok", True)):
+    elif not result.get("idempotent") and result.get("success", result.get("ok", True)):
         event_id = uuid.uuid4().hex
         result_path = journal.directory / "changes" / (event_id + ".json")
         write_json(result_path, result)
@@ -328,7 +336,7 @@ def prepare_item(args: dict, item: dict, request_id: str, directory: Path, invok
             payload["role_path"] = role_path
     elif workflow == "ponder_forge":
         assignment = {"agent": item["agent_id"], "prompt": task, "system_prompt": "", "task_ids": item.get("task_ids", [])}
-        if role_path:
+        if role_path and (item.get("role_path") or (Path(role_path).is_file() and Path(role_path).read_text(encoding="utf-8").strip())):
             assignment["role_path"] = role_path
         payload, fields = {"tasks": [assignment]}, {}
     else:
@@ -414,7 +422,15 @@ def execute(args: dict, payload: dict, invoke) -> dict:
                 raise ValueError("Observe the previous native terminal outcome before followup")
             if not previous.get("collected"):
                 raise ValueError("Collect or recover the previous complete contribution before followup")
-            prefix = ("local_verifier_" if "local_verifier" in previous["agent_id"] else "final_verifier_") if previous.get("independent_locked") else "followup_"
+            if previous.get("independent_locked"):
+                prev_agent = previous["agent_id"].lower()
+                prefix = (
+                    "report_checker_" if "report_checker" in prev_agent
+                    else "local_verifier_" if "local_verifier" in prev_agent
+                    else "final_verifier_"
+                )
+            else:
+                prefix = "followup_"
             item = {"id": "followup", "agent_id": prefix + allocation["id"][:20], "task": payload["task"],
                     "phase": payload.get("phase", "revision"), "inputs": payload.get("inputs", [])}
             if "title" in payload:
@@ -484,12 +500,13 @@ def execute(args: dict, payload: dict, invoke) -> dict:
             body = text(source.read_text(encoding="utf-8"), "complete native reply")
             destination = Path(item["file_path"])
             if not destination.exists():
-                temporary = directory / ("reply_" + uuid.uuid4().hex + ".tmp")
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                temporary = destination.parent / (".reply_" + uuid.uuid4().hex + ".tmp")
                 temporary.write_text(body, encoding="utf-8")
                 try:
                     os.link(temporary, destination)
                 except FileExistsError:
-                    pass  # another delivery writer won; never overwrite it
+                    pass
                 finally:
                     temporary.unlink(missing_ok=True)
             result = invoke(call_args(args, "collect", receipt_paths=[item["receipt_path"]], request_id="req_" + allocation["id"]))

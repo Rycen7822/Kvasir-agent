@@ -911,3 +911,349 @@ def test_ponder_workflow_sanitizes_invented_ids_in_planner_board_local_verify_an
     assert set(claims_by_id) == {"C1", "C2"}
     assert claims_by_id["C1"]["depends_on"] == []
     assert claims_by_id["C2"]["depends_on"] == ["C1"]
+
+
+def test_ponder_workflow_claim_normalization_partial_crosscheck_and_subprocess_cleanup(tmp_path):
+    mod = _load_ponder_workflow()
+
+    existing = {
+        "C1": {
+            "claim_id": "C1",
+            "depends_on": [],
+            "supersedes": [],
+            "support_body_hash": mod._support_body_hash("Worker A claim", "analytical"),
+        },
+    }
+    raw_batch = [
+        {"claim_id": "C1", "statement": "Worker B distinct claim", "evidence_kind": "analytical"},
+        {"claim_id": "Claim #2 (bad chars)!", "statement": "Depends on B's C1", "depends_on": ["C1"]},
+        {"claim_id": "CYC_A", "statement": "Cycle A", "depends_on": ["CYC_B"]},
+        {"claim_id": "CYC_B", "statement": "Cycle B", "depends_on": ["CYC_C"]},
+        {"claim_id": "CYC_C", "statement": "Cycle C", "depends_on": ["CYC_A"]},
+    ]
+    normalized = mod._normalize_claims(
+        raw_batch,
+        default_report_id=None,
+        default_board_task_id=None,
+        default_origins=[],
+        valid_board_ids=set(),
+        valid_report_ids=set(),
+        valid_claim_ids={"C1"},
+        existing_claims=existing,
+        agent_prefix="worker_b",
+    )
+    by_id = {c["claim_id"]: c for c in normalized}
+    assert "C1_worker_b" in by_id
+    assert "Claim_2_bad_chars" in by_id
+    assert by_id["Claim_2_bad_chars"]["depends_on"] == ["C1_worker_b"]
+    for cid in by_id:
+        assert mod._SAFE_ID.fullmatch(cid)
+    adj = {c["claim_id"]: list(c.get("depends_on") or []) for c in normalized}
+    assert not (
+        "CYC_B" in adj["CYC_A"] and "CYC_C" in adj["CYC_B"] and "CYC_A" in adj["CYC_C"]
+    )
+
+    large_batch = [
+        {"claim_id": f"K{i}", "statement": f"Statement {i}", "depends_on": [f"K{i + 1}"] if i < 104 else []}
+        for i in range(105)
+    ]
+    large_norm = mod._normalize_claims(
+        large_batch,
+        default_report_id=None,
+        default_board_task_id=None,
+        default_origins=[],
+        valid_board_ids=set(),
+        valid_report_ids=set(),
+        valid_claim_ids=set(),
+        existing_claims={},
+    )
+    assert len(large_norm) == 105
+    pos = {c["claim_id"]: idx for idx, c in enumerate(large_norm)}
+    assert pos["K104"] < pos["K0"]
+
+    partial_parsed = {
+        "parsed_ok": False,
+        "verdict": "revise",
+        "repair_kind": None,
+        "confirmation_status": None,
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "Counterexample"}],
+        "confirmed_claim_ids": [],
+    }
+    reconciled, warnings = mod._reconcile_verdict(
+        {"verdict": "pass", "repair_kind": "none", "rationale": "Looks fine", "findings": [], "confirmed_claim_ids": ["C1"]},
+        partial_parsed,
+        mode="final",
+        registered_claim_ids={"C1"},
+    )
+    assert reconciled["verdict"] == "revise"
+    assert reconciled["repair_kind"] == "research"
+    assert reconciled["confirmed_claim_ids"] == []
+    assert any("cross_check_upgraded_verdict" in w for w in warnings)
+
+    chk_ok, chk_warns = mod._reconcile_verdict(
+        {
+            "confirmation_status": "confirmed",
+            "verdict": "revise",
+            "repair_kind": "research",
+            "rationale": "Confirmed Stage-1 rejection",
+            "findings": [{"scope": "draft", "severity": "gap", "reason": "Step 2 missing"}],
+        },
+        None,
+        mode="check_report",
+        registered_claim_ids={"C1"},
+        stage1_verdict={"verdict": "revise", "repair_kind": "research"},
+    )
+    assert chk_ok["confirmation_status"] == "confirmed"
+    assert not chk_warns
+
+    chk_flip, flip_warns = mod._reconcile_verdict(
+        {
+            "confirmation_status": "confirmed",
+            "verdict": "revise",
+            "repair_kind": "research",
+            "rationale": "Found missed issue",
+            "findings": [{"scope": "draft", "severity": "gap", "reason": "Missed"}],
+        },
+        None,
+        mode="check_report",
+        registered_claim_ids={"C1"},
+        stage1_verdict={"verdict": "pass", "repair_kind": "none"},
+    )
+    assert chk_flip["confirmation_status"] == "needs_correction"
+    assert "fail_closed_confirmed_disagrees_with_stage1" in flip_warns
+
+    logs: list[str] = []
+    valid_file = tmp_path / "good.txt"
+    valid_file.write_text("ok", encoding="utf-8")
+    import hashlib
+    good_sha = hashlib.sha256(valid_file.read_bytes()).hexdigest()
+    filtered_receipts = mod._filter_embedded_receipts(
+        [
+            {"kind": "verdict", "verdict_id": "v1"},
+            {"kind": "verdict", "verdict_id": "unknown"},
+            {"kind": "managed_run", "run_id": "r1", "status": "completed", "evidence_status": "recorded", "exit_code": 0},
+            {"kind": "file_hash", "path": str(valid_file), "sha256": good_sha},
+            {"kind": "file_hash", "path": str(valid_file), "sha256": "0" * 64},
+            {"kind": "bogus"},
+        ],
+        valid_verdict_ids={"v1"},
+        log_fn=logs.append,
+    )
+    assert filtered_receipts == [
+        {"kind": "verdict", "verdict_id": "v1"},
+        {"kind": "file_hash", "path": str(valid_file), "sha256": good_sha},
+    ]
+    assert len(logs) == 4
+
+    filtered_cm = mod._filter_claim_map(
+        [
+            {"claim_id": "C1", "location": "Sec 1"},
+            {"claim_id": "bad id with spaces", "location": "Sec 2", "report_id": "rep1"},
+            {"claim_id": "C_revoked", "location": "Sec 3"},
+        ],
+        {"C1"},
+        {"rep1"},
+        inactive_claim_ids={"C_revoked"},
+    )
+    assert filtered_cm == [{"claim_id": "C1", "location": "Sec 1"}]
+
+    async def _test_cancel_reaps_subprocess():
+        bridge = mod._base.SubprocessJsonBridge(python_bin=sys.executable, default_timeout=30.0)
+        pid_file = tmp_path / "child.pid"
+        task = asyncio.create_task(
+            bridge.exec_json(
+                [sys.executable, "-c", f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)"],
+                timeout=30.0,
+            )
+        )
+        for _ in range(50):
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip():
+                break
+            await asyncio.sleep(0.05)
+        assert pid_file.is_file()
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        import os
+        alive = True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+        assert not alive
+
+    asyncio.run(_test_cancel_reaps_subprocess())
+
+
+def test_ponder_workflow_e2e_repair_local_verify_collisions_cancel_and_stage2_overturn(tmp_path):
+    mod = _load_ponder_workflow()
+    project = tmp_path / "ponder-resilience"
+    _init_kvasir_project(project)
+    state_dir = project / ".kvasir" / "delphi"
+    opened = _delphi_call(
+        project,
+        state_dir,
+        {
+            "project": str(project),
+            "workflow": "ponder_forge",
+            "action": "open",
+            "goal": "Test resilience across collisions, local_verify, cancel, and stage2 overturn",
+            "effort": "max",
+            "input": {"budget": {"delegate_batch_size": 3}},
+            "request_id": f"open_{uuid.uuid4().hex}",
+        },
+    )
+    assert opened["ok"] is True, opened
+    run_id = opened["run_id"]
+
+    logs: list[str] = []
+    coord_step = 0
+    final_ver_round = 0
+    checker_round = 0
+    coord_saw_repair_after_local = False
+
+    def mock_agent(*, prompt, schema, role, type_name, workspace, model):
+        nonlocal coord_step, final_ver_round, checker_round, coord_saw_repair_after_local
+
+        async def _run():
+            nonlocal coord_step, final_ver_round, checker_round, coord_saw_repair_after_local
+            if role == "Wave 0 Planner":
+                return {"tasks": [{"description": "Core verification task"}]}
+
+            if role.startswith("Coordinator"):
+                coord_step += 1
+                st = _delphi_call(project, state_dir, {"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id})
+                bid = st["task_board"][0]["id"]
+                if coord_step == 1:
+                    return {
+                        "action": "dispatch_wave",
+                        "tasks": [
+                            {"agent": "w1", "prompt": 'Work 1 <attach agent="ghost"/>', "task_ids": [bid]},
+                            {"agent": "w2", "prompt": "Work 2", "task_ids": [bid]},
+                            {"agent": "w_fail", "prompt": "Will raise", "task_ids": [bid]},
+                            {"agent": "w_overflow", "prompt": "Exceeds batch limit", "task_ids": [bid]},
+                        ],
+                    }
+                if coord_step == 2:
+                    return {
+                        "action": "draft_and_verify",
+                        "board_updates": [{"id": bid, "resolution": "resolved"}],
+                    }
+                if coord_step == 3:
+                    reports = [r["report_id"] for r in st["reports"] if r["role"] in {"w1", "w2"}]
+                    return {
+                        "action": "local_verify",
+                        "conflict": "Check w1 vs w2 before repair wave",
+                        "report_ids": reports,
+                    }
+                if coord_step == 4:
+                    coord_saw_repair_after_local = "MANDATORY RESEARCH REPAIR CONTEXT" in prompt
+                    return {
+                        "action": "dispatch_wave",
+                        "tasks": [{"agent": "w_repair", "prompt": "Repair C1 with replacement C2", "task_ids": [bid]}],
+                    }
+                return {"action": "draft_and_verify"}
+
+            if role == "W1 w1":
+                return {
+                    "summary": "w1 complete",
+                    "body": "# W1\nClaim from w1.",
+                    "claims_extracted": [
+                        {"claim_id": "C1", "statement": "W1 initial claim.", "evidence_kind": "analytical"},
+                    ],
+                }
+            if role == "W1 w2":
+                return {
+                    "summary": "w2 complete",
+                    "body": "# W2\nDistinct claim from w2.",
+                    "claims_extracted": [
+                        {"claim_id": "C1", "statement": "W2 distinct claim.", "evidence_kind": "analytical"},
+                    ],
+                }
+            if role == "W1 w_fail":
+                raise RuntimeError("simulated pre-launch worker crash")
+            if role.endswith("Local Verifier"):
+                return {"verdict": "inconclusive", "repair_kind": "none", "rationale": "Arbitration noted."}
+            if role == "W3 w_repair":
+                return {
+                    "summary": "w_repair complete",
+                    "body": "# Repair\nCorrected claim C2.",
+                    "claims_extracted": [
+                        {"claim_id": "C2", "statement": "Corrected analytical claim.", "evidence_kind": "analytical", "supersedes": ["C1"]},
+                    ],
+                }
+            if role.endswith("Synthesizer"):
+                return {
+                    "summary": "Synthesized draft.",
+                    "draft_markdown": "# Final Answer\nGrounded in C2 and C1_w2.\n",
+                    "claim_map": [
+                        {"claim_id": "C2", "location": "Sec 1"},
+                        {"claim_id": "C1_w2", "location": "Sec 2"},
+                        {"claim_id": "C1", "location": "Revoked should be filtered"},
+                        {"claim_id": "bad id!", "location": "Bad id should be filtered"},
+                    ],
+                    "embedded_receipts": [{"kind": "bogus_receipt"}],
+                }
+            if role.endswith("Final Verifier"):
+                final_ver_round += 1
+                if final_ver_round == 1:
+                    return {
+                        "verdict": "revise",
+                        "repair_kind": "research",
+                        "rationale": "C1 has a counterexample.",
+                        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "C1 fails"}],
+                    }
+                return {
+                    "verdict": "revise",
+                    "repair_kind": "research",
+                    "rationale": "False positive on C2.",
+                    "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C2", "reason": "False alarm"}],
+                }
+            if role.endswith("Report Checker"):
+                checker_round += 1
+                if checker_round == 1:
+                    return {
+                        "confirmation_status": "confirmed",
+                        "verdict": "revise",
+                        "repair_kind": "research",
+                        "rationale": "Stage-1 C1 revocation confirmed.",
+                        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "C1 fails"}],
+                    }
+                return {
+                    "confirmation_status": "needs_correction",
+                    "verdict": "pass",
+                    "repair_kind": "none",
+                    "rationale": "Stage-1 objection on C2 was false positive; both C2 and C1_w2 verified.",
+                    "findings": [],
+                    "confirmed_claim_ids": ["C2", "C1_w2"],
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _MockHandle(_run(), "shared-conv")
+
+    result = asyncio.run(
+        mod.run_ponder_workflow(
+            {**opened["workflow_args"], "python": sys.executable, "max_waves": 4},
+            agent=mock_agent,
+            parallel=_mock_parallel,
+            log=lambda *parts: logs.append(" ".join(str(p) for p in parts)),
+        )
+    )
+    assert result["ok"] is True
+    assert result["status"] == "completed"
+    assert result["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
+    assert coord_saw_repair_after_local is True
+    assert any("truncated dispatch_wave tasks" in line for line in logs)
+    assert any("stripped unresolved <attach" in line for line in logs)
+    assert any("Dropped unsupported embedded_receipt" in line for line in logs)
+
+    final_st = _delphi_call(project, state_dir, {"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id})
+    cancelled_tasks = [a for a in final_st["assignments"] if a["role"] == "w_fail"]
+    assert cancelled_tasks and cancelled_tasks[0]["status"] == "cancelled"
+    assert not any("record(cancelled) warning" in line or "record(started) warning" in line for line in logs)
+
+    cmap = json.loads(Path(result["claim_map_path"]).read_text(encoding="utf-8"))
+    assert {c["claim_id"] for c in cmap["claims"]} == {"C2", "C1_w2"}

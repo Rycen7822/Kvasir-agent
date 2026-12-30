@@ -15,6 +15,7 @@ from claims import (
     record_verdict,
     register_claims,
     resolve_challenge,
+    retire_claims,
     sha256_text,
 )
 from delegation import prepare_delegations
@@ -606,3 +607,395 @@ def test_parse_verifier_report_and_api_collect_finish_verification(tmp_path, mon
 
     kvasir_proj = run_flow(tmp_path / "kvasir_proj", init_kvasir=True)
     assert kvasir_proj["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
+    cmap = json.loads(Path(kvasir_proj["claim_map_path"]).read_text(encoding="utf-8"))
+    assert cmap["deliverable_path"].endswith("final.md") and not Path(cmap["deliverable_path"]).is_absolute()
+    assert cmap["deliverable_sha256"] == cmap["draft_sha256"]
+
+
+def test_stage2_overturn_and_claim_supersession_unbrick_run(state, run):
+    rid = run["run_id"]
+    _resolve_board(state, rid)
+    w1 = prepare_delegations(state, rid, {"tasks": [{"agent": "r1", "prompt": "Prove C1"}]})["assignments"][0]
+    ingest_report(state, {"run_id": rid, "task_id": w1["task_id"], "content": "Proof of C1."})
+    register_claims(state, rid, {"claims": [
+        {"claim_id": "C1", "statement": "Original lemma.", "evidence_kind": "analytical"},
+    ]})
+
+    draft = "# Answer\nOriginal lemma C1.\n"
+    v1_task = verify_run(state, rid, {"mode": "final", "draft": draft})["assignments"][0]
+    v1_rep = ingest_report(state, {"run_id": rid, "task_id": v1_task["task_id"], "content": "False positive error on C1."})
+    v1 = record_verdict(state, rid, {
+        "verifier_mode": "final",
+        "verifier_task_id": v1_task["task_id"],
+        "verdict": "revise",
+        "repair_kind": "research",
+        "rationale": "Suspected error in C1.",
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "False alarm"}],
+    })
+    assert {c["claim_id"]: c["current_trust"] for c in v1["claims"]}["C1"] == "revoked"
+    assert not evaluate_gate(state, rid, draft=draft)["pass"]
+
+    chk_task = verify_run(state, rid, {"mode": "check_report", "draft": draft, "first_report_id": v1_rep["report_id"]})["assignments"][0]
+    with pytest.raises(ValueError, match="must match Stage-1"):
+        record_verdict(state, rid, {
+            "verifier_mode": "check_report",
+            "verifier_task_id": chk_task["task_id"],
+            "confirmation_of": v1["verdict_id"],
+            "confirmation_status": "confirmed",
+            "verdict": "pass",
+            "repair_kind": "none",
+            "rationale": "Cannot use confirmed when overriding Stage-1.",
+        })
+
+    v2 = record_verdict(state, rid, {
+        "verifier_mode": "check_report",
+        "verifier_task_id": chk_task["task_id"],
+        "confirmation_of": v1["verdict_id"],
+        "confirmation_status": "needs_correction",
+        "verdict": "pass",
+        "repair_kind": "none",
+        "rationale": "Stage-1 objection was a false positive; C1 is valid.",
+        "confirmed_claim_ids": ["C1"],
+    })
+    assert {c["claim_id"]: c["current_trust"] for c in v2["claims"]}["C1"] == "supported"
+    assert v2["needs_research_repair"] is False
+    assert evaluate_gate(state, rid, draft=draft)["pass"] is True
+    assert render_final_report(state, rid, draft)["status"] == "final"
+
+    run2 = state.create_run("Supersession and anti-laundering", "math")
+    rid2 = run2["run_id"]
+    _resolve_board(state, rid2)
+    w2 = prepare_delegations(state, rid2, {"tasks": [{"agent": "r1", "prompt": "Solve"}]})["assignments"][0]
+    ingest_report(state, {"run_id": rid2, "task_id": w2["task_id"], "content": "Initial proof."})
+    register_claims(state, rid2, {"claims": [
+        {"claim_id": "C1", "statement": "Bound holds for x >= 0.", "evidence_kind": "analytical"},
+        {"claim_id": "C_dep", "statement": "Corollary depending on C1.", "evidence_kind": "analytical", "depends_on": ["C1"]},
+    ]})
+    f1 = verify_run(state, rid2, {"mode": "final", "draft": "# D1\nC1"})["assignments"][0]
+    f1_rep = ingest_report(state, {"run_id": rid2, "task_id": f1["task_id"], "content": "Revise C1."})
+    fv1 = record_verdict(state, rid2, {
+        "verifier_mode": "final",
+        "verifier_task_id": f1["task_id"],
+        "verdict": "revise",
+        "repair_kind": "research",
+        "rationale": "Fails at x=0.",
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "Counterexample x=0."}],
+    })
+    c1_chk = verify_run(state, rid2, {"mode": "check_report", "draft": "# D1\nC1", "first_report_id": f1_rep["report_id"]})["assignments"][0]
+    record_verdict(state, rid2, {
+        "verifier_mode": "check_report",
+        "verifier_task_id": c1_chk["task_id"],
+        "confirmation_of": fv1["verdict_id"],
+        "confirmation_status": "confirmed",
+        "verdict": "revise",
+        "repair_kind": "research",
+        "rationale": "Confirmed C1 failure at x=0.",
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "Counterexample x=0."}],
+    })
+
+    w2_rep = prepare_delegations(state, rid2, {"tasks": [{"agent": "r2", "prompt": "Repair"}]})["assignments"][0]
+    ingest_report(state, {"run_id": rid2, "task_id": w2_rep["task_id"], "content": "Fixed for x > 0."})
+    register_claims(state, rid2, {"claims": [
+        {"claim_id": "C1_launder", "statement": "bound holds for x >= 0", "evidence_kind": "analytical", "supersedes": ["C1"]},
+    ]})
+    launder_by_id = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid2)["claims"]}
+    assert launder_by_id["C1_launder"]["current_trust"] == "revoked"
+    assert launder_by_id["C1"]["active"] is True
+
+    register_claims(state, rid2, {"claims": [
+        {"claim_id": "C2", "statement": "Bound holds strictly for x > 0.", "evidence_kind": "analytical", "supersedes": ["C1", "C1_launder"]},
+    ]})
+    rows = {r["assertion_id"]: r for r in state.list_rows("assertions", rid2)}
+    assert rows[f"{rid2}::C2"]["supersedes_assertion_id"] == f"{rid2}::C1"
+
+    f2 = verify_run(state, rid2, {"mode": "final", "draft": "# D2\nC2"})["assignments"][0]
+    record_verdict(state, rid2, {
+        "verifier_mode": "final",
+        "verifier_task_id": f2["task_id"],
+        "verdict": "pass",
+        "repair_kind": "none",
+        "rationale": "C2 verified.",
+        "confirmed_claim_ids": ["C2"],
+    })
+    assert not evaluate_gate(state, rid2, draft="# D2\nC2")["pass"]
+    assert any("blocked_claims:C_dep" in b for b in evaluate_gate(state, rid2, draft="# D2\nC2")["blockers"])
+
+    retire_claims(state, rid2, {"claim_ids": ["C_dep"], "reason": "Dropped corollary depending on revoked C1", "superseded_by": "C2"})
+    assert evaluate_gate(state, rid2, draft="# D2\nC2")["pass"] is True
+
+    with pytest.raises(ValueError, match="cannot cite inactive or untrusted claim"):
+        render_final_report(state, rid2, "# D2\nC2", claim_map=[{"claim_id": "C1", "location": "Sec 1"}])
+
+    fin2 = render_final_report(state, rid2, "# D2\nC2", claim_map=[{"claim_id": "C2", "location": "Sec 1"}])
+    cmap2 = json.loads(Path(fin2["claim_map_path"]).read_text(encoding="utf-8"))
+    assert [c["claim_id"] for c in cmap2["claims"]] == ["C2"]
+
+
+def test_verifier_role_explicit_tagging_and_worker_named_verifier(state, run):
+    rid = run["run_id"]
+    _resolve_board(state, rid)
+    w1 = prepare_delegations(state, rid, {"tasks": [{"agent": "r1", "prompt": "Search"}]})["assignments"][0]
+    ingest_report(state, {"run_id": rid, "task_id": w1["task_id"], "content": "Found https://arxiv.org/abs/2612.24280v1"})
+
+    v1 = verify_run(state, rid, {"mode": "final", "draft": "# Draft\nNeeds work"})["assignments"][0]
+    assert json.loads(state.get_task(v1["task_id"])["raw_json"])["verifier_mode"] == "final"
+    record_verdict(state, rid, {
+        "verifier_mode": "final",
+        "verifier_task_id": v1["task_id"],
+        "verdict": "revise",
+        "repair_kind": "research",
+        "rationale": "Needs proof check.",
+        "findings": [{"scope": "draft", "severity": "gap", "reason": "Missing proof"}],
+    })
+    assert evaluate_claim_trust(state, rid)["needs_research_repair"] is True
+
+    pv = prepare_delegations(state, rid, {"tasks": [{
+        "agent": "proof_verifier",
+        "system_prompt": "Custom proof specialist role",
+        "prompt": "Prove the lemma",
+    }]})["assignments"][0]
+    assert "# Your Role\nCustom proof specialist role" in pv["system_prompt"]
+    assert "# Already-Held Sources Manifest" in pv["prompt"]
+    pv_rep = ingest_report(state, {"run_id": rid, "task_id": pv["task_id"], "content": "Complete proof."})
+    assert evaluate_claim_trust(state, rid)["needs_research_repair"] is False
+
+    with pytest.raises(ValueError, match="verifier assignment"):
+        record_verdict(state, rid, {
+            "verifier_mode": "final",
+            "verifier_task_id": pv["task_id"],
+            "verdict": "pass",
+            "repair_kind": "none",
+            "rationale": "Non-verifier worker cannot record verdict.",
+        })
+    with pytest.raises(ValueError, match="Stage-1 verifier report"):
+        verify_run(state, rid, {"mode": "check_report", "draft": "# Draft\nOk", "first_report_id": pv_rep["report_id"]})
+
+
+def test_update_idempotency_history_claims_claim_map_variants_and_coordination_fixes(tmp_path, monkeypatch):
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from delphi.api import dispatch_call
+    from kvasir_agent.services.research_state import ResearchState
+
+    project = tmp_path / "kvasir_variants"
+    project.mkdir()
+    ResearchState(str(project)).initialize()
+    monkeypatch.setenv("DELPHI_HOME", str(project / ".kvasir" / "delphi"))
+
+    opened = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "open",
+        "goal": "Check idempotency, coordination, and claim map", "request_id": "open-v",
+    })
+    run_id = opened["run_id"]
+    planned = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "plan",
+        "run_id": run_id, "input": {"tasks": [{"description": "Q1"}]},
+    })
+    bid = planned["task_board"][0]["id"]
+    dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "plan",
+        "run_id": run_id, "input": {"tasks": [{"id": bid, "resolution": "resolved"}]},
+    })
+
+    prep = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "prepare",
+        "run_id": run_id, "request_id": "prep-cancel",
+        "input": {"tasks": [{"agent": "w_cancel", "prompt": "Will be cancelled"}, {"agent": "w_ok", "prompt": "Will run"}]},
+    })
+    t_cancel, t_ok = prep["assignments"][0], prep["assignments"][1]
+    cancelled = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "record",
+        "run_id": run_id, "task_id": t_cancel["task_id"], "status": "cancelled",
+    })
+    assert cancelled["ok"] is True and cancelled["status"] == "cancelled"
+
+    dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "record",
+        "run_id": run_id, "task_id": t_ok["task_id"], "status": "started", "host_agent_id": "h-ok",
+    })
+    Path(t_ok["file_path"]).parent.mkdir(parents=True, exist_ok=True)
+    Path(t_ok["file_path"]).write_text("Empirical observation.\n", encoding="utf-8")
+    col = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "collect",
+        "run_id": run_id, "receipt_paths": [t_ok["receipt_path"]],
+    })
+    rep_id = col["deliveries"][0]["report_id"]
+
+    dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "end-ok",
+        "input": {"op": "record_delivery", "delivery_id": t_ok["task_id"], "status": "ended"},
+    })
+    fu = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "fu-ok",
+        "input": {"op": "followup", "delivery_id": t_ok["task_id"], "task": "Follow up"},
+    })
+    assert fu["ok"] is True
+    assert "# Your Role" not in fu["instructions"]
+    assert Path(fu["role_template_path"]).read_text(encoding="utf-8") == ""
+
+    reg = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "reg-u",
+        "input": {"op": "register_claims", "claims": [
+            {"claim_id": "U1", "statement": "Inconclusive hypothesis.", "evidence_kind": "empirical"},
+            {"claim_id": "F1", "statement": "Format check passed.", "evidence_kind": "format_contract"},
+        ]},
+    })
+    assert reg["ok"] is True
+
+    ch1 = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "chal-1",
+        "input": {"op": "challenge_claim", "claim_id": "U1", "reason": "Check variance"},
+    })
+    ch2 = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "chal-1",
+        "input": {"op": "challenge_claim", "claim_id": "U1", "reason": "Check variance"},
+    })
+    assert ch2["idempotent"] is True and ch2["challenge_id"] == ch1["challenge_id"]
+    assert len(ch2["open_challenges"]) == 1
+    with pytest.raises(ValueError, match="different allocation input"):
+        dispatch_call({
+            "project": str(project), "workflow": "ponder_forge", "action": "update",
+            "run_id": run_id, "request_id": "chal-1",
+            "input": {"op": "challenge_claim", "claim_id": "U1", "reason": "Different reason"},
+        })
+    dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "res-chal-1",
+        "input": {"op": "resolve_challenge", "challenge_id": ch1["challenge_id"], "outcome": "dismiss", "rationale": "Checked"},
+    })
+
+    st = dispatch_call({"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id})
+    hist = json.loads(Path(st["history_index_path"]).read_text(encoding="utf-8"))
+    assert {c["claim_id"] for c in hist["claims"]} == {"U1", "F1"}
+
+    draft = project / "draft.md"
+    draft.write_text("# Honest Inconclusive\nNoise dominates.\n", encoding="utf-8")
+    v1_prep = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "verify",
+        "run_id": run_id, "request_id": "ver-inc",
+        "input": {"mode": "final", "draft_path": str(draft)},
+    })
+    v1_item = v1_prep["assignments"][0]
+    Path(v1_item["file_path"]).write_text("- Verdict: inconclusive\n- Repair Kind: none\n", encoding="utf-8")
+    v1_col = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "collect",
+        "run_id": run_id, "receipt_paths": [v1_item["receipt_path"]],
+    })
+    v1_rec = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "rec-inc",
+        "input": {
+            "op": "record_verdict", "verifier_mode": "final", "verifier_task_id": v1_item["task_id"],
+            "verdict": "inconclusive", "repair_kind": "none", "rationale": "Honest inconclusive.",
+        },
+    })
+    v1_rec_retry = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "rec-inc",
+        "input": {
+            "op": "record_verdict", "verifier_mode": "final", "verifier_task_id": v1_item["task_id"],
+            "verdict": "inconclusive", "repair_kind": "none", "rationale": "Honest inconclusive.",
+        },
+    })
+    assert v1_rec_retry["idempotent"] is True and v1_rec_retry["verdict_id"] == v1_rec["verdict_id"]
+
+    chk_prep = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "verify",
+        "run_id": run_id, "request_id": "chk-inc",
+        "input": {"mode": "check_report", "draft_path": str(draft), "first_report_id": v1_col["deliveries"][0]["report_id"]},
+    })
+    chk_item = chk_prep["assignments"][0]
+    nested_dest = tmp_path / "separate_recovery_dir" / "nested" / "result.md"
+    from delphi.coordination import Handoffs
+    receipt_data = json.loads(Path(chk_item["receipt_path"]).read_text(encoding="utf-8"))
+    receipt_data["file_path"] = str(nested_dest)
+    Path(chk_item["receipt_path"]).write_text(json.dumps(receipt_data), encoding="utf-8")
+    Handoffs({"workflow": "ponder_forge", "run_id": run_id}).save(chk_item["task_id"], {"file_path": str(nested_dest)})
+    dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "chk-start",
+        "input": {"op": "record_delivery", "delivery_id": chk_item["task_id"], "status": "started", "host_agent_id": "h-chk"},
+    })
+    dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "chk-end",
+        "input": {"op": "record_delivery", "delivery_id": chk_item["task_id"], "status": "ended"},
+    })
+    reply_src = tmp_path / "chk-reply.md"
+    reply_src.write_text("- Confirmation Status: confirmed\n- Verdict: inconclusive\n- Repair Kind: none\n", encoding="utf-8")
+    recov = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "chk-recover",
+        "input": {"op": "recover_delivery", "delivery_id": chk_item["task_id"], "reply_path": str(reply_src)},
+    })
+    assert recov["ok"] is True and nested_dest.is_file()
+    chk_fu = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "update",
+        "run_id": run_id, "request_id": "chk-fu",
+        "input": {"op": "followup", "delivery_id": chk_item["task_id"], "task": "Double check"},
+    })
+    assert chk_fu["agent"].startswith("report_checker_")
+
+    fin = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "finish",
+        "run_id": run_id, "file_path": str(draft),
+        "input": {"claim_map": [{"claim_id": "R_unreg", "location": "Sec 2", "report_id": rep_id}]},
+    })
+    assert fin["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
+
+    open_zero = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "open",
+        "goal": "Zero claims run", "request_id": "open-zero",
+    })
+    fin_zero = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "finish",
+        "run_id": open_zero["run_id"], "file_path": str(draft),
+    })
+    assert fin_zero["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
+
+    monkeypatch.setenv("DELPHI_HOME", str(tmp_path / "external_delphi"))
+    open_ext = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "open",
+        "goal": "External state dir", "request_id": "open-ext",
+    })
+    fin_ext = dispatch_call({
+        "project": str(project), "workflow": "ponder_forge", "action": "finish",
+        "run_id": open_ext["run_id"], "file_path": str(draft),
+    })
+    assert fin_ext["claim_map_verification"] == {"checked": False, "reason": "claim_map_outside_project"}
+
+
+def test_sqlite_wal_atomicity_and_cli_error_contract(state, run, tmp_path, monkeypatch, capsys):
+    import sqlite3
+    import cli
+
+    with state.connect() as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert str(mode).lower() == "wal"
+
+    rid = run["run_id"]
+    with state.connect() as conn:
+        conn.execute("CREATE TRIGGER fail_second_edge BEFORE INSERT ON graph_edges BEGIN SELECT RAISE(ABORT, 'edge fail'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="edge fail"):
+        register_claims(state, rid, {"claims": [
+            {"claim_id": "A1", "statement": "Base"},
+            {"claim_id": "A2", "statement": "Derived", "depends_on": ["A1"]},
+        ]})
+    assert state.list_rows("assertions", rid) == []
+    with state.connect() as conn:
+        conn.execute("DROP TRIGGER fail_second_edge")
+
+    corrupt_home = tmp_path / "corrupt_home"
+    db_file = corrupt_home / "ponder_forge" / "state.sqlite3"
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    db_file.write_text("not a sqlite database", encoding="utf-8")
+    monkeypatch.setenv("DELPHI_HOME", str(corrupt_home))
+    code = cli.main(["status", "--run-id", "run_1"])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 1 and out["success"] is False and out["error"]

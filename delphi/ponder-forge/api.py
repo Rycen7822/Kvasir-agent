@@ -1,13 +1,15 @@
 """Ponder's full high/max workflow through native assignments and durable files."""
 from __future__ import annotations
 
+from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
 import uuid
 
 from delphi.api import check_fields, next_call, templates, text, worker_delivery, write_json
-from .claims import UPDATE_OPS, _is_verifier_role, dispatch_update, evaluate_claim_trust, parse_verifier_report
+from .claims import UPDATE_OPS, _task_verifier_mode, dispatch_update, evaluate_claim_trust, parse_verifier_report
 from .delegation import prepare_delegations, record_dispatch, report_content
 from .planner import plan_run
 from .profiles import select_profile
@@ -90,6 +92,7 @@ def _contracts(run_id: str) -> dict:
         "local_verify": {"mode": "local", "conflict": "Specific conflict", "report_ids": []},
         "check_report": {"mode": "check_report", "draft_path": "/absolute/project/draft.md", "first_report_id": "report_id"},
         "register_claims": {"op": "register_claims", "claims": [{"claim_id": "C1", "statement": "Claim text", "evidence_kind": "analytical", "depends_on": [], "evidence_origins": []}]},
+        "retire_claims": {"op": "retire_claims", "claim_ids": ["C1"], "reason": "Superseded or retracted"},
         "record_verdict": {"op": "record_verdict", "verifier_mode": "final", "verdict": "pass", "repair_kind": "none", "rationale": "Summary", "findings": [], "confirmed_claim_ids": []},
         "challenge_claim": {"op": "challenge_claim", "claim_id": "C1", "reason": "Concrete counterexample or contradiction"},
         "partial_finish": {"reason": "Observed interruption or budget exhaustion"},
@@ -137,7 +140,7 @@ def _assignments(args: dict, result: dict) -> dict:
 def _status(args: dict) -> dict:
     run = _run(args["run_id"])
     store, limit = _store(), args.get("limit", 20)
-    with sqlite3.connect(store.db_path.as_uri() + "?mode=ro", uri=True) as conn:
+    with closing(sqlite3.connect(store.db_path.as_uri() + "?mode=ro", uri=True, timeout=30.0)) as conn:
         conn.row_factory = sqlite3.Row
         board = [dict(x) for x in conn.execute("select node_id, status, input_json from workflow_nodes "
                                              "where run_id=? and node_type='research_task'", (args["run_id"],))]
@@ -170,11 +173,15 @@ def _status(args: dict) -> dict:
     }
     history = store.run_dir(args["run_id"]) / "history-index.json"
     write_json(history, {"task_board": questions, "assignments": tasks, "reports": reports,
+                         "claims": trust["claims"],
                          "claim_counts": trust["claim_counts"], "open_challenges": trust["open_challenges"],
                          "needs_research_repair": trust["needs_research_repair"], "echo_summary": echo_summary})
     visible_tasks = [x for x in tasks if not args.get("task_id") or x["task_id"] == args["task_id"]]
     counts = {status: sum(x["status"] == status for x in tasks) for status in {x["status"] for x in tasks}}
-    return {"run_id": args["run_id"], "status": run["status"], "effort": team_effort(run), "task_counts": counts,
+    batch_limit = json.loads(run.get("budget_json") or "{}").get("delegate_batch_size", 20)
+    return {"run_id": args["run_id"], "status": run["status"], "effort": team_effort(run),
+            "delegate_batch_size": batch_limit if isinstance(batch_limit, int) and not isinstance(batch_limit, bool) else 20,
+            "task_counts": counts,
             "task_board": [{**x, "description": x["description"][:200], "notes": x.get("notes", "")[:200],
                             "owners": [name[:160] for name in x.get("owners", [])[:limit]]} for x in questions[:limit]],
             "assignments": [{**x, "role": x["role"][:160], "host_agent_id": (x["host_agent_id"] or "")[:1024] or None}
@@ -190,6 +197,7 @@ def _status(args: dict) -> dict:
                      "repair_kind": trust["latest_final_verdict"]["repair_kind"]}
                     if trust["latest_final_verdict"] else None
                 ),
+                "latest_confirmation": trust["latest_confirmation"],
             },
             "echo_summary": echo_summary,
             "has_more": max(len(questions), len(visible_tasks), len(reports)) > limit,
@@ -203,8 +211,50 @@ def _verify_claim_map(project: str, claim_map_path: str | None) -> dict:
         return {"checked": False, "reason": "kvasir_not_initialized"}
     if not claim_map_path:
         return {"checked": False, "reason": "claim_map_missing"}
+    resolved_map = Path(claim_map_path).resolve()
+    try:
+        resolved_map.relative_to(project_root)
+    except ValueError:
+        return {"checked": False, "reason": "claim_map_outside_project"}
     from kvasir_agent.services.evidence import EvidenceService
-    return EvidenceService(str(project_root)).verify_claim_map_file(claim_map_path)
+    svc = EvidenceService(str(project_root))
+    result = svc.verify_claim_map_file(str(resolved_map))
+    if not result.get("ok") and result.get("issues") == ["invalid_claim_map"]:
+        try:
+            doc = json.loads(resolved_map.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return result
+        if isinstance(doc, dict) and doc.get("claims") == []:
+            issues: list[str] = []
+            rel, expected = doc.get("deliverable_path"), doc.get("deliverable_sha256")
+            if rel is not None or expected is not None:
+                if not isinstance(rel, str) or not isinstance(expected, str) or len(expected) != 64:
+                    issues.append("deliverable_receipt_invalid")
+                else:
+                    target = (project_root / rel).resolve()
+                    try:
+                        target.relative_to(project_root)
+                    except ValueError:
+                        issues.append("deliverable_missing")
+                    else:
+                        if not target.is_file():
+                            issues.append("deliverable_missing")
+                        elif hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                            issues.append("deliverable_hash_mismatch")
+            from kvasir_agent.services.evidence import EvidenceError
+            for idx, item in enumerate(doc.get("embedded_receipts") or []):
+                if not isinstance(item, dict):
+                    issues.append(f"embedded_receipts[{idx}]:bare_passed_label_without_evidence")
+                elif isinstance(item.get("run_id"), str) and item["run_id"].strip():
+                    rid = item["run_id"].strip()
+                    try:
+                        issues.extend(f"embedded_receipts[{idx}]:{rid}:{x}" for x in svc._verify_run_receipt(svc.state.read_run(rid)))
+                    except EvidenceError as exc:
+                        issues.append(f"embedded_receipts[{idx}]:{rid}:{exc.kind}")
+                elif not item.get("verdict_id") and not item.get("sha256"):
+                    issues.append(f"embedded_receipts[{idx}]:bare_passed_label_without_evidence")
+            return {"checked": True, "ok": not issues, "issues": sorted(set(issues))}
+    return result
 
 
 def _collect(args: dict, payload: dict) -> dict:
@@ -233,10 +283,8 @@ def _collect(args: dict, payload: dict) -> dict:
     path.write_text(content, encoding="utf-8")
     out = {"ok": True, **result, "file_path": str(path), "next_call": next_call(args, "status")}
     task = store.get_task(args["task_id"])
-    role = task["role"] if task else ""
-    if _is_verifier_role(role):
-        lower = role.lower()
-        vmode = "check_report" if "report_checker" in lower else "local" if "local_verifier" in lower else "final"
+    vmode = _task_verifier_mode(task)
+    if vmode is not None:
         out["parsed_verdict_suggestion"] = parse_verifier_report(content, mode=vmode)
     return out
 
@@ -283,7 +331,12 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
     if action == "collect":
         return _collect(args, payload)
     if action == "update":
-        result = dispatch_update(store, args["run_id"], payload)
+        effective_payload = dict(payload)
+        if effective_payload.get("op") == "challenge_claim" and "challenge_id" not in effective_payload and identities.get("challenge_id"):
+            effective_payload["challenge_id"] = identities["challenge_id"]
+        elif effective_payload.get("op") == "record_verdict" and "verdict_id" not in effective_payload and identities.get("verdict_id"):
+            effective_payload["verdict_id"] = identities["verdict_id"]
+        result = dispatch_update(store, args["run_id"], effective_payload)
         claims_path = store.run_dir(args["run_id"]) / "claims.json"
         write_json(claims_path, result.get("claims", []))
         return {**{k: v for k, v in result.items() if k != "claims"}, "claims_path": str(claims_path)}
@@ -302,6 +355,7 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
             claim_map=payload.get("claim_map"),
             editorial_gaps=payload.get("editorial_gaps"),
             embedded_receipts=payload.get("embedded_receipts"),
+            project=args["project"],
         )
         claim_map_path = result.get("claim_map_path") or (result.get("artifact_paths") or {}).get("claim-map.json")
         return {

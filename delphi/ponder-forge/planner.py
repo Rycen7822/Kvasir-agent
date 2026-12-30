@@ -84,16 +84,18 @@ def plan_run(store: PonderForgeStore, run_id: str, payload: dict | None = None) 
             by_description[description] = row
             if not any(x is row for x in changes):
                 changes.append(row)
-        for change in changes:
-            data = {key: change[key] for key in ("description", "owners", "notes")}
-            if change["id"]:
-                store.update_workflow_node(run_id, change["id"], change["resolution"], data)
-            else:
-                store.create_workflow_node(run_id=run_id, profile=run["profile"],
-                    node_type="research_task", role="subquestion", input_data=data,
-                    status=change["resolution"])
         if changes:
-            store.update_run_status(run_id, "researching")
+            with store.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for change in changes:
+                    data = {key: change[key] for key in ("description", "owners", "notes")}
+                    if change["id"]:
+                        store.update_workflow_node(run_id, change["id"], change["resolution"], data, conn=conn)
+                    else:
+                        store.create_workflow_node(run_id=run_id, profile=run["profile"],
+                            node_type="research_task", role="subquestion", input_data=data,
+                            status=change["resolution"], conn=conn)
+                store.update_run_status(run_id, "researching", conn=conn)
     result = {"run_id": run_id, "profile": run["profile"], "team_effort": team_effort(run),
               "task_board": task_board(store, run_id),
               "tasks": [{key: row[key] for key in ("task_id", "role", "status")}

@@ -25,10 +25,12 @@ CHALLENGE_OUTCOMES = frozenset({"dismiss", "sustain"})
 FORBIDDEN_CALLER_TRUST_FIELDS = frozenset({
     "current_trust", "satisfaction", "derived_status", "blocked_by", "laundered_from",
     "distinct_origin_count", "supporter_report_count", "single_origin_echo_risk",
+    "superseded_by", "retired", "active",
 })
 _NON_CORE_WS = re.compile(r"\s+")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
-_VERIFIER_ROLES = ("final_verifier", "local_verifier", "report_checker", "verifier")
+_VERIFIER_MODES = frozenset({"final", "local", "check_report"})
+_VERIFIER_ROLES = ("final_verifier", "local_verifier", "report_checker")
 _FIELD_CONFIRMATION_RE = re.compile(
     r"^\s*(?:[-*+]|\d+\.)?\s*(?:\*\*|__)?confirmation[\s_-]*status(?:\*\*|__)?\s*[:：]\s*(.+?)\s*$",
     re.IGNORECASE | re.MULTILINE,
@@ -325,9 +327,10 @@ def partition_report_origins(
 
 def held_sources_manifest(store, run_id: str, *, max_items: int = 30) -> list[dict[str, Any]]:
     """Build a bounded canonical source-holding manifest from collected non-verifier reports and claims."""
+    tasks_by_id = {row["task_id"]: row for row in store.list_rows("agent_tasks", run_id)}
     by_origin: dict[str, dict[str, Any]] = {}
     for row in store.list_rows("reports", run_id):
-        if _is_verifier_role(row.get("role")):
+        if _is_verifier_report(row, tasks_by_id):
             continue
         rid = row["report_id"]
         for origin in report_origins(row):
@@ -355,11 +358,13 @@ def compute_echo_metrics(
     run_id: str,
     claims: dict[str, dict[str, Any]] | None = None,
     reports: list[dict[str, Any]] | None = None,
+    tasks_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute P2 source-echo ratio, duplicate/unique origins, and per-claim single-origin echo risk."""
     claims = claims if claims is not None else _load_claims_raw(store, run_id)
     reports = reports if reports is not None else store.list_rows("reports", run_id)
-    research_reports = [row for row in reports if not _is_verifier_role(row.get("role"))]
+    tasks_by_id = tasks_by_id if tasks_by_id is not None else {row["task_id"]: row for row in store.list_rows("agent_tasks", run_id)}
+    research_reports = [row for row in reports if not _is_verifier_report(row, tasks_by_id)]
     report_origin_map, total_mentions, duplicate_origins, unique_origins = partition_report_origins(research_reports)
     unique_count = len(duplicate_origins) + len(unique_origins)
     source_echo_ratio = round(1.0 - (unique_count / total_mentions), 4) if total_mentions > 0 else 0.0
@@ -425,6 +430,33 @@ def _is_verifier_role(role: str | None) -> bool:
     return any(token in lower for token in _VERIFIER_ROLES)
 
 
+def _task_verifier_mode(task: dict[str, Any] | None) -> str | None:
+    if not task:
+        return None
+    raw = json.loads(task.get("raw_json") or "{}")
+    mode = raw.get("verifier_mode")
+    if mode in _VERIFIER_MODES:
+        return mode
+    lower = (task.get("role") or "").lower()
+    if "report_checker" in lower:
+        return "check_report"
+    if "local_verifier" in lower:
+        return "local"
+    if "final_verifier" in lower:
+        return "final"
+    return None
+
+
+def _is_verifier_report(report: dict[str, Any], tasks_by_id: dict[str, dict[str, Any]] | None = None) -> bool:
+    raw = json.loads(report.get("raw_json") or "{}")
+    if raw.get("verifier_mode") in _VERIFIER_MODES:
+        return True
+    task_id = report.get("task_id")
+    if tasks_by_id is not None and task_id in tasks_by_id:
+        return _task_verifier_mode(tasks_by_id[task_id]) is not None
+    return _is_verifier_role(report.get("role"))
+
+
 def _require_id(value: Any, label: str) -> str:
     if not isinstance(value, str) or not _SAFE_ID.fullmatch(value.strip()):
         raise ValueError(f"{label} must be a valid identifier (1..128 chars)")
@@ -457,12 +489,19 @@ def _check_no_cycles(edges: dict[str, list[str]]) -> None:
 
 def _load_claims_raw(store, run_id: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
+    prefix = f"{run_id}::"
     for row in store.list_rows("assertions", run_id):
         raw = json.loads(row.get("raw_json") or "{}")
         cid = raw.get("claim_id") or row["assertion_id"]
         evidence_kind = raw.get("evidence_kind") or row.get("assertion_type") or "analytical"
         scope = raw.get("scope", "")
         assumptions = raw.get("assumptions") if isinstance(raw.get("assumptions"), list) else []
+        supersedes = list(raw.get("supersedes") or [])
+        sup_aid = row.get("supersedes_assertion_id")
+        if isinstance(sup_aid, str) and sup_aid:
+            sup_cid = sup_aid[len(prefix):] if sup_aid.startswith(prefix) else sup_aid
+            if sup_cid not in supersedes:
+                supersedes.insert(0, sup_cid)
         out[cid] = {
             "claim_id": cid,
             "statement": row["text"],
@@ -474,6 +513,7 @@ def _load_claims_raw(store, run_id: str) -> dict[str, dict[str, Any]]:
             "evidence_origins": list(raw.get("evidence_origins") or []),
             "board_task_id": raw.get("board_task_id"),
             "depends_on": list(raw.get("depends_on") or []),
+            "supersedes": supersedes,
             "support_body_hash": raw.get("support_body_hash") or support_body_hash(
                 row["text"], evidence_kind, scope, assumptions
             ),
@@ -532,6 +572,14 @@ def register_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, An
         deps = list(dict.fromkeys(d.strip() for d in deps_raw))
         if cid in deps:
             raise ValueError(f"claim cannot depend on itself: {cid}")
+        sup_raw = item.get("supersedes", [])
+        if isinstance(sup_raw, str):
+            sup_raw = [sup_raw]
+        if not isinstance(sup_raw, list) or any(not isinstance(s, str) or not s.strip() for s in sup_raw):
+            raise ValueError("supersedes must be a claim_id string or list of claim_id strings")
+        supersedes = list(dict.fromkeys(s.strip() for s in sup_raw))
+        if cid in supersedes:
+            raise ValueError(f"claim cannot supersede itself: {cid}")
         body_hash = support_body_hash(statement, evidence_kind, scope, assumptions)
         record = {
             "claim_id": cid,
@@ -544,56 +592,165 @@ def register_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, An
             "evidence_origins": evidence_origins,
             "board_task_id": board_task_id,
             "depends_on": deps,
+            "supersedes": supersedes,
             "support_body_hash": body_hash,
         }
         if cid in existing:
             prior = existing[cid]
-            if prior["support_body_hash"] != body_hash or prior["depends_on"] != deps:
+            if prior["support_body_hash"] != body_hash or prior["depends_on"] != deps or prior.get("supersedes", []) != supersedes:
                 raise ValueError(f"changed mathematical core or dependencies require a new claim_id: {cid}")
             continue
         staged.append(record)
 
     all_ids = set(existing) | {item["claim_id"] for item in staged}
     adj: dict[str, list[str]] = {cid: list(row["depends_on"]) for cid, row in existing.items()}
+    sup_adj: dict[str, list[str]] = {cid: list(row.get("supersedes") or []) for cid, row in existing.items()}
     for item in staged:
         unknown = [dep for dep in item["depends_on"] if dep not in all_ids]
         if unknown:
             raise ValueError(f"claim {item['claim_id']} references unknown depends_on: {', '.join(unknown)}")
+        unknown_sup = [sup for sup in item["supersedes"] if sup not in all_ids]
+        if unknown_sup:
+            raise ValueError(f"claim {item['claim_id']} references unknown supersedes: {', '.join(unknown_sup)}")
         adj[item["claim_id"]] = list(item["depends_on"])
+        sup_adj[item["claim_id"]] = list(item["supersedes"])
     _check_no_cycles(adj)
+    _check_no_cycles(sup_adj)
 
-    for item in staged:
-        store.create_assertion(
-            run_id=run_id,
-            report_id=item["report_id"],
-            profile=run["profile"],
-            assertion_type=item["evidence_kind"],
-            text=item["statement"],
-            raw={
-                "claim_id": item["claim_id"],
-                "evidence_kind": item["evidence_kind"],
-                "scope": item["scope"],
-                "assumptions": item["assumptions"],
-                "supporting_report_ids": item["supporting_report_ids"],
-                "evidence_origins": item["evidence_origins"],
-                "board_task_id": item["board_task_id"],
-                "depends_on": item["depends_on"],
-                "support_body_hash": item["support_body_hash"],
-            },
-            assertion_id=f"{run_id}::{item['claim_id']}",
-        )
-        for dep in item["depends_on"]:
-            store.create_edge(
-                run_id=run_id,
-                src_type="assertion",
-                src_id=f"{run_id}::{item['claim_id']}",
-                dst_type="assertion",
-                dst_id=f"{run_id}::{dep}",
-                edge_type="depends_on",
-                raw={"relation": "depends_on", "src_claim_id": item["claim_id"], "dst_claim_id": dep},
-            )
+    if staged:
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for item in staged:
+                store.create_assertion(
+                    run_id=run_id,
+                    report_id=item["report_id"],
+                    profile=run["profile"],
+                    assertion_type=item["evidence_kind"],
+                    text=item["statement"],
+                    raw={
+                        "claim_id": item["claim_id"],
+                        "evidence_kind": item["evidence_kind"],
+                        "scope": item["scope"],
+                        "assumptions": item["assumptions"],
+                        "supporting_report_ids": item["supporting_report_ids"],
+                        "evidence_origins": item["evidence_origins"],
+                        "board_task_id": item["board_task_id"],
+                        "depends_on": item["depends_on"],
+                        "supersedes": item["supersedes"],
+                        "support_body_hash": item["support_body_hash"],
+                    },
+                    assertion_id=f"{run_id}::{item['claim_id']}",
+                    supersedes_assertion_id=(f"{run_id}::{item['supersedes'][0]}" if item["supersedes"] else None),
+                    conn=conn,
+                )
+                for dep in item["depends_on"]:
+                    store.create_edge(
+                        run_id=run_id,
+                        src_type="assertion",
+                        src_id=f"{run_id}::{item['claim_id']}",
+                        dst_type="assertion",
+                        dst_id=f"{run_id}::{dep}",
+                        edge_type="depends_on",
+                        raw={"relation": "depends_on", "src_claim_id": item["claim_id"], "dst_claim_id": dep},
+                        conn=conn,
+                    )
+                for sup in item["supersedes"]:
+                    store.create_edge(
+                        run_id=run_id,
+                        src_type="assertion",
+                        src_id=f"{run_id}::{item['claim_id']}",
+                        dst_type="assertion",
+                        dst_id=f"{run_id}::{sup}",
+                        edge_type="supersedes",
+                        raw={"relation": "supersedes", "src_claim_id": item["claim_id"], "dst_claim_id": sup},
+                        conn=conn,
+                    )
     trust = evaluate_claim_trust(store, run_id)
     return {"run_id": run_id, "op": "register_claims", "registered": [item["claim_id"] for item in staged], **trust}
+
+
+def retire_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    run = require_active_run(store, run_id)
+    raw_ids = payload.get("claim_ids")
+    if raw_ids is None and payload.get("claim_id") is not None:
+        raw_ids = [payload["claim_id"]]
+    if not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= 100:
+        raise ValueError("retire_claims requires 1 to 100 claim_ids")
+    claim_ids = list(dict.fromkeys(_require_id(cid, "claim_id") for cid in raw_ids))
+    reason = _require_text(payload.get("reason"), "reason")
+    superseded_by = payload.get("superseded_by")
+    if superseded_by is not None:
+        superseded_by = _require_id(superseded_by, "superseded_by")
+        if superseded_by in claim_ids:
+            raise ValueError("superseded_by cannot be one of the retired claim_ids")
+
+    claims = _load_claims_raw(store, run_id)
+    missing = [cid for cid in claim_ids if cid not in claims]
+    if missing:
+        raise ValueError(f"unknown claim_id for run: {', '.join(missing)}")
+    if superseded_by is not None and superseded_by not in claims:
+        raise ValueError(f"unknown superseded_by claim_id for run: {superseded_by}")
+
+    prior_trust = evaluate_claim_trust(store, run_id)
+    open_challenged = {c["claim_id"] for c in prior_trust["open_challenges"]}
+    blocked_open = [cid for cid in claim_ids if cid in open_challenged]
+    if blocked_open:
+        raise ValueError(f"cannot retire claim with open challenge; resolve challenge first: {', '.join(blocked_open)}")
+
+    by_id = {c["claim_id"]: c for c in prior_trust["claims"]}
+    if superseded_by is not None:
+        rep_claim = by_id[superseded_by]
+        if rep_claim["current_trust"] in {"revoked", "suspended", "stale_dependency"}:
+            raise ValueError(f"superseded_by claim '{superseded_by}' is {rep_claim['current_trust']} and cannot supersede")
+
+    verdicts = store.list_rows("verification_verdicts", run_id)
+    already_retired = {
+        row["target_id"]: row
+        for row in verdicts
+        if row["target_type"] == "claim_retirement"
+    }
+    to_insert: list[str] = []
+    for cid in claim_ids:
+        existing_ret = already_retired.get(cid)
+        if existing_ret is not None:
+            raw_ret = json.loads(existing_ret.get("raw_json") or "{}")
+            if existing_ret["rationale"] != reason or raw_ret.get("superseded_by") != superseded_by:
+                raise ValueError(f"claim already retired with different parameters: {cid}")
+            continue
+        to_insert.append(cid)
+
+    if to_insert:
+        with store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for cid in to_insert:
+                store.create_verdict(
+                    run_id=run_id,
+                    profile=run["profile"],
+                    target_type="claim_retirement",
+                    target_id=cid,
+                    reviewer_role="coordinator",
+                    reviewer_task_id=None,
+                    verifier_mode="claim_retirement",
+                    independent_from_task_id=None,
+                    verdict="retired",
+                    rationale=reason,
+                    raw={"claim_id": cid, "superseded_by": superseded_by},
+                    conn=conn,
+                )
+        for cid in to_insert:
+            try:
+                store._append_jsonl(run_id, {"event_type": "claim_retired", "run_id": run_id, "claim_id": cid, "superseded_by": superseded_by, "reason": reason})
+            except OSError:
+                pass
+    trust = evaluate_claim_trust(store, run_id)
+    return {
+        "run_id": run_id,
+        "op": "retire_claims",
+        "retired": claim_ids,
+        **({"superseded_by": superseded_by} if superseded_by else {}),
+        **({"idempotent": True} if not to_insert else {}),
+        **trust,
+    }
 
 
 def _find_challenge_row(verdicts: list[dict[str, Any]], target_type: str, challenge_id: str) -> dict[str, Any] | None:
@@ -712,6 +869,29 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
         raise ValueError(f"repair_kind must be one of {', '.join(sorted(REPAIR_KINDS))}")
     rationale = _require_text(payload.get("rationale", payload.get("summary", "")), "rationale")
 
+    verdict_id = payload.get("verdict_id")
+    if verdict_id is not None:
+        verdict_id = _require_id(verdict_id, "verdict_id")
+        existing_verdict = next(
+            (row for row in store.list_rows("verification_verdicts", run_id) if row["verdict_id"] == verdict_id),
+            None,
+        )
+        if existing_verdict is not None:
+            existing_raw = json.loads(existing_verdict.get("raw_json") or "{}")
+            if (
+                existing_verdict["verifier_mode"] != verifier_mode
+                or existing_verdict["verdict"] != verdict
+                or existing_raw.get("repair_kind") != repair_kind
+                or existing_verdict["rationale"] != rationale
+            ):
+                raise ValueError("verdict_id already belongs to a different verdict")
+            trust = evaluate_claim_trust(store, run_id)
+            return {
+                "run_id": run_id, "op": "record_verdict", "verdict_id": verdict_id,
+                "verifier_mode": verifier_mode, "verdict": verdict, "repair_kind": repair_kind,
+                "idempotent": True, **trust,
+            }
+
     verifier_task_id = payload.get("verifier_task_id")
     reviewer_role = verifier_mode + "_verifier"
     draft_sha256 = payload.get("draft_sha256")
@@ -719,7 +899,7 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
         task = store.get_task(verifier_task_id)
         if not task or task["run_id"] != run_id:
             raise ValueError("verifier_task_id does not belong to this run")
-        if not _is_verifier_role(task["role"]):
+        if _task_verifier_mode(task) is None:
             raise ValueError("verifier_task_id must refer to a verifier assignment")
         reviewer_role = task["role"]
         task_raw = json.loads(task.get("raw_json") or "{}")
@@ -800,10 +980,19 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
             raise ValueError("Stage-2 check_report must use a distinct independent verifier_task_id")
         if confirmation_status not in {"confirmed", "needs_correction"}:
             raise ValueError("check_report requires confirmation_status=confirmed or needs_correction")
-        if confirmation_status == "confirmed" and blocking_findings:
-            raise ValueError("confirmation_status=confirmed cannot carry blocking findings")
+        prior_raw = json.loads(prior.get("raw_json") or "{}")
+        prior_verdict = prior["verdict"]
+        prior_repair_kind = prior_raw.get("repair_kind")
+        if confirmation_status == "confirmed":
+            if verdict != prior_verdict or repair_kind != prior_repair_kind:
+                raise ValueError(
+                    f"confirmation_status=confirmed must match Stage-1 verdict/repair_kind "
+                    f"({prior_verdict}/{prior_repair_kind}); use confirmation_status=needs_correction to override"
+                )
+            if prior_verdict == "pass" and blocking_findings:
+                raise ValueError("confirmation_status=confirmed for a passing Stage-1 verdict cannot carry blocking findings")
         if not draft_sha256:
-            draft_sha256 = json.loads(prior.get("raw_json") or "{}").get("draft_sha256")
+            draft_sha256 = prior_raw.get("draft_sha256")
 
     target_report_ids = payload.get("target_report_ids", [])
     if not isinstance(target_report_ids, list):
@@ -812,6 +1001,7 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
     if any(not isinstance(rid, str) or rid not in all_reports for rid in target_report_ids):
         raise ValueError("target_report_ids must belong to this run")
 
+    tasks_by_id = {row["task_id"]: row for row in store.list_rows("agent_tasks", run_id)}
     verdict_row = store.create_verdict(
         run_id=run_id,
         profile=run["profile"],
@@ -824,6 +1014,7 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
         verdict=verdict,
         rationale=rationale,
         required_actions=[f["reason"] for f in blocking_findings],
+        verdict_id=verdict_id,
         raw={
             "repair_kind": repair_kind,
             "draft_sha256": draft_sha256,
@@ -835,7 +1026,7 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
             "evidence_outcome": payload.get("evidence_outcome"),
             "report_count_at_verdict": len([
                 row for row in store.list_rows("reports", run_id)
-                if not _is_verifier_role(row.get("role"))
+                if not _is_verifier_report(row, tasks_by_id)
             ]),
         },
     )
@@ -849,12 +1040,17 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
     claims = _load_claims_raw(store, run_id)
     verdicts = store.list_rows("verification_verdicts", run_id)
     reports = store.list_rows("reports", run_id)
+    tasks_by_id = {row["task_id"]: row for row in store.list_rows("agent_tasks", run_id)}
 
-    # 1. Track challenges & resolutions.
     challenges: dict[str, dict[str, Any]] = {}
     resolutions: dict[str, dict[str, Any]] = {}
+    retirements: dict[str, dict[str, Any]] = {}
+    final_verdicts: list[dict[str, Any]] = []
+    confirmations: dict[str, dict[str, Any]] = {}
+    parsed_verdicts: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for row in verdicts:
         raw = json.loads(row.get("raw_json") or "{}")
+        parsed_verdicts.append((row, raw))
         cid = raw.get("challenge_id")
         if row["target_type"] == "challenge" and cid:
             challenges[cid] = {
@@ -870,6 +1066,31 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
                 "outcome": row["verdict"],
                 "rationale": row["rationale"],
                 "support_body_hash": raw.get("support_body_hash"),
+            }
+        elif row["target_type"] == "claim_retirement":
+            retirements[row["target_id"]] = {
+                "claim_id": row["target_id"],
+                "reason": row["rationale"],
+                "superseded_by": raw.get("superseded_by"),
+            }
+        mode = row.get("verifier_mode")
+        if mode == "final":
+            final_verdicts.append({
+                "verdict_id": row["verdict_id"],
+                "verdict": row["verdict"],
+                "repair_kind": raw.get("repair_kind"),
+                "draft_sha256": raw.get("draft_sha256"),
+                "findings": raw.get("findings") or [],
+                "report_count_at_verdict": raw.get("report_count_at_verdict", 0),
+                "created_at": row["created_at"],
+            })
+        elif mode == "check_report" and raw.get("confirmation_of"):
+            confirmations[raw["confirmation_of"]] = {
+                "verdict_id": row["verdict_id"],
+                "verdict": row["verdict"],
+                "confirmation_status": raw.get("confirmation_status"),
+                "repair_kind": raw.get("repair_kind"),
+                "draft_sha256": raw.get("draft_sha256"),
             }
 
     open_challenges = [c for cid, c in challenges.items() if cid not in resolutions]
@@ -890,48 +1111,39 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
             if res.get("support_body_hash"):
                 revoked_hashes.setdefault(res["support_body_hash"], res["claim_id"])
 
-    # 2. Scan reviewer verdicts for confirmations and scope-separated findings.
-    final_verdicts: list[dict[str, Any]] = []
-    confirmations: dict[str, dict[str, Any]] = {}
-    for row in verdicts:
-        raw = json.loads(row.get("raw_json") or "{}")
+    overturned_final_ids = {
+        fv_id for fv_id, conf in confirmations.items()
+        if conf.get("confirmation_status") == "needs_correction"
+    }
+    active_conf_ids = {conf["verdict_id"] for conf in confirmations.values()}
+    for row, raw in parsed_verdicts:
         mode = row.get("verifier_mode")
-        if mode in {"final", "local", "check_report"}:
-            for cid in raw.get("confirmed_claim_ids") or []:
-                confirmed_by.setdefault(cid, []).append(row["verdict_id"])
-            for finding in raw.get("findings") or []:
-                scope = finding.get("scope")
-                target_id = finding.get("target_claim_id")
-                if scope == "record" and finding.get("severity") in {"error", "gap"} and target_id:
-                    revoked_claim_ids.add(target_id)
-                    body_hash = finding.get("support_body_hash") or (
-                        claims[target_id]["support_body_hash"] if target_id in claims else None
-                    )
-                    if body_hash:
-                        revoked_hashes.setdefault(body_hash, target_id)
-                elif scope == "application" and target_id:
-                    application_issues.setdefault(target_id, []).append(finding)
-        if mode == "final":
-            final_verdicts.append({
-                "verdict_id": row["verdict_id"],
-                "verdict": row["verdict"],
-                "repair_kind": raw.get("repair_kind"),
-                "draft_sha256": raw.get("draft_sha256"),
-                "findings": raw.get("findings") or [],
-                "report_count_at_verdict": raw.get("report_count_at_verdict", 0),
-                "created_at": row["created_at"],
-            })
-        elif mode == "check_report" and raw.get("confirmation_of"):
-            confirmations[raw["confirmation_of"]] = {
-                "verdict_id": row["verdict_id"],
-                "verdict": row["verdict"],
-                "confirmation_status": raw.get("confirmation_status"),
-                "repair_kind": raw.get("repair_kind"),
-                "draft_sha256": raw.get("draft_sha256"),
-            }
+        if mode not in {"final", "local", "check_report"}:
+            continue
+        if mode == "check_report" and raw.get("confirmation_of") and row["verdict_id"] not in active_conf_ids:
+            continue
+        if mode == "final" and row["verdict_id"] in overturned_final_ids:
+            conf = confirmations[row["verdict_id"]]
+            if conf.get("verdict") == "pass":
+                for cid in raw.get("confirmed_claim_ids") or []:
+                    confirmed_by.setdefault(cid, []).append(row["verdict_id"])
+            continue
+        for cid in raw.get("confirmed_claim_ids") or []:
+            confirmed_by.setdefault(cid, []).append(row["verdict_id"])
+        for finding in raw.get("findings") or []:
+            scope = finding.get("scope")
+            target_id = finding.get("target_claim_id")
+            if scope == "record" and finding.get("severity") in {"error", "gap"} and target_id:
+                revoked_claim_ids.add(target_id)
+                body_hash = finding.get("support_body_hash") or (
+                    claims[target_id]["support_body_hash"] if target_id in claims else None
+                )
+                if body_hash:
+                    revoked_hashes.setdefault(body_hash, target_id)
+            elif scope == "application" and target_id:
+                application_issues.setdefault(target_id, []).append(finding)
 
-    # 3. Assign direct trust, anti-laundering inheritance, and origin-independence telemetry.
-    echo = compute_echo_metrics(store, run_id, claims=claims, reports=reports)
+    echo = compute_echo_metrics(store, run_id, claims=claims, reports=reports, tasks_by_id=tasks_by_id)
     derived: dict[str, dict[str, Any]] = {}
     for cid, claim in claims.items():
         bhash = claim["support_body_hash"]
@@ -958,9 +1170,11 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
             "laundered_from": laundered_from,
             "confirmed_verdict_ids": confirmed_by.get(cid, []),
             "application_issues": application_issues.get(cid, []),
+            "superseded_by": [],
+            "retired": False,
+            "active": True,
         }
 
-    # 4. Fixed-point dependency cascade & empirical-to-analytical quarantine.
     changed = True
     while changed:
         changed = False
@@ -974,6 +1188,8 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
                     blockers.append(f"missing:{dep_id}")
                 elif dep["current_trust"] in {"revoked", "suspended", "stale_dependency"}:
                     blockers.append(f"{dep['current_trust']}:{dep_id}")
+                elif dep_id in retirements:
+                    blockers.append(f"retired:{dep_id}")
                 elif dep["evidence_kind"] == "meta_speculation" and entry["evidence_kind"] != "meta_speculation":
                     blockers.append(f"meta_speculation_cannot_certify:{dep_id}")
                 elif dep["evidence_kind"] == "format_contract" and entry["evidence_kind"] in SUBSTANTIVE_EVIDENCE_KINDS:
@@ -985,17 +1201,40 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
                 entry["blocked_by"] = blockers
                 changed = True
 
-    # 5. Sync assertion status projection (read-only derived cache in assertions table).
+    superseded_by_map: dict[str, list[str]] = {}
+    for new_cid, new_entry in derived.items():
+        if new_entry["current_trust"] in {"revoked", "suspended", "stale_dependency"}:
+            continue
+        for old_cid in new_entry.get("supersedes") or []:
+            if old_cid in derived:
+                superseded_by_map.setdefault(old_cid, []).append(new_cid)
+    effective_retired: set[str] = set()
+    for cid, ret_info in retirements.items():
+        if cid not in derived:
+            continue
+        sup_by = ret_info.get("superseded_by")
+        if sup_by:
+            if sup_by in derived and derived[sup_by]["current_trust"] not in {"revoked", "suspended", "stale_dependency"}:
+                superseded_by_map.setdefault(cid, []).append(sup_by)
+                effective_retired.add(cid)
+        else:
+            effective_retired.add(cid)
+    for cid, entry in derived.items():
+        sup_list = list(dict.fromkeys(superseded_by_map.get(cid, [])))
+        is_retired = cid in effective_retired
+        entry["superseded_by"] = sup_list
+        entry["retired"] = is_retired
+        entry["active"] = not (bool(sup_list) or is_retired)
+
     stale_board_task_ids = sorted({
         entry["board_task_id"]
         for entry in derived.values()
-        if entry.get("board_task_id") and entry["current_trust"] in {"revoked", "suspended", "stale_dependency"}
+        if entry["active"] and entry.get("board_task_id") and entry["current_trust"] in {"revoked", "suspended", "stale_dependency"}
     })
 
-    # 6. Compute verification routing state (repair_kind=research guard + Stage-2 check_report).
     latest_final = final_verdicts[-1] if final_verdicts else None
     latest_confirmation = confirmations.get(latest_final["verdict_id"]) if latest_final else None
-    research_reports = [row for row in reports if not _is_verifier_role(row.get("role"))]
+    research_reports = [row for row in reports if not _is_verifier_report(row, tasks_by_id)]
     needs_research_repair = False
     for fv in final_verdicts:
         conf = confirmations.get(fv["verdict_id"])
@@ -1009,12 +1248,13 @@ def evaluate_claim_trust(store, run_id: str) -> dict[str, Any]:
             break
 
     echo_public = {k: v for k, v in echo.items() if k != "per_claim"}
+    claim_states = [
+        entry["current_trust"] if entry["active"] else ("superseded" if entry["superseded_by"] else "retired")
+        for entry in derived.values()
+    ]
     return {
         "claims": list(derived.values()),
-        "claim_counts": {
-            state: sum(entry["current_trust"] == state for entry in derived.values())
-            for state in sorted({entry["current_trust"] for entry in derived.values()})
-        },
+        "claim_counts": {state: sum(s == state for s in claim_states) for state in sorted(set(claim_states))},
         "open_challenges": open_challenges,
         "stale_board_task_ids": stale_board_task_ids,
         "latest_final_verdict": latest_final,
@@ -1074,6 +1314,8 @@ def build_claim_map(
     editorial_gaps: list[str] | None = None,
     embedded_receipts: list[dict[str, Any]] | None = None,
     trust: dict[str, Any] | None = None,
+    deliverable_path: str | None = None,
+    allow_untrusted: bool = False,
 ) -> dict[str, Any]:
     trust = trust if trust is not None else evaluate_claim_trust(store, run_id)
     draft_sha = sha256_text(draft)
@@ -1081,7 +1323,23 @@ def build_claim_map(
     reports = {r["report_id"]: r for r in store.list_rows("reports", run_id)}
     receipts = validate_embedded_receipts(store, run_id, embedded_receipts)
 
+    latest_final = trust["latest_final_verdict"]
+    latest_conf = trust["latest_confirmation"]
+    conf_overturn = bool(latest_conf and latest_conf.get("confirmation_status") == "needs_correction")
+    effective_verdict = latest_conf.get("verdict") if conf_overturn else (latest_final.get("verdict") if latest_final else None)
+    effective_repair = latest_conf.get("repair_kind") if conf_overturn else (latest_final.get("repair_kind") if latest_final else None)
+    governing_verdict_id = (
+        (latest_conf.get("verdict_id") if conf_overturn else (latest_final.get("verdict_id") if latest_final else None))
+        if effective_verdict in {"pass", "inconclusive"} and effective_repair == "none"
+        else None
+    )
+
     def _registered_entry(claim: dict[str, Any], location: str) -> dict[str, Any]:
+        vid = (
+            claim["confirmed_verdict_ids"][0]
+            if claim["confirmed_verdict_ids"]
+            else (governing_verdict_id if claim["current_trust"] not in {"revoked", "suspended", "stale_dependency"} else None)
+        )
         return {
             "claim_id": claim["claim_id"],
             "location": location,
@@ -1095,6 +1353,7 @@ def build_claim_map(
             "supporter_report_count": claim.get("supporter_report_count", 0),
             "single_origin_echo_risk": claim.get("single_origin_echo_risk", False),
             "confirmed_verdict_ids": claim["confirmed_verdict_ids"],
+            **({"verdict_id": vid} if vid else {}),
             "support_body_hash": claim["support_body_hash"],
         }
 
@@ -1109,7 +1368,12 @@ def build_claim_map(
             cid = _require_id(row.get("claim_id"), f"claim_map[{idx}].claim_id")
             location = _require_text(row.get("location"), f"claim_map[{idx}].location")
             if cid in by_id:
-                entries.append(_registered_entry(by_id[cid], location))
+                claim = by_id[cid]
+                if not allow_untrusted and (
+                    not claim.get("active", True) or claim["current_trust"] in {"revoked", "suspended", "stale_dependency"}
+                ):
+                    raise ValueError(f"claim_map[{idx}] cannot cite inactive or untrusted claim '{cid}' ({claim['current_trust']})")
+                entries.append(_registered_entry(claim, location))
             else:
                 rid = row.get("report_id")
                 if not isinstance(rid, str) or rid not in reports:
@@ -1123,12 +1387,13 @@ def build_claim_map(
                     "blocked_by": [],
                     "report_id": rid,
                     "confirmed_verdict_ids": [],
+                    **({"verdict_id": governing_verdict_id} if governing_verdict_id else {}),
                     "support_body_hash": None,
                 })
             seen_ids.add(cid)
 
     for cid, claim in by_id.items():
-        if cid not in seen_ids:
+        if cid not in seen_ids and claim.get("active", True):
             entries.append(_registered_entry(claim, "unmapped_in_draft"))
 
     gaps = list(editorial_gaps or [])
@@ -1143,7 +1408,9 @@ def build_claim_map(
     return {
         "schema_version": 1,
         "run_id": run_id,
+        **({"partial": True} if allow_untrusted else {}),
         "draft_sha256": draft_sha,
+        **({"deliverable_path": deliverable_path, "deliverable_sha256": draft_sha} if deliverable_path else {}),
         "claims": entries,
         "verification": {
             "latest_final_verdict": trust["latest_final_verdict"],
@@ -1159,6 +1426,7 @@ def build_claim_map(
 
 _UPDATE_HANDLERS = {
     "register_claims": register_claims,
+    "retire_claims": retire_claims,
     "record_verdict": record_verdict,
     "challenge_claim": challenge_claim,
     "resolve_challenge": resolve_challenge,

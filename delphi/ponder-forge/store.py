@@ -54,11 +54,16 @@ class PonderForgeStore:
     def connect(self, raw: bool = False) -> Iterator[sqlite3.Connection]:
         if not raw and not self.db_path.exists():
             self.initialize()
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA journal_mode = WAL")
             yield conn
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -68,12 +73,15 @@ class PonderForgeStore:
     def events_path(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "events.jsonl"
 
-    def _insert(self, table: str, values: JsonDict) -> JsonDict:
+    def _insert(self, table: str, values: JsonDict, *, conn: sqlite3.Connection | None = None) -> JsonDict:
         columns = list(values)
         placeholders = ", ".join("?" for _ in columns)
         sql = f"insert into {table} ({', '.join(columns)}) values ({placeholders})"
-        with self.connect() as conn:
+        if conn is not None:
             conn.execute(sql, [values[column] for column in columns])
+        else:
+            with self.connect() as owned:
+                owned.execute(sql, [values[column] for column in columns])
         return values
 
     def _append_jsonl(self, run_id: str, payload: JsonDict) -> None:
@@ -91,6 +99,7 @@ class PonderForgeStore:
         task_id: str | None = None,
         session_id: str | None = None,
         actor: str = "system",
+        conn: sqlite3.Connection | None = None,
     ) -> JsonDict:
         event = {
             "event_id": new_id("event"),
@@ -102,8 +111,8 @@ class PonderForgeStore:
             "payload_json": json_dumps(payload),
             "created_at": now_iso(),
         }
-        self._insert("events", event)
-        if run_id:
+        self._insert("events", event, conn=conn)
+        if run_id and conn is None:
             self._append_jsonl(run_id, {**event, "payload": payload})
         return event
 
@@ -185,6 +194,7 @@ class PonderForgeStore:
         input_data: JsonDict | None = None,
         node_id: str | None = None,
         status: str = "queued",
+        conn: sqlite3.Connection | None = None,
     ) -> JsonDict:
         ts = now_iso()
         row = {
@@ -199,22 +209,38 @@ class PonderForgeStore:
             "created_at": ts,
             "updated_at": ts,
         }
-        self._insert("workflow_nodes", row)
+        self._insert("workflow_nodes", row, conn=conn)
         return row
 
-    def update_workflow_node(self, run_id: str, node_id: str, status: str, input_data: JsonDict) -> None:
-        with self.connect() as conn:
-            result = conn.execute(
-                "update workflow_nodes set status = ?, input_json = ?, updated_at = ? "
-                "where run_id = ? and node_id = ?",
-                (status, json_dumps(input_data), now_iso(), run_id, node_id),
-            )
+    def update_workflow_node(
+        self,
+        run_id: str,
+        node_id: str,
+        status: str,
+        input_data: JsonDict,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        sql = "update workflow_nodes set status = ?, input_json = ?, updated_at = ? where run_id = ? and node_id = ?"
+        params = (status, json_dumps(input_data), now_iso(), run_id, node_id)
+        if conn is not None:
+            result = conn.execute(sql, params)
+            if result.rowcount != 1:
+                raise ValueError("board task id does not belong to this run")
+            return
+        with self.connect() as owned:
+            result = owned.execute(sql, params)
             if result.rowcount != 1:
                 raise ValueError("board task id does not belong to this run")
 
-    def update_run_status(self, run_id: str, status: str) -> None:
-        with self.connect() as conn:
-            conn.execute("update runs set status = ?, updated_at = ? where run_id = ?", (status, now_iso(), run_id))
+    def update_run_status(self, run_id: str, status: str, *, conn: sqlite3.Connection | None = None) -> None:
+        sql = "update runs set status = ?, updated_at = ? where run_id = ?"
+        params = (status, now_iso(), run_id)
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        with self.connect() as owned:
+            owned.execute(sql, params)
 
     def update_task_status(self, task_id: str, status: str, error: str | None = None) -> None:
         finished_at = now_iso() if status in {"finished", "failed", "partial", "cancelled"} else None
@@ -223,20 +249,6 @@ class PonderForgeStore:
                 "update agent_tasks set status = ?, error = ?, finished_at = ? where task_id = ?",
                 (status, error, finished_at, task_id),
             )
-
-    def update_task_context(self, task_id: str, context: str, raw: JsonDict | None = None) -> JsonDict:
-        with self.connect() as conn:
-            if raw is None:
-                conn.execute("update agent_tasks set context = ? where task_id = ?", (context, task_id))
-            else:
-                conn.execute(
-                    "update agent_tasks set context = ?, raw_json = ? where task_id = ?",
-                    (context, json_dumps(raw), task_id),
-                )
-        updated = self.get_task(task_id)
-        if not updated:
-            raise ValueError(f"unknown task_id: {task_id}")
-        return updated
 
     def update_task_binding(
         self,
@@ -259,19 +271,6 @@ class PonderForgeStore:
         with self.connect() as conn:
             row = conn.execute("select * from agent_tasks where task_id = ?", (task_id,)).fetchone()
         return dict(row) if row else None
-
-    def get_task_by_session(self, session_id: str) -> JsonDict | None:
-        with self.connect() as conn:
-            row = conn.execute(
-                "select * from agent_tasks where hermes_child_session_id = ? order by started_at desc limit 1",
-                (session_id,),
-            ).fetchone()
-        return dict(row) if row else None
-
-    def list_reports_for_task(self, task_id: str) -> list[JsonDict]:
-        with self.connect() as conn:
-            rows = conn.execute("select * from reports where task_id = ?", (task_id,)).fetchall()
-        return [dict(row) for row in rows]
 
     def get_report(self, report_id: str) -> JsonDict | None:
         with self.connect() as conn:
@@ -318,6 +317,8 @@ class PonderForgeStore:
         confidence: float | None = None,
         raw: JsonDict | None = None,
         assertion_id: str | None = None,
+        supersedes_assertion_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> JsonDict:
         row = {
             "assertion_id": assertion_id or new_id("assertion"),
@@ -332,11 +333,11 @@ class PonderForgeStore:
             "subject": None,
             "predicate": None,
             "object": None,
-            "supersedes_assertion_id": None,
+            "supersedes_assertion_id": supersedes_assertion_id,
             "created_at": now_iso(),
             "raw_json": json_dumps(raw),
         }
-        self._insert("assertions", row)
+        self._insert("assertions", row, conn=conn)
         return row
 
     def create_evidence(
@@ -390,30 +391,6 @@ class PonderForgeStore:
         self._insert("evidence_items", row)
         return row
 
-    def create_artifact(
-        self,
-        *,
-        run_id: str,
-        report_id: str | None,
-        artifact_type: str,
-        path: str | None = None,
-        summary: str | None = None,
-        raw: JsonDict | None = None,
-        artifact_id: str | None = None,
-    ) -> JsonDict:
-        row = {
-            "artifact_id": artifact_id or new_id("artifact"),
-            "run_id": run_id,
-            "report_id": report_id,
-            "artifact_type": artifact_type,
-            "path": path,
-            "summary": summary,
-            "created_at": now_iso(),
-            "raw_json": json_dumps(raw),
-        }
-        self._insert("artifacts", row)
-        return row
-
     def create_edge(
         self,
         *,
@@ -426,6 +403,7 @@ class PonderForgeStore:
         weight: float = 1.0,
         raw: JsonDict | None = None,
         edge_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> JsonDict:
         row = {
             "edge_id": edge_id or new_id("edge"),
@@ -438,12 +416,8 @@ class PonderForgeStore:
             "weight": weight,
             "raw_json": json_dumps(raw),
         }
-        self._insert("graph_edges", row)
+        self._insert("graph_edges", row, conn=conn)
         return row
-
-    def update_assertion_status(self, assertion_id: str, status: str) -> None:
-        with self.connect() as conn:
-            conn.execute("update assertions set status = ? where assertion_id = ?", (status, assertion_id))
 
     def create_verdict(
         self,
@@ -462,6 +436,7 @@ class PonderForgeStore:
         required_actions: list | None = None,
         raw: JsonDict | None = None,
         verdict_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> JsonDict:
         row = {
             "verdict_id": verdict_id or new_id("verdict"),
@@ -480,39 +455,9 @@ class PonderForgeStore:
             "created_at": now_iso(),
             "raw_json": json_dumps(raw),
         }
-        self._insert("verification_verdicts", row)
-        self.append_event(run_id, "verdict_created", {"target_id": target_id, "verdict": verdict}, task_id=reviewer_task_id)
+        self._insert("verification_verdicts", row, conn=conn)
+        self.append_event(run_id, "verdict_created", {"target_id": target_id, "verdict": verdict}, task_id=reviewer_task_id, conn=conn)
         return row
-
-    def create_final_statement(
-        self,
-        run_id: str,
-        *,
-        section: str,
-        text: str,
-        status: str = "material",
-        raw: JsonDict | None = None,
-        statement_id: str | None = None,
-    ) -> JsonDict:
-        row = {
-            "statement_id": statement_id or new_id("statement"),
-            "run_id": run_id,
-            "section": section,
-            "text": text,
-            "status": status,
-            "created_at": now_iso(),
-            "raw_json": json_dumps(raw),
-        }
-        self._insert("final_statements", row)
-        return row
-
-    def link_final_statement(self, statement_id: str, assertion_id: str, *, relation: str) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                "insert or replace into statement_assertion_links "
-                "(statement_id, assertion_id, relation) values (?, ?, ?)",
-                (statement_id, assertion_id, relation),
-            )
 
     def update_final_report(self, run_id: str, final_report_md: str, *, status: str = "completed") -> None:
         with self.connect() as conn:

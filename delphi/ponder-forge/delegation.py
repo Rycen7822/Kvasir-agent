@@ -100,12 +100,16 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
             frozen_inputs = item.get("frozen_inputs")
             if frozen_inputs is not None and not isinstance(frozen_inputs, dict):
                 raise ValueError("frozen_inputs must be a JSON object")
-            task_held = held_manifest if (held_manifest and not _is_verifier_role(name)) else []
+            verifier_mode = item.get("verifier_mode")
+            if verifier_mode is not None and verifier_mode not in {"final", "local", "check_report"}:
+                raise ValueError("verifier_mode must be final, local, or check_report")
+            is_verifier = verifier_mode is not None or _is_verifier_role(name)
+            task_held = held_manifest if (held_manifest and not is_verifier) else []
             if task_held:
                 prompt += _format_held_sources_manifest(task_held)
-            normalized.append((name, prompt, role, list(dict.fromkeys(ids)), frozen_attachments, frozen_inputs, task_held))
+            normalized.append((name, prompt, role, list(dict.fromkeys(ids)), frozen_attachments, frozen_inputs, verifier_mode, task_held))
         selected = []
-        for index, (name, prompt, role, ids, frozen_attachments, frozen_inputs, task_held) in enumerate(normalized):
+        for index, (name, prompt, role, ids, frozen_attachments, frozen_inputs, verifier_mode, task_held) in enumerate(normalized):
             task_id = allocation_ids[index] if allocation_ids else None
             task = store.get_task(task_id) if task_id else None
             raw = {"agent": name, "system_prompt": role, "task_ids": ids}
@@ -113,6 +117,8 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
                 raw["frozen_attachments"] = frozen_attachments
             if frozen_inputs:
                 raw["frozen_inputs"] = frozen_inputs
+            if verifier_mode is not None:
+                raw["verifier_mode"] = verifier_mode
             if task:
                 existing_raw = {k: v for k, v in json.loads(task["raw_json"] or "{}").items() if k != "held_sources_manifest"}
                 if task["run_id"] != run_id or existing_raw != raw:
@@ -123,13 +129,12 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
                         {"origin": x["origin"], "fingerprint": x["fingerprint"], "report_count": x["report_count"]}
                         for x in task_held
                     ]
-                task = store.create_task(run_id, name, prompt, context=worker_prompt(name, role)
+                task = store.create_task(run_id, name, prompt, context=worker_prompt(name, role, verifier_mode=verifier_mode)
                         + f"\n# Current assignment\nOriginal question: {run['user_goal']}\n"
                         + f"Constraints: {json.loads(run.get('config_json') or '{}').get('constraints', '')}\n",
                     raw=raw, task_id=task_id)
             selected.append(task)
-        # Bind logical owners; this does not claim execution or resolve a research question.
-        updates = [{"id": tid, "owners": [name]} for name, _, _, ids, _, _, _ in normalized for tid in ids]
+        updates = [{"id": tid, "owners": [name]} for name, _, _, ids, _, _, _, _ in normalized for tid in ids]
         if updates:
             plan_run(store, run_id, {"tasks": updates})
     # Old lane/child records stay in history; do not dispatch their retired nested prompts.
@@ -142,7 +147,7 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
         name = raw.get("agent", task["role"])
         context = task["context"]
         entry = {"task_id": task["task_id"], "agent": name, "prompt": task["goal"],
-                 "system_prompt": context, "role_template": raw.get("system_prompt") or worker_prompt(name),
+                 "system_prompt": context, "role_template": raw.get("system_prompt") or "",
                  "task_ids": raw.get("task_ids", [])}
         if raw.get("frozen_attachments"):
             entry["frozen_attachments"] = raw["frozen_attachments"]
