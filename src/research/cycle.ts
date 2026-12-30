@@ -67,6 +67,14 @@ function isSafeGitRef(ref: string): boolean {
   return SAFE_GIT_REF.test(ref) && !ref.startsWith("-");
 }
 
+function normalizeRecordGitRef(label: string, raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") throw new Error(`Invalid ${label} gitRef: ${String(raw)}`);
+  const trimmed = raw.trim();
+  if (!isSafeGitRef(trimmed)) throw new Error(`Invalid ${label} gitRef: ${trimmed || raw}`);
+  return trimmed;
+}
+
 function hasExcludedPart(relPath: string): boolean {
   return Boolean(relPath) && relPath.split(sep).some(part => CLEAN_RESET_EXCLUDES.has(part));
 }
@@ -728,8 +736,11 @@ export class ResearchCycle {
       if (!trimmed || trimmed.length > 160) throw new Error("stretch_target must be 1..160 non-whitespace characters");
       normalizedStretchTarget = trimmed;
     }
+    const incumbentGitRef = normalizeRecordGitRef("incumbent", options?.incumbent?.gitRef);
+    const screeningLeadGitRef = normalizeRecordGitRef("screeningLead", options?.screeningLead?.gitRef);
+    const diagnosticLeadGitRef = normalizeRecordGitRef("diagnosticLead", options?.diagnosticLead?.gitRef);
     if (action === "execute" && options?.cleanReset) {
-      const candidateGitRef = options.incumbent?.gitRef?.trim() || store.state.incumbent?.gitRef?.trim();
+      const candidateGitRef = incumbentGitRef || store.state.incumbent?.gitRef?.trim();
       if (candidateGitRef && !isSafeGitRef(candidateGitRef)) {
         throw new Error(`Invalid incumbent gitRef for clean reset: ${candidateGitRef}`);
       }
@@ -774,9 +785,9 @@ export class ResearchCycle {
       throw new Error("Research budget exhausted");
     }
     const needGit = Boolean(
-      (options?.incumbent && !options.incumbent.gitRef) ||
-      (!options?.incumbent && options?.screeningLead && !options.screeningLead.gitRef) ||
-      (options?.diagnosticLead && !options.diagnosticLead.gitRef),
+      (options?.incumbent && !incumbentGitRef) ||
+      (!options?.incumbent && options?.screeningLead && !screeningLeadGitRef) ||
+      (options?.diagnosticLead && !diagnosticLeadGitRef),
     );
     const defaultGitRef = needGit ? await gitHead(store.state.project) : undefined;
     let ledgerChanged = false;
@@ -788,7 +799,7 @@ export class ResearchCycle {
       store.state.incumbent = {
         round: store.state.round,
         ...options.incumbent,
-        gitRef: options.incumbent.gitRef || defaultGitRef,
+        gitRef: incumbentGitRef || defaultGitRef,
       };
       store.state.screeningLead = undefined;
       if (prev) {
@@ -802,7 +813,7 @@ export class ResearchCycle {
       store.state.screeningLead = {
         round: store.state.round,
         ...options.screeningLead,
-        gitRef: options.screeningLead.gitRef || defaultGitRef,
+        gitRef: screeningLeadGitRef || defaultGitRef,
       };
       ledgerChanged = true;
     }
@@ -810,7 +821,7 @@ export class ResearchCycle {
       const lead: CycleDiagnosticLead = {
         round: store.state.round,
         ...options.diagnosticLead,
-        gitRef: options.diagnosticLead.gitRef || defaultGitRef,
+        gitRef: diagnosticLeadGitRef || defaultGitRef,
       };
       store.state.diagnosticLeads = [
         ...(store.state.diagnosticLeads || []).filter(item => item.round !== lead.round),

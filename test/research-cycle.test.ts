@@ -1411,3 +1411,78 @@ test('Backend decodes multi-byte UTF-8 stdout and stderr cleanly across split ch
     },
   );
 });
+
+test('extension schema and decision() unconditionally validate and trim gitRef on incumbent, screeningLead, and diagnosticLead',async t=>{
+  const tools=new Map<string,any>();
+  const schemaPi={
+    registerTool:(def:any)=>{tools.set(def.name,def);},
+    registerCommand:()=>{},
+    on:()=>()=>{},
+    getAllTools:()=>[{name:'read'}],
+    getActiveTools:()=>['read'],
+    setActiveTools:()=>{},
+    sendMessage:()=>{},
+  } as unknown as ExtensionAPI;
+  const schemaCycle=registerKvasir(schemaPi);
+  t.after(async()=>{await schemaCycle.shutdown();});
+  const stepProps=tools.get('ka_research_step').parameters.properties;
+  const expectedPattern='^[A-Za-z0-9._/~^][A-Za-z0-9._/~^-]{0,63}$';
+  for (const field of ['incumbent','screening_lead','diagnostic_lead']) {
+    assert.equal(stepProps[field].properties.git_ref.pattern,expectedPattern);
+  }
+
+  const {project,cycle,ctx}=await setup(t,async role=>reply(role==='critic'?'Advisory':'Completed round.'));
+  await mkdir(join(project,'src'),{recursive:true});
+  await writeFile(join(project,'src/model.py'),'VAL = 1\n');
+  execFileSync('git',['init','-q'],{cwd:project});
+  execFileSync('git',['config','user.email','test@example.com'],{cwd:project});
+  execFileSync('git',['config','user.name','Test'],{cwd:project});
+  execFileSync('git',['add','src/model.py'],{cwd:project});
+  execFileSync('git',['commit','-q','-m','baseline'],{cwd:project});
+  await cycle.start(ctx,'Validate gitRef unconditionally',{rounds:4,minutes:10,launches:2});
+  await cycle.decision('execute','Round 1 work',ctx,undefined,{direction:'d1',intent:'explore_new'});
+  await cycle.boundary(boundary(),ctx);
+  const ledgerBefore=await readFile(join(cycle.store!.directory,'ledger.md'),'utf8');
+
+  for (const badOpts of [
+    {prevOutcome:'established',incumbent:{summary:'Bad inc',gitRef:'--exec=bad'},diagnosticLead:{summary:'Should not persist'}},
+    {prevOutcome:'established',incumbent:{summary:'Blank inc',gitRef:'   '}},
+    {prevOutcome:'established',screeningLead:{summary:'Bad screen',gitRef:'--bad'}},
+    {prevOutcome:'established',diagnosticLead:{summary:'Bad diag',gitRef:'bad ref with space'}},
+    {prevOutcome:'established',diagnosticLead:{summary:'Overlong diag',gitRef:'a'.repeat(65)}},
+  ]) {
+    await assert.rejects(
+      cycle.decision('execute','Non-clean-reset execute',ctx,undefined,badOpts),
+      /Invalid (?:incumbent|screeningLead|diagnosticLead) gitRef/,
+    );
+    await assert.rejects(
+      cycle.decision('finish','Finish with invalid ref',ctx,undefined,badOpts),
+      /Invalid (?:incumbent|screeningLead|diagnosticLead) gitRef/,
+    );
+    assert.equal(cycle.store!.state.round,1);
+    assert.equal(cycle.store!.state.ledger![0].outcome,'completed');
+    assert.equal(cycle.store!.state.incumbent,undefined);
+    assert.equal(cycle.store!.state.screeningLead,undefined);
+    assert.deepEqual(cycle.store!.state.diagnosticLeads,[]);
+    assert.equal(await readFile(join(cycle.store!.directory,'ledger.md'),'utf8'),ledgerBefore);
+  }
+
+  await cycle.decision('execute','Promote trimmed ref without cleanReset',ctx,undefined,{
+    direction:'d1',
+    intent:'refine_incumbent',
+    incumbent:{summary:'Trimmed incumbent',gitRef:'  HEAD  '},
+    diagnosticLead:{summary:'Trimmed diag',gitRef:'  HEAD  '},
+  });
+  assert.equal(cycle.store!.state.incumbent?.gitRef,'HEAD');
+  assert.equal(cycle.store!.state.diagnosticLeads?.[0]?.gitRef,'HEAD');
+  await cycle.boundary(boundary(),ctx);
+
+  const resetRes=await cycle.decision('execute','Subsequent clean_reset succeeds',ctx,undefined,{
+    direction:'d1',
+    intent:'explore_new',
+    cleanReset:true,
+    screeningLead:{summary:'Trimmed screen',gitRef:'  HEAD  '},
+  });
+  assert.equal(resetRes.ok,true);
+  assert.equal(cycle.store!.state.screeningLead?.gitRef,'HEAD');
+});

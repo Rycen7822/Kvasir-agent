@@ -1199,6 +1199,48 @@ def test_load_selected_evidence_skips_pdf_nul_and_caps_bytes(tmp_path):
     only_blocked = "## Selected Evidence\n- `paper.pdf`\n- `weights.bin`\n"
     assert cycle_wf.load_selected_evidence(project, only_blocked, fallback_evidence="FALLBACK_OK") == "FALLBACK_OK"
 
+    overlong = f"{'a' * 300}.txt"
+    assert cycle_wf._safe_project_file(project.resolve(), overlong) is None
+    with_overlong = f"## Selected Evidence\n- `{overlong}`\n- `notes.md`\n"
+    out_overlong = cycle_wf.load_selected_evidence(project, with_overlong, fallback_evidence="FALLBACK")
+    assert "VALID_NOTE_SENTINEL" in out_overlong
+    only_overlong = f"## Selected Evidence\n- `{overlong}`\n"
+    assert cycle_wf.load_selected_evidence(project, only_overlong, fallback_evidence="FALLBACK_OK") == "FALLBACK_OK"
+
+    wf_project = tmp_path / "wf-overlong-evidence"
+    _init_project(wf_project)
+    started = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(wf_project), "action": "start", "goal": "Survive ENAMETOOLONG evidence token", "rounds": 2},
+    )
+
+    def overlong_critic_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {
+                    "assessment_markdown": f"## Assessment\nCheck token.\n\n## Selected Evidence\n- `{overlong}`\n",
+                    "selected_evidence": [overlong],
+                }
+            if role == "R1 Actor":
+                return {"action": "finish", "summary": "Completed despite overlong evidence path."}
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _run()
+
+    wf_res = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**started["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=overlong_critic_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-overlong-evidence",
+            step_index=1,
+        )
+    )
+    assert wf_res["ok"] is True and wf_res["status"] == "completed"
+
 
 def test_cycle_workflow_clean_reset_failure_does_not_burn_round_and_pause_persists_reason(tmp_path):
     cycle_wf = _load_module(CYCLE_WORKFLOW_PY, "_test_cycle_workflow_r3_mod")

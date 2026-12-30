@@ -1393,6 +1393,7 @@ def _action_begin_execution(
         state,
         req_args,
         target_round=prev_round,
+        scope_status=req_args.get("scope_status"),
         defer_ledger_save=True,
     )
     extra: dict[str, Any] = {}

@@ -16,7 +16,7 @@ export function registerKvasir(pi: ExtensionAPI) {
     metric: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
     run_id: Type.Optional(runIdSchema),
     candidate_path: Type.Optional(Type.String({ minLength: 1, maxLength: 1024 })),
-    git_ref: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    git_ref: Type.Optional(Type.String({ minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9._/~^][A-Za-z0-9._/~^-]{0,63}$" })),
   };
   const mapRecord = <T extends { summary: string; metric?: string; run_id?: string; confirmation_run_ids?: string[]; candidate_path?: string; git_ref?: string; scope?: string }>(raw?: T) =>
     raw ? { summary: raw.summary, metric: raw.metric, runId: raw.run_id, ...(raw.confirmation_run_ids ? { confirmationRunIds: raw.confirmation_run_ids } : {}), candidatePath: raw.candidate_path, gitRef: raw.git_ref, ...(raw.scope ? { scope: raw.scope } : {}) } : undefined;

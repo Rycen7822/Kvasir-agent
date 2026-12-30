@@ -309,16 +309,18 @@ def _safe_project_file(canonical_project: Path, rel_path: str) -> Path | None:
     rel = Path(rel_path)
     if rel.is_absolute() or ".." in rel.parts:
         return None
-    cursor = canonical_project / rel
-    while cursor != canonical_project:
-        if cursor.is_symlink() or cursor.parent == cursor:
-            return None
-        cursor = cursor.parent
     try:
+        cursor = canonical_project / rel
+        while cursor != canonical_project:
+            if cursor.is_symlink() or cursor.parent == cursor:
+                return None
+            cursor = cursor.parent
         resolved = (canonical_project / rel).resolve()
+        if resolved == canonical_project or not resolved.is_relative_to(canonical_project) or not resolved.is_file():
+            return None
     except (OSError, RuntimeError):
         return None
-    return resolved if resolved != canonical_project and resolved.is_relative_to(canonical_project) and resolved.is_file() else None
+    return resolved
 
 
 def load_selected_evidence(project: Path, assessment: str, fallback_evidence: str = "") -> str:
