@@ -1,6 +1,8 @@
 """Bounded research cycle state store compatible with Kvasir v1 cycle files."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import math
@@ -8,8 +10,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
-from typing import Any
+from typing import Any, Iterator
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator
@@ -24,12 +27,20 @@ from kvasir_agent.services.clean_overlay import (
 from kvasir_agent.services.evidence import EvidenceService
 from kvasir_agent.services.evidence_contracts import EvidenceError
 from kvasir_agent.services.promotion import deduplicate_observations, evaluate_promotion, pooled_within_sd
+from kvasir_agent.services.redaction import redact_text
 from kvasir_agent.services.research_records import negative_result_summary
+
+_BIN_DIR = Path(__file__).resolve().parent
+if str(_BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_BIN_DIR))
+
+from kvasir_hook import resolve_source_root  # noqa: E402
 
 CYCLE_ID_RE = re.compile(r"^c_[a-f0-9]{16}$")
 SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^-]{1,64}$")
 CLEAN_RESET_EXTRA_EXCLUDES: set[str] = {"node_modules", ".venv", "__pycache__"}
 VALID_STATUSES = {"active", "paused", "stopped", "completed", "limited", "interrupted"}
+TERMINAL_CYCLE_STATUSES = {"stopped", "completed", "limited"}
 VALID_PHASES = {"preparing", "deciding", "executing", "ready"}
 VALID_INTENTS = [
     "explore_new", "refine_incumbent", "discriminate", "verify_robustness",
@@ -47,10 +58,11 @@ _CLEAN_RESET_HINT = (
     "in a clean incumbent workspace stripped of prior sweep scripts and narrative handovers"
 )
 _PATH_PROP = {"type": "string", "minLength": 1, "maxLength": 1024}
+_RUN_ID_PROP = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
 _RECORD_PROPS = {
     "summary": {"type": "string", "minLength": 1, "maxLength": 500},
     "metric": {"type": "string", "minLength": 1, "maxLength": 200},
-    "run_id": {"type": "string", "minLength": 1, "maxLength": 80},
+    "run_id": _RUN_ID_PROP,
     "candidate_path": _PATH_PROP,
     "git_ref": {"type": "string", "minLength": 1, "maxLength": 64},
 }
@@ -59,10 +71,8 @@ CYCLE_TOOL_DEFINITION: dict[str, Any] = {
     "name": "ka_research_cycle",
     "description": (
         "Manage bounded Kvasir research cycle state under <project>/Kvasir-agent/research/cycles/c_ID/. "
-        "Actions: start (requires goal), status, prepare_round (builds observation.md + ledger + git summary), "
-        "stage_clean_reset (stages clean-work + clean-brief.md mid-round), record_round (appends ledger.md + optional incumbent), "
-        "set_workflow_managed, pause, resume, stop, finish (requires summary). "
-        "Requires initialized Kvasir research state; never auto-initializes or launches models itself."
+        "Actions: start(goal), status, prepare_round, begin_execution, stage_clean_reset, record_round, "
+        "set_workflow_managed, pause, resume, stop, finish(summary). Requires initialized research state."
     ),
     "inputSchema": {
         "type": "object",
@@ -74,6 +84,7 @@ CYCLE_TOOL_DEFINITION: dict[str, Any] = {
                     "start",
                     "status",
                     "prepare_round",
+                    "begin_execution",
                     "stage_clean_reset",
                     "record_round",
                     "set_workflow_managed",
@@ -83,24 +94,24 @@ CYCLE_TOOL_DEFINITION: dict[str, Any] = {
                     "finish",
                 ],
             },
-            "cycle_id": {"type": "string", "pattern": "^c_[a-f0-9]{16}$", "description": "Cycle ID (required except start and listing status)."},
-            "goal": {"type": "string", "minLength": 1, "maxLength": 50000, "description": "Explicit research goal and constraints (action=start)."},
+            "cycle_id": {"type": "string", "pattern": "^c_[a-f0-9]{16}$", "description": "Required except start/list status."},
+            "goal": {"type": "string", "minLength": 1, "maxLength": 50000},
             "rounds": {"type": "integer", "minimum": 1, "maximum": 100, "default": 4},
             "minutes": {"type": "integer", "minimum": 1, "maximum": 1440, "default": 60},
             "launches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 8},
-            "summary": {"type": "string", "minLength": 1, "maxLength": 100000, "description": "Round summary (record_round) or final report (finish)."},
-            "reason": {"type": "string", "minLength": 1, "maxLength": 4000, "description": "Optional reason for stop or pause."},
-            "request_keys": {"type": "array", "maxItems": 100, "items": {"type": "string", "minLength": 1, "maxLength": 120}, "description": "Managed experiment idempotency keys prefixed with cycle_id-."},
-            "run_ids": {"type": "array", "maxItems": 100, "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}, "description": "Managed experiment run_ids observed in this round."},
+            "summary": {"type": "string", "minLength": 1, "maxLength": 100000},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "request_keys": {"type": "array", "maxItems": 100, "items": {"type": "string", "minLength": 1, "maxLength": 120}},
+            "run_ids": {"type": "array", "maxItems": 100, "items": _RUN_ID_PROP},
             "artifact_path": _PATH_PROP,
             "assessment_path": _PATH_PROP,
             "work_order_path": _PATH_PROP,
-            "direction": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Short direction tag for cross-round ledger and stagnation checks."},
+            "direction": {"type": "string", "minLength": 1, "maxLength": 80},
             "intent": {"type": "string", "enum": VALID_INTENTS},
             "outcome": {"type": "string", "enum": VALID_OUTCOMES},
-            "decision": {"type": "string", "enum": VALID_DECISIONS, "description": "Optional direction-gate decision for this round (record_round)."},
-            "scope_status": {"type": "string", "enum": VALID_SCOPE_STATUSES, "description": "Whether this round evaluates the original target or a narrowed/secondary scope (record_round/finish)."},
-            "metric": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Compact observed metric summary for the ledger."},
+            "decision": {"type": "string", "enum": VALID_DECISIONS},
+            "scope_status": {"type": "string", "enum": VALID_SCOPE_STATUSES},
+            "metric": {"type": "string", "minLength": 1, "maxLength": 200},
             "contract": {
                 "type": "object",
                 "properties": {
@@ -114,51 +125,32 @@ CYCLE_TOOL_DEFINITION: dict[str, Any] = {
                     "backup_directions": {"type": "array", "maxItems": 20, "items": {"type": "string", "minLength": 1, "maxLength": 200}},
                 },
                 "additionalProperties": False,
-                "description": "Optional frozen target contract (action=start only; create only when explicitly requested by user).",
+                "description": "Opt-in frozen contract (start only; user-requested only).",
             },
             "incumbent": {
                 "type": "object",
                 "properties": {
                     **_RECORD_PROPS,
-                    "confirmation_run_ids": {
-                        "type": "array",
-                        "maxItems": 20,
-                        "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"},
-                        "uniqueItems": True,
-                    },
+                    "confirmation_run_ids": {"type": "array", "maxItems": 20, "items": _RUN_ID_PROP, "uniqueItems": True},
                 },
                 "required": ["summary"],
                 "additionalProperties": False,
-                "description": "Explicitly record/promote the current validated incumbent under original scope (record_round or finish).",
             },
             "screening_lead": {
                 "type": "object",
                 "properties": _RECORD_PROPS,
                 "required": ["summary"],
                 "additionalProperties": False,
-                "description": "Stage an unconfirmed original-scope candidate without overwriting incumbent until fresh confirmation.",
             },
             "diagnostic_lead": {
                 "type": "object",
                 "properties": {**_RECORD_PROPS, "scope": {"type": "string", "minLength": 1, "maxLength": 300}},
                 "required": ["summary"],
                 "additionalProperties": False,
-                "description": "Record a narrowed/diagnostic finding separately without overwriting the original-target incumbent.",
             },
-            "clean_reset": {
-                "type": "boolean",
-                "description": "Stage a clean incumbent workspace stripped of prior sweep scripts/ledgers/narrative handovers for this round (prepare_round / record_round).",
-            },
-            "stretch_target": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 160,
-                "description": "Optional pure-numeric quantitative stretch target (zero algorithmic prose) for clean_reset rounds.",
-            },
-            "workflow_managed": {
-                "type": "boolean",
-                "description": "Whether a background run_workflow currently owns the cycle loop (action=set_workflow_managed).",
-            },
+            "clean_reset": {"type": "boolean"},
+            "stretch_target": {"type": "string", "minLength": 1, "maxLength": 160},
+            "workflow_managed": {"type": "boolean"},
         },
         "required": ["project", "action"],
         "additionalProperties": False,
@@ -172,29 +164,8 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def _resolve_source_root() -> Path:
-    env_root = os.environ.get("KVASIR_SOURCE_ROOT", "").strip()
-    if env_root:
-        return Path(env_root).expanduser().resolve()
-    bin_dir = Path(__file__).resolve().parent
-    if len(bin_dir.parents) >= 3:
-        candidate = bin_dir.parents[2]
-        if (candidate / "kvasir_agent").is_dir():
-            return candidate
-    sibling_cfg = bin_dir.parent / "mcp_config.json"
-    if sibling_cfg.is_file():
-        try:
-            cfg = json.loads(sibling_cfg.read_text(encoding="utf-8"))
-            cfg_root = cfg.get("mcpServers", {}).get("core", {}).get("env", {}).get("KVASIR_SOURCE_ROOT", "")
-            if isinstance(cfg_root, str) and cfg_root.strip():
-                return Path(cfg_root).expanduser().resolve()
-        except (OSError, ValueError, AttributeError):
-            pass
-    return bin_dir.parents[2] if len(bin_dir.parents) >= 3 else bin_dir
-
-
 def _workflow_launch_fields(state: dict[str, Any]) -> dict[str, Any]:
-    source_root = _resolve_source_root()
+    source_root = resolve_source_root(_BIN_DIR) or (_BIN_DIR.parents[2] if len(_BIN_DIR.parents) >= 3 else _BIN_DIR)
     return {
         "workflow_script_path": str(source_root / "antigravity" / "plugin" / "bin" / "cycle_workflow.wf"),
         "workflow_args": {
@@ -213,7 +184,7 @@ def _verify_claim_map(project: str, claim_map_path: Path) -> dict[str, Any]:
         rel_claim_map = claim_map_path.resolve().relative_to(service.state.project).as_posix()
         return service.verify_claim_map_file(rel_claim_map)
     except (EvidenceError, OSError, ValueError) as exc:
-        return {"checked": False, "ok": False, "issues": [str(exc)[:200]]}
+        return {"checked": False, "ok": False, "issues": [redact_text(str(exc))[:200]]}
 
 
 def _is_exhausted(state: dict[str, Any]) -> bool:
@@ -223,7 +194,7 @@ def _is_exhausted(state: dict[str, Any]) -> bool:
 def _safe_path(root: Path, relative: str) -> Path:
     root_resolved = root.resolve()
     rel = Path(relative)
-    if rel.is_absolute() or ".." in rel.parts or "\\" in relative:
+    if rel.is_absolute() or ".." in rel.parts or "\\" in relative or "\x00" in relative:
         raise EvidenceError("invalid_path", "Invalid research cycle path.")
     target = (root_resolved / rel).resolve()
     if target == root_resolved or not target.is_relative_to(root_resolved):
@@ -237,6 +208,64 @@ def _safe_path(root: Path, relative: str) -> Path:
             raise EvidenceError("invalid_path", "Research cycle path escapes root.")
         cursor = parent
     return target
+
+
+def _normalize_cycle_rel(directory: Path, value: str) -> str:
+    if not isinstance(value, str) or not value or "\\" in value or "\x00" in value:
+        raise EvidenceError("invalid_path", "Invalid research cycle path.")
+    root_resolved = directory.resolve()
+    raw = Path(value)
+    if ".." in raw.parts:
+        raise EvidenceError("invalid_path", "Invalid research cycle path.")
+    if raw.is_absolute():
+        rel: Path | None = None
+        for base in (root_resolved, directory):
+            try:
+                rel = raw.relative_to(base)
+                break
+            except ValueError:
+                continue
+        if rel is None:
+            for parent in raw.parents:
+                try:
+                    if parent.resolve() == root_resolved:
+                        rel = raw.relative_to(parent)
+                        break
+                except OSError:
+                    continue
+        if rel is None:
+            raise EvidenceError("invalid_path", "Research cycle path escapes root.")
+        rel_str = rel.as_posix()
+        if not rel_str or rel_str == ".":
+            raise EvidenceError("invalid_path", "Research cycle path escapes root.")
+        _safe_path(root_resolved, rel_str)
+        return rel_str
+    _safe_path(root_resolved, value)
+    return raw.as_posix()
+
+
+def _resolve_cycle_file(directory: Path, value: str) -> Path:
+    return _safe_path(directory, _normalize_cycle_rel(directory, value))
+
+
+def _maybe_cycle_rel(directory: Path, value: Any) -> Any:
+    if not isinstance(value, str) or not value.strip():
+        return value
+    try:
+        return _normalize_cycle_rel(directory, value.strip())
+    except EvidenceError:
+        return value
+
+
+@contextmanager
+def _cycle_lock(directory: Path) -> Iterator[None]:
+    lock_path = _safe_path(directory, "state.lock")
+    with lock_path.open("a", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def _atomic_write(target: Path, content: str) -> Path:
@@ -467,6 +496,7 @@ def _format_negative_results_section(heading: str, negatives: list[dict[str, Any
 def _render_clean_brief(
     *,
     state: dict[str, Any],
+    round_num: int,
     round_dir: Path,
     clean_work: Path,
     request_key_prefix: str,
@@ -484,7 +514,7 @@ def _render_clean_brief(
             "## Workspace & Identifiers",
             f"- Project (for `ka_experiment` `project` arg): {state['project']}",
             f"- Clean workspace (cwd): {clean_work}",
-            f"- Cycle: {state['id']} | Round: {state['round']}/{state['maxRounds']}",
+            f"- Cycle: {state['id']} | Round: {round_num}/{state['maxRounds']}",
             f"- Request key prefix: {request_key_prefix}",
         ]),
         f"## Goal and Hard Constraints\n{state['goal']}",
@@ -718,18 +748,18 @@ def _build_record_entry(round_num: int, raw: dict[str, Any], git_ref: str | None
     return entry
 
 
-def _apply_incumbent(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None) -> None:
+def _apply_incumbent(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None, *, round_num: int | None = None) -> None:
     if isinstance(raw, dict):
-        entry = _build_record_entry(int(state["round"]), raw, git_ref)
+        entry = _build_record_entry(int(state["round"]) if round_num is None else round_num, raw, git_ref)
         if raw.get("confirmation_run_ids"):
             entry["confirmationRunIds"] = list(raw["confirmation_run_ids"])
         state["incumbent"] = entry
         state["screeningLead"] = None
 
 
-def _apply_screening_lead(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None) -> None:
+def _apply_screening_lead(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None, *, round_num: int | None = None) -> None:
     if isinstance(raw, dict):
-        state["screeningLead"] = _build_record_entry(int(state["round"]), raw, git_ref)
+        state["screeningLead"] = _build_record_entry(int(state["round"]) if round_num is None else round_num, raw, git_ref)
 
 
 def _validate_incumbent_not_replayed(project: str, raw: dict[str, Any] | None) -> None:
@@ -855,10 +885,10 @@ def _cycle_promotion_diagnostics(
     )
 
 
-def _apply_diagnostic_lead(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None) -> None:
+def _apply_diagnostic_lead(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None, *, round_num: int | None = None) -> None:
     if not isinstance(raw, dict):
         return
-    lead = _build_record_entry(int(state["round"]), raw, git_ref, include_scope=True)
+    lead = _build_record_entry(int(state["round"]) if round_num is None else round_num, raw, git_ref, include_scope=True)
     leads = [item for item in (state.get("diagnosticLeads") or []) if isinstance(item, dict) and item.get("round") != lead["round"]]
     leads.append(lead)
     state["diagnosticLeads"] = leads
@@ -870,11 +900,33 @@ def _cycles_root(project: str) -> tuple[Path, Path]:
     return canonical, _safe_path(canonical, "Kvasir-agent/research/cycles")
 
 
-def _load_cycle(project: str, cycle_id: str) -> tuple[Path, dict[str, Any]]:
+def _cycle_dir(project: str, cycle_id: str) -> tuple[Path, Path]:
     if not CYCLE_ID_RE.fullmatch(cycle_id):
         raise EvidenceError("invalid_arguments", "Invalid research cycle_id.")
     canonical, _ = _cycles_root(project)
     directory = _safe_path(canonical, f"Kvasir-agent/research/cycles/{cycle_id}")
+    if not _safe_path(directory, "state.json").is_file():
+        raise EvidenceError("not_found", f"Research cycle {cycle_id} does not exist.")
+    return canonical, directory
+
+
+def _normalize_state_paths(directory: Path, state: dict[str, Any]) -> None:
+    for field in ("result", "observation"):
+        val = state.get(field)
+        if isinstance(val, str) and val.strip():
+            state[field] = _normalize_cycle_rel(directory, val.strip())
+    for entry in state.get("ledger") or []:
+        if not isinstance(entry, dict):
+            continue
+        res = entry.get("result")
+        if isinstance(res, str) and res.strip():
+            entry["result"] = _normalize_cycle_rel(directory, res.strip())
+        art = entry.get("artifact")
+        if isinstance(art, str) and art.strip():
+            entry["artifact"] = _maybe_cycle_rel(directory, art)
+
+
+def _read_cycle_state(canonical: Path, directory: Path, cycle_id: str) -> dict[str, Any]:
     state_path = _safe_path(directory, "state.json")
     if not state_path.is_file():
         raise EvidenceError("not_found", f"Research cycle {cycle_id} does not exist.")
@@ -893,15 +945,20 @@ def _load_cycle(project: str, cycle_id: str) -> tuple[Path, dict[str, Any]]:
     state.setdefault("supplementsByDirection", {})
     state.setdefault("diagnosticLeads", [])
     state.setdefault("workflow_managed", False)
-    return directory, state
+    _normalize_state_paths(directory, state)
+    return state
+
+
+def _load_cycle(project: str, cycle_id: str) -> tuple[Path, dict[str, Any]]:
+    canonical, directory = _cycle_dir(project, cycle_id)
+    return directory, _read_cycle_state(canonical, directory, cycle_id)
 
 
 def _save_state(directory: Path, state: dict[str, Any]) -> None:
     _atomic_write(_safe_path(directory, "state.json"), json.dumps(state, indent=2, ensure_ascii=False) + "\n")
 
 
-def _lookup_requests(project: str, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    service = EvidenceService(project)
+def _index_runs_by_key(service: EvidenceService) -> dict[str, str]:
     by_key: dict[str, str] = {}
     runs_dir = service.state.path("runs")
     if runs_dir.is_dir():
@@ -913,6 +970,12 @@ def _lookup_requests(project: str, requests: list[dict[str, Any]]) -> list[dict[
             key, rid = rec.get("idempotency_key"), rec.get("run_id")
             if isinstance(key, str) and isinstance(rid, str):
                 by_key[key] = rid
+    return by_key
+
+
+def _lookup_requests(project: str, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    service = EvidenceService(project)
+    by_key = _index_runs_by_key(service)
     receipts: list[dict[str, Any]] = []
     for item in requests:
         key = item.get("key")
@@ -922,13 +985,47 @@ def _lookup_requests(project: str, requests: list[dict[str, Any]]) -> list[dict[
             try:
                 st = service.status(run_id)
                 if st.get("ok"):
-                    run_info = st.get("run", {})
-                    entry["run_status"] = run_info.get("status") or st.get("status")
-                    entry["evidence_status"] = run_info.get("evidence_status")
+                    run_info = st.get("run") if isinstance(st.get("run"), dict) else {}
+                    entry["run_status"] = st.get("status") or run_info.get("status")
+                    entry["evidence_status"] = st.get("evidence_status") or run_info.get("evidence_status")
             except Exception:
                 pass
         receipts.append(entry)
     return receipts
+
+
+def _register_real_runs(
+    project: str,
+    cycle_id: str,
+    existing: dict[str, dict[str, Any]],
+    candidate_ids: list[str],
+    round_keys: list[str],
+) -> list[str]:
+    service = EvidenceService(project)
+    by_key = _index_runs_by_key(service) if round_keys else {}
+    round_run_ids: list[str] = []
+    for key in round_keys:
+        if not key.startswith(f"{cycle_id}-"):
+            raise EvidenceError("invalid_arguments", f"request_key must start with '{cycle_id}-'.")
+        entry = existing.setdefault(key, {"key": key})
+        resolved_rid = by_key.get(key)
+        if isinstance(resolved_rid, str) and resolved_rid:
+            entry["runId"] = resolved_rid
+            if resolved_rid not in round_run_ids:
+                round_run_ids.append(resolved_rid)
+    for rid in candidate_ids:
+        if not isinstance(rid, str) or not (clean_rid := rid.strip()):
+            continue
+        try:
+            rec = service.state.read_run(clean_rid)
+        except EvidenceError:
+            continue
+        k = rec.get("idempotency_key")
+        key = k if (isinstance(k, str) and k.startswith(f"{cycle_id}-")) else f"{cycle_id}-run-{clean_rid}"
+        existing.setdefault(key, {"key": key})["runId"] = clean_rid
+        if clean_rid not in round_run_ids:
+            round_run_ids.append(clean_rid)
+    return round_run_ids
 
 
 def _format_receipt_lines(heading: str, receipts: list[dict[str, Any]]) -> list[str]:
@@ -1048,7 +1145,10 @@ def _action_status(project: str, args: dict[str, Any]) -> dict[str, Any]:
                 if not child.is_dir() or not CYCLE_ID_RE.fullmatch(child.name) or not sp.is_file():
                     continue
                 try:
-                    items.append(_budget_view(json.loads(sp.read_text(encoding="utf-8")), child))
+                    raw_state = json.loads(sp.read_text(encoding="utf-8"))
+                    if isinstance(raw_state, dict):
+                        _normalize_state_paths(child, raw_state)
+                        items.append(_budget_view(raw_state, child))
                 except Exception:
                     continue
                 if len(items) >= 20:
@@ -1063,11 +1163,12 @@ def _stage_clean_reset_for_round(
     directory: Path,
     state: dict[str, Any],
     *,
+    round_num: int,
     base_ref: str | None,
     stretch_target: str | None,
     negatives: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    round_tag = f"{int(state['round']):04d}"
+    round_tag = f"{round_num:04d}"
     round_dir = _safe_path(directory, f"rounds/{round_tag}")
     round_dir.mkdir(parents=True, exist_ok=True)
     request_key_prefix = f"{state['id']}-r{round_tag}-"
@@ -1093,6 +1194,7 @@ def _stage_clean_reset_for_round(
     recalled = negatives if negatives is not None else _recall_negative_results(project)
     clean_brief_content = _render_clean_brief(
         state=state,
+        round_num=round_num,
         round_dir=round_dir,
         clean_work=clean_work,
         request_key_prefix=request_key_prefix,
@@ -1115,7 +1217,11 @@ def _action_stage_clean_reset(project: str, directory: Path, state: dict[str, An
     cycle_id = state["id"]
     if state["status"] != "active":
         raise EvidenceError("invalid_state", f"Cycle {cycle_id} is {state['status']}, not active.")
-    if int(state["round"]) <= 0:
+    if state["phase"] == "deciding":
+        target_round = int(state["round"]) + 1
+    elif state["phase"] == "executing" and int(state["round"]) > 0:
+        target_round = int(state["round"])
+    else:
         raise EvidenceError("invalid_state", "Call prepare_round before stage_clean_reset.")
     stretch_target = _normalize_stretch_target(args.get("stretch_target"))
     base_ref = _validate_clean_reset_git_ref(project, state.get("incumbent"))
@@ -1123,10 +1229,37 @@ def _action_stage_clean_reset(project: str, directory: Path, state: dict[str, An
         project,
         directory,
         state,
+        round_num=target_round,
         base_ref=base_ref,
         stretch_target=stretch_target,
     )
     return _ok_view(state, directory, **extra)
+
+
+def _action_begin_execution(directory: Path, state: dict[str, Any]) -> dict[str, Any]:
+    cycle_id = state["id"]
+    if state["status"] != "active":
+        raise EvidenceError("invalid_state", f"Cycle {cycle_id} is {state['status']}, not active.")
+    if state.get("pauseRequested"):
+        state["status"], state["phase"] = "paused", "ready"
+        _save_state(directory, state)
+        return _ok_view(state, directory)
+    if _is_exhausted(state):
+        state["status"], state["phase"] = "limited", "ready"
+        report = _safe_path(directory, "report.md")
+        if not report.exists():
+            _atomic_write(report, f"# Research Cycle {cycle_id}\n\nStopped: round or time budget exhausted.\n")
+        state["result"] = "report.md"
+        _save_state(directory, state)
+        return _ok_view(state, directory, budget_exhausted=True)
+    if state["phase"] == "executing":
+        return _ok_view(state, directory)
+    if state["phase"] != "deciding":
+        raise EvidenceError("invalid_state", "Call prepare_round before begin_execution.")
+    state["round"] = int(state["round"]) + 1
+    state["phase"] = "executing"
+    _save_state(directory, state)
+    return _ok_view(state, directory)
 
 
 def _action_set_workflow_managed(directory: Path, state: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -1147,6 +1280,8 @@ def _action_prepare_round(
     cycle_id = state["id"]
     if state["status"] != "active":
         raise EvidenceError("invalid_state", f"Cycle {cycle_id} is {state['status']}, not active.")
+    if state["phase"] == "executing":
+        raise EvidenceError("invalid_state", f"Cycle {cycle_id} is executing round {state['round']}; record_round before prepare_round.")
     clean_reset = bool(req_args.get("clean_reset", False))
     stretch_target = _normalize_stretch_target(req_args.get("stretch_target"))
     base_ref = _validate_clean_reset_git_ref(project, state.get("incumbent")) if clean_reset else None
@@ -1158,9 +1293,9 @@ def _action_prepare_round(
         state["result"] = "report.md"
         _save_state(directory, state)
         return _ok_view(state, directory, budget_exhausted=True)
-    state["round"] = int(state["round"]) + 1
+    target_round = int(state["round"]) + 1
     state["phase"] = "deciding"
-    round_tag = f"{state['round']:04d}"
+    round_tag = f"{target_round:04d}"
     round_dir = _safe_path(directory, f"rounds/{round_tag}")
     round_dir.mkdir(parents=True, exist_ok=True)
     request_key_prefix = f"{cycle_id}-r{round_tag}-"
@@ -1171,7 +1306,7 @@ def _action_prepare_round(
     prev_text = "No prior investigation."
     prev_path_str = "none"
     if isinstance(prev_rel, str):
-        prev_file = _safe_path(directory, prev_rel)
+        prev_file = _resolve_cycle_file(directory, prev_rel)
         if prev_file.is_file():
             prev_path_str = str(prev_file)
             prev_text = prev_file.read_text(encoding="utf-8")[:6000]
@@ -1187,6 +1322,7 @@ def _action_prepare_round(
                 project,
                 directory,
                 state,
+                round_num=target_round,
                 base_ref=base_ref,
                 stretch_target=stretch_target,
                 negatives=negatives,
@@ -1201,7 +1337,7 @@ def _action_prepare_round(
         (
             f"## Budget & Paths\n"
             f"- Project: `{state['project']}`\n"
-            f"- Round: {state['round']}/{state['maxRounds']} | Launches: {state['launches']}/{state['maxLaunches']} "
+            f"- Round: {target_round}/{state['maxRounds']} | Launches: {state['launches']}/{state['maxLaunches']} "
             f"| Remaining ms: {max(0, int(state['deadline']) - _now_ms())}\n"
             f"- Direction Guardrails: pivot_policy=`{policy}`, pivots={int(state.get('pivotsUsed', 0))}/{max_pivots}, "
             f"max_supplements_per_direction={max_sup}\n"
@@ -1225,6 +1361,7 @@ def _action_prepare_round(
     return _ok_view(
         state,
         directory,
+        round=target_round,
         round_dir=str(round_dir),
         observation_path=str(obs_path),
         assessment_path=str(round_dir / "assessment.md"),
@@ -1236,14 +1373,35 @@ def _action_prepare_round(
     )
 
 
+def _collect_record_run_ids(args: dict[str, Any]) -> list[str]:
+    ids: list[str] = list(args.get("run_ids") or [])
+    for field in ("incumbent", "screening_lead", "diagnostic_lead"):
+        rec = args.get(field)
+        if not isinstance(rec, dict):
+            continue
+        for extra_id in [rec.get("run_id"), *(rec.get("confirmation_run_ids") or [])]:
+            if isinstance(extra_id, str) and extra_id and extra_id not in ids:
+                ids.append(extra_id)
+    return ids
+
+
 def _action_record_round(project: str, directory: Path, state: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
-    if state["round"] <= 0:
-        raise EvidenceError("invalid_state", "Call prepare_round before record_round.")
+    if state["status"] in TERMINAL_CYCLE_STATUSES:
+        raise EvidenceError("invalid_state", f"Cannot record_round for cycle {state['id']} in terminal status {state['status']}.")
     if "contract" in args:
         raise EvidenceError("invalid_arguments", "contract is frozen at action=start and cannot be modified later.")
     clean_reset = bool(args.get("clean_reset", False))
     stretch_target = _normalize_stretch_target(args.get("stretch_target"))
-    round_num = int(state["round"])
+    if state["phase"] == "deciding":
+        round_num = int(state["round"]) + 1
+    elif state["phase"] == "executing":
+        round_num = int(state["round"])
+    elif int(state["round"]) > 0:
+        round_num = int(state["round"])
+    else:
+        raise EvidenceError("invalid_state", "Call prepare_round before record_round.")
+    if round_num <= 0:
+        raise EvidenceError("invalid_state", "Call prepare_round before record_round.")
     decision = args.get("decision")
     scope_status = args.get("scope_status")
     _validate_direction_gate(
@@ -1257,39 +1415,26 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
     _validate_incumbent_not_replayed(project, args.get("incumbent"))
     cycle_id = state["id"]
     existing = {item["key"]: dict(item) for item in state.get("requests", []) if isinstance(item, dict) and item.get("key")}
-    for key in args.get("request_keys") or []:
-        if not key.startswith(f"{cycle_id}-"):
-            raise EvidenceError("invalid_arguments", f"request_key must start with '{cycle_id}-'.")
-        existing.setdefault(key, {"key": key})
-    run_ids = list(args.get("run_ids") or [])
-    if isinstance(args.get("incumbent"), dict):
-        for extra_id in [args["incumbent"].get("run_id"), *(args["incumbent"].get("confirmation_run_ids") or [])]:
-            if isinstance(extra_id, str) and extra_id and extra_id not in run_ids:
-                run_ids.append(extra_id)
-    if run_ids:
-        service = EvidenceService(project)
-        for rid in run_ids:
-            matched_key = None
-            try:
-                k = service.state.read_run(rid).get("idempotency_key")
-                if isinstance(k, str) and k.startswith(f"{cycle_id}-"):
-                    matched_key = k
-            except Exception:
-                pass
-            key = matched_key or f"{cycle_id}-run-{rid}"
-            existing.setdefault(key, {"key": key})["runId"] = rid
+    round_run_ids = _register_real_runs(
+        project,
+        cycle_id,
+        existing,
+        _collect_record_run_ids(args),
+        list(args.get("request_keys") or []),
+    )
     state["requests"] = list(existing.values())
     state["launches"] = len(state["requests"])
+    state["round"] = round_num
     round_tag = f"{round_num:04d}"
     receipts = _lookup_requests(project, state["requests"])
     git_ref = _git_head(project)
     prev_incumbent = state.get("incumbent") if isinstance(state.get("incumbent"), dict) else None
     promoted = isinstance(args.get("incumbent"), dict)
-    _apply_incumbent(state, args.get("incumbent"), git_ref)
+    _apply_incumbent(state, args.get("incumbent"), git_ref, round_num=round_num)
     if not promoted:
-        _apply_screening_lead(state, args.get("screening_lead"), git_ref)
-    _apply_diagnostic_lead(state, args.get("diagnostic_lead"), git_ref)
-    run_records = _cycle_run_records(project, receipts, run_ids)
+        _apply_screening_lead(state, args.get("screening_lead"), git_ref, round_num=round_num)
+    _apply_diagnostic_lead(state, args.get("diagnostic_lead"), git_ref, round_num=round_num)
+    run_records = _cycle_run_records(project, receipts, round_run_ids)
     apparatus_diag = _cycle_apparatus_diagnostics(project, run_records)
     promotion_diag = _cycle_promotion_diagnostics(project, prev_incumbent, state.get("incumbent"), run_records) if promoted else None
 
@@ -1330,9 +1475,11 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
         "metric": args.get("metric") or (args.get("incumbent") or {}).get("metric"),
         "incumbent": True if promoted else None,
         "gitRef": git_ref,
-        "artifact": args.get("artifact_path"),
+        "artifact": _maybe_cycle_rel(directory, args.get("artifact_path")),
         "result": result_rel,
     }
+    if round_run_ids:
+        entry["runIds"] = round_run_ids
     if decision:
         entry["decision"] = decision
     if scope_status:
@@ -1389,9 +1536,7 @@ def _action_resume(project: str, directory: Path, state: dict[str, Any]) -> dict
 
 
 def _action_stop(project: str, directory: Path, state: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
-    state["status"], state["phase"], state["workflow_managed"] = "stopped", "ready", False
-    if args.get("reason"):
-        state["error"] = args["reason"]
+    was_terminal = state["status"] in TERMINAL_CYCLE_STATUSES
     receipts = _lookup_requests(project, state.get("requests", []))
     stop_results: list[dict[str, Any]] = []
     service = EvidenceService(project)
@@ -1401,38 +1546,60 @@ def _action_stop(project: str, directory: Path, state: dict[str, Any], args: dic
             try:
                 stop_results.append({"run_id": rid, "result": service.stop(rid)})
             except Exception as exc:
-                stop_results.append({"run_id": rid, "error": str(exc)[:200]})
-    report = _safe_path(directory, "report.md")
-    if not report.exists():
-        reason = args.get("reason") or "Stopped by user request."
-        _atomic_write(report, f"# Research Cycle {state['id']}\n\nStatus: stopped\n\n{reason}\n")
-        state["result"] = "report.md"
+                stop_results.append({"run_id": rid, "error": redact_text(str(exc))[:200]})
+    if was_terminal:
+        state["phase"], state["workflow_managed"] = "ready", False
+    else:
+        state["status"], state["phase"], state["workflow_managed"] = "stopped", "ready", False
+        if args.get("reason"):
+            state["error"] = args["reason"]
+        report = _safe_path(directory, "report.md")
+        if not report.exists():
+            reason = args.get("reason") or "Stopped by user request."
+            _atomic_write(report, f"# Research Cycle {state['id']}\n\nStatus: stopped\n\n{reason}\n")
+            state["result"] = "report.md"
     _save_state(directory, state)
     return _ok_view(state, directory, stop_receipts=stop_results)
 
 
 def _action_finish(project: str, directory: Path, state: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    if state["status"] in TERMINAL_CYCLE_STATUSES:
+        raise EvidenceError("invalid_state", f"Cannot finish cycle {state['id']} in terminal status {state['status']}.")
     if "contract" in args:
         raise EvidenceError("invalid_arguments", "contract is frozen at action=start and cannot be modified later.")
     summary = (args.get("summary") or "").strip()
     if not summary:
         raise EvidenceError("invalid_arguments", "action=finish requires a non-empty summary.")
+    finish_round = int(state["round"])
     _validate_direction_gate(
         state,
-        round_num=int(state["round"]),
+        round_num=finish_round,
         direction=args.get("direction"),
         decision=None,
         scope_status=args.get("scope_status"),
         incumbent=args.get("incumbent"),
     )
     _validate_incumbent_not_replayed(project, args.get("incumbent"))
-    need_git = (
-        (isinstance(args.get("incumbent"), dict) and not args["incumbent"].get("git_ref"))
-        or (isinstance(args.get("diagnostic_lead"), dict) and not args["diagnostic_lead"].get("git_ref"))
+    finish_candidate_ids = _collect_record_run_ids(args)
+    if finish_candidate_ids:
+        existing = {item["key"]: dict(item) for item in state.get("requests", []) if isinstance(item, dict) and item.get("key")}
+        finish_run_ids = _register_real_runs(project, state["id"], existing, finish_candidate_ids, [])
+        state["requests"] = list(existing.values())
+        state["launches"] = len(state["requests"])
+        if finish_run_ids:
+            for item in state.get("ledger") or []:
+                if isinstance(item, dict) and item.get("round") == finish_round:
+                    item["runIds"] = list(dict.fromkeys([*(item.get("runIds") or []), *finish_run_ids]))
+    need_git = any(
+        isinstance(args.get(field), dict) and not args[field].get("git_ref")
+        for field in ("incumbent", "screening_lead", "diagnostic_lead")
     )
     git_ref = _git_head(project) if need_git else None
-    _apply_incumbent(state, args.get("incumbent"), git_ref)
-    _apply_diagnostic_lead(state, args.get("diagnostic_lead"), git_ref)
+    promoted = isinstance(args.get("incumbent"), dict)
+    _apply_incumbent(state, args.get("incumbent"), git_ref, round_num=finish_round)
+    if not promoted:
+        _apply_screening_lead(state, args.get("screening_lead"), git_ref, round_num=finish_round)
+    _apply_diagnostic_lead(state, args.get("diagnostic_lead"), git_ref, round_num=finish_round)
     _save_ledger(directory, state)
     state["status"], state["phase"], state["workflow_managed"] = "completed", "ready", False
     receipts = _lookup_requests(project, state.get("requests", []))
@@ -1449,13 +1616,26 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
     report_path = _atomic_write(_safe_path(directory, "report.md"), report_text)
     report_sha = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
     rel_report = report_path.resolve().relative_to(Path(project).resolve()).as_posix()
-    valid_run_ids = [r["run_id"] for r in receipts if isinstance(r.get("run_id"), str) and r["run_id"].strip()]
+    valid_run_ids = [r["run_id"].strip() for r in receipts if isinstance(r.get("run_id"), str) and r["run_id"].strip()]
     inc = state.get("incumbent") if isinstance(state.get("incumbent"), dict) else None
     entries = _ledger_entries(state)
     claim_entries: list[dict[str, Any]] = []
+    all_claim_runs: list[str] = list(valid_run_ids)
     for entry in entries:
         rnum = entry.get("round")
-        matched_runs = [inc["runId"]] if inc and inc.get("round") == rnum and inc.get("runId") else []
+        matched_runs = [r.strip() for r in (entry.get("runIds") or []) if isinstance(r, str) and r.strip()]
+        if inc and inc.get("round") == rnum:
+            for cid_run in [inc.get("runId"), *(inc.get("confirmationRunIds") or [])]:
+                if isinstance(cid_run, str) and cid_run.strip():
+                    matched_runs.append(cid_run.strip())
+        if not matched_runs and isinstance(rnum, int):
+            r_prefixes = (f"{state['id']}-r{rnum:04d}-", f"{state['id']}-r{rnum}-")
+            for rec_item in receipts:
+                k, rid = rec_item.get("key"), rec_item.get("run_id")
+                if isinstance(k, str) and k.startswith(r_prefixes) and isinstance(rid, str) and rid.strip():
+                    matched_runs.append(rid.strip())
+        matched_runs = list(dict.fromkeys(matched_runs))
+        all_claim_runs.extend(matched_runs)
         claim_entries.append({
             "claim_id": f"R{rnum}",
             "location": f"ledger.md#round-{rnum}",
@@ -1469,6 +1649,11 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
             "artifact": entry.get("artifact"),
             "result": entry.get("result"),
         })
+    if inc:
+        for cid_run in [inc.get("runId"), *(inc.get("confirmationRunIds") or [])]:
+            if isinstance(cid_run, str) and cid_run.strip():
+                all_claim_runs.append(cid_run.strip())
+    final_run_ids = list(dict.fromkeys(all_claim_runs))
     last_entry = entries[-1] if entries else {}
     claim_entries.append({
         "claim_id": "FINAL",
@@ -1479,14 +1664,14 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
         "scope_status": last_entry.get("scopeStatus") or "original",
         "outcome": last_entry.get("outcome") or "completed",
         "metric": inc.get("metric") if inc else None,
-        "run_ids": valid_run_ids,
+        "run_ids": final_run_ids,
         "artifact": None,
         "result": rel_report,
     })
     editorial_gaps: list[str] = []
     if inc and not inc.get("runId"):
         editorial_gaps.append("incumbent_missing_managed_run_id")
-    if not valid_run_ids:
+    if not final_run_ids:
         editorial_gaps.append("no_managed_run_receipts_attached")
     claim_map_doc = {
         "schema_version": 1,
@@ -1541,22 +1726,25 @@ def call_research_cycle(args: dict[str, Any]) -> dict[str, Any]:
         cycle_id = args.get("cycle_id")
         if not cycle_id:
             raise EvidenceError("invalid_arguments", f"action={action} requires cycle_id.")
-        directory, state = _load_cycle(project, cycle_id)
-        handlers = {
-            "prepare_round": lambda: _action_prepare_round(project, directory, state, args),
-            "stage_clean_reset": lambda: _action_stage_clean_reset(project, directory, state, args),
-            "set_workflow_managed": lambda: _action_set_workflow_managed(directory, state, args),
-            "record_round": lambda: _action_record_round(project, directory, state, args),
-            "pause": lambda: _action_pause(directory, state),
-            "resume": lambda: _action_resume(project, directory, state),
-            "stop": lambda: _action_stop(project, directory, state, args),
-            "finish": lambda: _action_finish(project, directory, state, args),
-        }
-        handler = handlers.get(action)
-        if handler is None:
-            raise EvidenceError("invalid_arguments", f"Unsupported action: {action}")
-        return handler()
+        canonical, directory = _cycle_dir(project, cycle_id)
+        with _cycle_lock(directory):
+            state = _read_cycle_state(canonical, directory, cycle_id)
+            handlers = {
+                "prepare_round": lambda: _action_prepare_round(project, directory, state, args),
+                "begin_execution": lambda: _action_begin_execution(directory, state),
+                "stage_clean_reset": lambda: _action_stage_clean_reset(project, directory, state, args),
+                "set_workflow_managed": lambda: _action_set_workflow_managed(directory, state, args),
+                "record_round": lambda: _action_record_round(project, directory, state, args),
+                "pause": lambda: _action_pause(directory, state),
+                "resume": lambda: _action_resume(project, directory, state),
+                "stop": lambda: _action_stop(project, directory, state, args),
+                "finish": lambda: _action_finish(project, directory, state, args),
+            }
+            handler = handlers.get(action)
+            if handler is None:
+                raise EvidenceError("invalid_arguments", f"Unsupported action: {action}")
+            return handler()
     except EvidenceError as exc:
-        return {"ok": False, "error_type": exc.kind, "error": str(exc)[:240]}
+        return {"ok": False, "error_type": exc.kind, "error": redact_text(str(exc))[:240]}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        return {"ok": False, "error_type": "state_error", "error": str(exc)[:240]}
+        return {"ok": False, "error_type": "state_error", "error": redact_text(str(exc))[:240]}

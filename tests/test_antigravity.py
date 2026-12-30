@@ -867,13 +867,31 @@ def test_kvasir_hook_pre_tool_use_and_stop_guards(tmp_path):
         })
         assert denied["decision"] == "deny", f"Expected deny for project={bad_project}"
 
-    # PreToolUse call_mcp_tool: active research-cycle RunTracker (prefix, concurrency, budget, retry).
+    def _live_worker_identity() -> dict[str, object]:
+        pid = os.getpid()
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        return {
+            "pid": pid,
+            "start": stat_txt[stat_txt.rfind(")") + 2:].split()[19],
+            "boot": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip(),
+        }
+
+    # Custom plugin ServerName is guarded identically to kvasir-agent_core.
+    custom_denied = run_hook({
+        "hookEventName": "PreToolUse", "cwd": str(project),
+        "toolCall": {"id": "t5b", "name": "call_mcp_tool", "args": {
+            "ServerName": f"{plugin_root.name}_core", "ToolName": "ka_research_status", "Arguments": {"project": str(plugin_root)},
+        }},
+    })
+    assert custom_denied["decision"] == "deny"
+
+    # PreToolUse call_mcp_tool: active research-cycle RunTracker (prefix, concurrency, worker liveness, deadline, budget, retry).
     cid = "c_0123456789abcdef"
     state_path = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
     state_path.parent.mkdir(parents=True)
     state_data = {
         "version": 1, "id": cid, "project": str(project), "status": "active", "phase": "deciding",
-        "round": 1, "maxRounds": 4, "launches": 0, "maxLaunches": 1, "requests": [], "pauseRequested": False,
+        "round": 1, "maxRounds": 4, "launches": 0, "maxLaunches": 2, "requests": [], "pauseRequested": False,
     }
     state_path.write_text(json.dumps(state_data), encoding="utf-8")
 
@@ -892,17 +910,37 @@ def test_kvasir_hook_pre_tool_use_and_stop_guards(tmp_path):
 
     run_file = project / "Kvasir-agent" / "runs" / "r_owned1" / "run.json"
     run_file.parent.mkdir(parents=True)
-    run_file.write_text(json.dumps({"run_id": "r_owned1", "status": "running", "idempotency_key": f"{cid}-r0001-exp1"}), encoding="utf-8")
+    run_file.write_text(
+        json.dumps({"run_id": "r_owned1", "status": "running", "idempotency_key": f"{cid}-r0001-exp1", "worker": _live_worker_identity()}),
+        encoding="utf-8",
+    )
     in_flight = mcp_run(f"{cid}-r0001-exp2")
     assert in_flight["decision"] == "deny" and "r_owned1" in in_flight["reason"]
     assert mcp_run(f"{cid}-r0001-exp1") == {}
 
+    # Dead worker PID does not permanently block future launches in the cycle.
+    run_file.write_text(
+        json.dumps({"run_id": "r_owned1", "status": "running", "idempotency_key": f"{cid}-r0001-exp1", "worker": {"pid": 999999999, "start": "0", "boot": "dead"}}),
+        encoding="utf-8",
+    )
+    assert mcp_run(f"{cid}-r0001-exp2") == {}
+
+    state_data["maxLaunches"] = 1
+    state_path.write_text(json.dumps(state_data), encoding="utf-8")
     run_file.write_text(json.dumps({"run_id": "r_owned1", "status": "completed", "idempotency_key": f"{cid}-r0001-exp1"}), encoding="utf-8")
     exhausted = mcp_run(f"{cid}-r0001-exp2")
     assert exhausted["decision"] == "deny" and "budget exhausted" in exhausted["reason"]
     assert mcp_run(f"{cid}-r0001-exp1") == {}
 
-    # Stop hook: respects terminationReason, continuationActive, debounce, workflow_managed, and uncollected Delphi.
+    # Expired active cycle ignores unrelated experiments while denying runs using its expired prefix.
+    expired_state = {**state_data, "deadline": 1}
+    state_path.write_text(json.dumps(expired_state), encoding="utf-8")
+    assert mcp_run("standalone-exp-1") == {}
+    expired_deny = mcp_run(f"{cid}-r0001-exp3")
+    assert expired_deny["decision"] == "deny" and "deadline" in expired_deny["reason"]
+    state_path.write_text(json.dumps(state_data), encoding="utf-8")
+
+    # Stop hook: respects terminationReason, continuationActive, fullyIdle, debounce, workflow_managed, and uncollected Delphi.
     stop_base = {
         "hookEventName": "Stop", "cwd": str(project), "workspacePaths": [str(project)],
         "artifactDirectoryPath": str(artifacts), "conversationId": "conv-1",
@@ -910,6 +948,7 @@ def test_kvasir_hook_pre_tool_use_and_stop_guards(tmp_path):
     }
     assert run_hook({**stop_base, "terminationReason": "USER_CANCELED"}) == {}
     assert run_hook({**stop_base, "continuationActive": True}) == {}
+    assert run_hook({**stop_base, "fullyIdle": False}) == {}
 
     first_stop = run_hook(stop_base)
     assert first_stop["decision"] == "continue" and cid in first_stop["reason"]
@@ -933,6 +972,7 @@ def test_kvasir_hook_pre_tool_use_and_stop_guards(tmp_path):
             "insert into deliveries values(?,?,?,?)",
             ("idea_spark", "room_1", "art_1", json.dumps({"collected": False, "native_status": "ended", "file_path": str(deliverable)})),
         )
+    assert run_hook({**stop_base, "fullyIdle": False}) == {}
     delphi_stop = run_hook(stop_base)
     assert delphi_stop["decision"] == "continue" and "art_1" in delphi_stop["reason"] and "collect" in delphi_stop["reason"]
     assert run_hook(stop_base) == {}
@@ -943,3 +983,113 @@ def test_kvasir_hook_pre_tool_use_and_stop_guards(tmp_path):
             (json.dumps({"collected": True, "native_status": "ended", "file_path": str(deliverable)}),),
         )
     assert run_hook(stop_base) == {}
+
+    # Special URI characters (?, #, %) in project paths open SQLite read-only cleanly.
+    special_proj = tmp_path / "proj?q#1%20x"
+    sp_db = special_proj / ".kvasir" / "delphi" / "mcp" / "coordination.sqlite3"
+    sp_db.parent.mkdir(parents=True)
+    sp_deliv = special_proj / ".kvasir" / "delphi" / "d.md"
+    sp_deliv.write_text("body\n", encoding="utf-8")
+    with sqlite3.connect(sp_db) as conn:
+        conn.executescript(
+            "create table deliveries(workflow text, scope text, delivery_id text, data_json text);"
+            "create table handoff_events(sequence integer primary key autoincrement, workflow text, scope text, kind text, delivery_id text, data_json text);"
+        )
+        conn.execute(
+            "insert into deliveries values(?,?,?,?)",
+            ("idea_spark", "r1", "art_uri", json.dumps({"collected": False, "native_status": "ended", "file_path": str(sp_deliv)})),
+        )
+    sp_stop = run_hook({**stop_base, "cwd": str(special_proj), "workspacePaths": [str(special_proj)], "conversationId": "conv-uri"})
+    assert sp_stop["decision"] == "continue" and "art_uri" in sp_stop["reason"]
+
+
+def test_agy_cycle_store_cross_host_paths_budget_terminals_and_smoke_redaction(tmp_path):
+    project, raw_call = _init_agy_cycle_caller(tmp_path)
+
+    def call_cycle(args: dict) -> dict:
+        return raw_call(args)["structuredContent"]
+
+    env = {**os.environ, "KVASIR_SOURCE_ROOT": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+
+    # 1. prepare_round does not burn budget on duplicate call, pre-executor pause+resume on final round, or finish.
+    c1 = call_cycle({"project": str(project), "action": "start", "goal": "Single round resume test", "rounds": 1})["cycle_id"]
+    p1a = call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c1})
+    p1b = call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c1})
+    assert p1a["round"] == 1 and p1b["round"] == 1
+    assert call_cycle({"project": str(project), "action": "status", "cycle_id": c1})["round"] == 0
+    assert call_cycle({"project": str(project), "action": "pause", "cycle_id": c1})["status"] == "paused"
+    resumed = call_cycle({"project": str(project), "action": "resume", "cycle_id": c1})
+    assert resumed["ok"] is True and resumed["status"] == "active"
+
+    # Cross-host state.json: Pi-style absolute path inside cycle_dir works; escaping path fails invalid_path.
+    c1_dir = project / "Kvasir-agent" / "research" / "cycles" / c1
+    r0_res = c1_dir / "rounds" / "0001" / "result.md"
+    r0_res.parent.mkdir(parents=True, exist_ok=True)
+    r0_res.write_text("# Pi Prior Result\npi-cross-host-sentinel\n", encoding="utf-8")
+    sp1 = c1_dir / "state.json"
+    st_raw = json.loads(sp1.read_text(encoding="utf-8"))
+    st_raw["result"] = str(r0_res)
+    sp1.write_text(json.dumps(st_raw, indent=2), encoding="utf-8")
+    p_cross = call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c1})
+    assert p_cross["ok"] is True
+    assert "pi-cross-host-sentinel" in Path(p_cross["observation_path"]).read_text(encoding="utf-8")
+    assert json.loads(sp1.read_text(encoding="utf-8"))["result"] == "rounds/0001/result.md"
+
+    st_bad = json.loads(sp1.read_text(encoding="utf-8"))
+    st_bad["result"] = "/etc/passwd"
+    sp1.write_text(json.dumps(st_bad, indent=2), encoding="utf-8")
+    bad_path = raw_call({"project": str(project), "action": "prepare_round", "cycle_id": c1})
+    assert bad_path["isError"] is True and bad_path["structuredContent"]["error_type"] == "invalid_path"
+
+    st_bad["result"] = "rounds/0001/result.md"
+    sp1.write_text(json.dumps(st_bad, indent=2), encoding="utf-8")
+
+    # 2. Invented run_ids never fabricate requests; invalid incumbent.run_id rejected by schema.
+    bad_rid = raw_call({
+        "project": str(project), "action": "record_round", "cycle_id": c1, "summary": "bad",
+        "incumbent": {"summary": "x", "run_id": "../escape"},
+    })
+    assert bad_rid["isError"] is True and bad_rid["structuredContent"]["error_type"] == "invalid_arguments"
+
+    # begin_execution enters phase="executing" so pause keeps status="active" until record_round.
+    bex = call_cycle({"project": str(project), "action": "begin_execution", "cycle_id": c1})
+    assert bex["ok"] is True and bex["phase"] == "executing" and bex["round"] == 1
+    p_mid = call_cycle({"project": str(project), "action": "pause", "cycle_id": c1})
+    assert p_mid["status"] == "active" and p_mid["pause_requested"] is True
+    rec1 = call_cycle({
+        "project": str(project), "action": "record_round", "cycle_id": c1,
+        "summary": "Done with ghost id", "run_ids": ["r_nonexistent_ghost"],
+    })
+    assert rec1["ok"] is True and rec1["launches"] == 0 and rec1["status"] == "paused"
+
+    # 3. Terminal status preservation: finish -> stop keeps completed; record_round/finish reject terminal status.
+    fin = call_cycle({"project": str(project), "action": "finish", "cycle_id": c1, "summary": "Completed cleanly."})
+    assert fin["ok"] is True and fin["status"] == "completed"
+    stopped_after = call_cycle({"project": str(project), "action": "stop", "cycle_id": c1, "reason": "late stop"})
+    assert stopped_after["ok"] is True and stopped_after["status"] == "completed"
+    assert raw_call({"project": str(project), "action": "record_round", "cycle_id": c1, "summary": "late"})["isError"] is True
+    assert raw_call({"project": str(project), "action": "finish", "cycle_id": c1, "summary": "late"})["isError"] is True
+
+    # 4. --smoke call supports --stdin, --json-file, and redacts secrets on error.
+    req_file = tmp_path / "smoke_req.json"
+    req_file.write_text(json.dumps({"project": str(project), "action": "status", "cycle_id": c1}), encoding="utf-8")
+    proc_file = subprocess.run(
+        [sys.executable, str(MCP_SCRIPT), "--smoke", "call", "ka_research_cycle", "--json-file", str(req_file)],
+        env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert proc_file.returncode == 0 and json.loads(proc_file.stdout)["cycle_id"] == c1
+
+    proc_stdin = subprocess.run(
+        [sys.executable, str(MCP_SCRIPT), "--smoke", "call", "ka_research_cycle", "--stdin"],
+        input=json.dumps({"project": str(project), "action": "status", "cycle_id": c1}),
+        env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert proc_stdin.returncode == 0 and json.loads(proc_stdin.stdout)["cycle_id"] == c1
+
+    proc_err = subprocess.run(
+        [sys.executable, str(MCP_SCRIPT), "--smoke", "call", "ka_research_cycle", "--json-file", str(tmp_path / "missing-sk-1234567890abcdef123456.json")],
+        env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert proc_err.returncode == 1
+    err_doc = json.loads(proc_err.stdout)
+    assert err_doc["ok"] is False and "sk-1234567890abcdef123456" not in err_doc["error"] and "[REDACTED]" in err_doc["error"]

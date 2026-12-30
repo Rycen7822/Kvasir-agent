@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any, Iterator
+from urllib.parse import quote
 
 BIN_DIR = Path(__file__).resolve().parent
 PLUGIN_DIR = BIN_DIR.parent
@@ -67,17 +69,47 @@ def _tool_args(payload: dict[str, Any]) -> dict[str, Any] | None:
     return args if isinstance(args, dict) else None
 
 
-def _resolve_source_root() -> Path | None:
+def resolve_source_root(bin_dir: Path | None = None) -> Path | None:
+    base = (bin_dir or BIN_DIR).resolve()
     if (env_root := os.environ.get("KVASIR_SOURCE_ROOT", "").strip()):
         return _resolve_path(env_root)
-    if len(BIN_DIR.parents) >= 3 and (BIN_DIR.parents[2] / "kvasir_agent").is_dir():
-        return BIN_DIR.parents[2]
-    cfg = _read_json_dict(PLUGIN_DIR / "mcp_config.json")
+    if len(base.parents) >= 3 and (base.parents[2] / "kvasir_agent").is_dir():
+        return base.parents[2]
+    cfg = _read_json_dict(base.parent / "mcp_config.json")
     if cfg:
         core_env = ((cfg.get("mcpServers") or {}).get("core") or {}).get("env")
         if isinstance(core_env, dict):
             return _resolve_path(core_env.get("KVASIR_SOURCE_ROOT"))
     return None
+
+
+def _process_identity(pid: Any) -> dict[str, Any] | None:
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return None
+        text = Path(f"/proc/{pid_int}/stat").read_text(encoding="utf-8")
+        fields = text[text.rfind(")") + 2:].split()
+        if fields[0] == "Z":
+            return None
+        return {
+            "pid": pid_int,
+            "start": fields[19],
+            "boot": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip(),
+        }
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def _worker_alive(identity: Any) -> bool:
+    return bool(isinstance(identity, dict) and identity and _process_identity(identity.get("pid")) == identity)
+
+
+def _is_cycle_expired(state: dict[str, Any]) -> bool:
+    deadline = state.get("deadline")
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+        return False
+    return int(time.time() * 1000) >= int(deadline)
 
 
 def _candidate_roots(payload: dict[str, Any]) -> list[Path]:
@@ -135,7 +167,7 @@ def handle_pre_read_file(payload: dict[str, Any]) -> dict[str, Any]:
             f"Parsed Docling Markdown already exists at: {existing} — "
             "read that paper.md (and sibling tables/*.md, figures/*.png) instead."
         )
-    source_root = _resolve_source_root()
+    source_root = resolve_source_root()
     script_path = source_root / "skills" / "docling" / "scripts" / "read_paper.py" if source_root is not None else None
     script_hint = str(script_path) if script_path is not None and script_path.is_file() else "<docling_skill>/scripts/read_paper.py"
     return _deny(
@@ -149,7 +181,7 @@ def _is_forbidden_project_dir(project_dir: Path, tool_name: str | None = None) -
     env_plugin = _resolve_path(os.environ.get("PLUGIN_ROOT"))
     if any(project_dir.is_relative_to(root) for root in (env_plugin, PLUGIN_DIR) if root is not None):
         return True
-    source_root = _resolve_source_root()
+    source_root = resolve_source_root()
     if source_root is None or not project_dir.is_relative_to(source_root):
         return False
     import tempfile
@@ -166,7 +198,7 @@ def _is_forbidden_project_dir(project_dir: Path, tool_name: str | None = None) -
     return not any(part in {".work", "tmp", "temp"} for part in project_dir.relative_to(source_root).parts)
 
 
-def _load_active_cycles(project_dir: Path, phases: set[str]) -> list[tuple[float, dict[str, Any]]]:
+def _load_active_cycles(project_dir: Path, phases: set[str], *, include_expired: bool = False) -> list[tuple[float, dict[str, Any]]]:
     cycles_dir = project_dir / "Kvasir-agent" / "research" / "cycles"
     found: list[tuple[float, dict[str, Any]]] = []
     for entry in _iter_subdirs(cycles_dir):
@@ -177,27 +209,39 @@ def _load_active_cycles(project_dir: Path, phases: set[str]) -> list[tuple[float
             continue
         state = _read_json_dict(state_path)
         if state and isinstance(state.get("id"), str) and state.get("status") == "active" and state.get("phase") in phases:
+            if not include_expired and _is_cycle_expired(state):
+                continue
             found.append((mtime, state))
     found.sort(key=lambda item: item[0], reverse=True)
     return found
 
 
 def _check_active_cycle_run_tracker(project_dir: Path, arguments: dict[str, Any]) -> dict[str, Any]:
-    active = _load_active_cycles(project_dir, {"deciding", "executing"})
-    if not active:
-        return {}
     idem_key = arguments.get("idempotency_key")
-    target_state = next(
-        (state for _, state in active if isinstance(idem_key, str) and idem_key.startswith(f"{state['id']}-")),
-        active[0][1],
+    all_active = _load_active_cycles(project_dir, {"deciding", "executing"}, include_expired=True)
+    if not all_active:
+        return {}
+    matched = next(
+        (state for _, state in all_active if isinstance(idem_key, str) and idem_key.startswith(f"{state['id']}-")),
+        None,
     )
+    if matched is not None and _is_cycle_expired(matched):
+        return _deny(
+            f"Active research cycle {matched['id']} time budget exhausted (deadline passed); "
+            "record_round, stop, or finish the cycle before launching another run."
+        )
+    live_active = [item for item in all_active if not _is_cycle_expired(item[1])]
+    if not live_active:
+        return {}
+    target_state = matched if matched is not None else live_active[0][1]
     cycle_id = str(target_state["id"])
     round_num = int(target_state.get("round", 0) or 0)
+    hint_round = round_num + 1 if target_state.get("phase") == "deciding" and round_num == 0 else max(1, round_num)
     prefix = f"{cycle_id}-"
     if not isinstance(idem_key, str) or not idem_key.startswith(prefix):
         return _deny(
             f"Active research cycle {cycle_id} requires `idempotency_key` to start with "
-            f"'{prefix}' (e.g. '{cycle_id}-r{round_num:04d}-exp1')."
+            f"'{prefix}' (e.g. '{cycle_id}-r{hint_round:04d}-exp1')."
         )
 
     owned_keys: set[str] = set()
@@ -231,7 +275,7 @@ def _check_active_cycle_run_tracker(project_dir: Path, arguments: dict[str, Any]
             if isinstance(rec_id, str) and rec_id:
                 key_to_run_id.setdefault(rec_key, rec_id)
         status = str(rec.get("status") or "")
-        if status and status not in TERMINAL_RUN_STATUSES:
+        if status and status not in TERMINAL_RUN_STATUSES and _worker_alive(rec.get("worker")):
             active_runs.append((str(rec_id), status, rec_key if isinstance(rec_key, str) else None))
 
     existing_run_id = key_to_run_id.get(idem_key)
@@ -254,25 +298,31 @@ def _check_active_cycle_run_tracker(project_dir: Path, arguments: dict[str, Any]
 
 def handle_pre_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
     args = _tool_args(payload)
-    if args is None or args.get("ServerName") != "kvasir-agent_core":
+    if args is None:
+        return {}
+    allowed_servers = {"kvasir-agent_core", f"{PLUGIN_DIR.name}_core"}
+    if (env_plugin := _resolve_path(os.environ.get("PLUGIN_ROOT"))) is not None:
+        allowed_servers.add(f"{env_plugin.name}_core")
+    server_name = args.get("ServerName")
+    if not isinstance(server_name, str) or server_name not in allowed_servers:
         return {}
     arguments = args.get("Arguments")
     if not isinstance(arguments, dict):
         return {}
     project_raw = arguments.get("project")
     if not isinstance(project_raw, str) or not project_raw.strip():
-        return _deny("kvasir-agent_core requires `project` to be an existing absolute directory path.")
+        return _deny(f"{server_name} requires `project` to be an existing absolute directory path.")
     project_path = Path(project_raw)
     if not project_path.is_absolute() or not project_path.is_dir():
-        return _deny(f"kvasir-agent_core requires `project` to be an existing absolute directory (got: {project_raw}).")
+        return _deny(f"{server_name} requires `project` to be an existing absolute directory (got: {project_raw}).")
     try:
         project_dir = project_path.resolve()
     except OSError:
-        return _deny(f"kvasir-agent_core could not resolve `project` directory: {project_raw}.")
+        return _deny(f"{server_name} could not resolve `project` directory: {project_raw}.")
     tool_name = args.get("ToolName") if isinstance(args.get("ToolName"), str) else None
     if _is_forbidden_project_dir(project_dir, tool_name=tool_name):
         return _deny(
-            f"Blocked kvasir-agent_core call: `project` ({project_dir}) points inside the Kvasir "
+            f"Blocked {server_name} call: `project` ({project_dir}) points inside the Kvasir "
             "plugin/source installation directory. Pass the target research project directory instead."
         )
     if tool_name == "ka_experiment" and arguments.get("action") == "run":
@@ -289,7 +339,8 @@ def _scan_uncollected_delphi(project_dir: Path) -> list[tuple[str, str]]:
     results: list[tuple[str, str]] = []
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        db_uri = f"file:{quote(str(db_path.resolve()), safe='/')}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
         finished_scopes: set[tuple[str, str]] = set()
         try:
             for wf, sc, raw in conn.execute("select workflow, scope, data_json from handoff_events where kind='workflow_change'"):
@@ -336,7 +387,11 @@ def _read_guard_state(guard_path: Path) -> dict[str, str]:
 
 
 def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
-    if payload.get("terminationReason") != "NO_TOOL_CALL" or bool(payload.get("continuationActive")):
+    if (
+        payload.get("terminationReason") != "NO_TOOL_CALL"
+        or bool(payload.get("continuationActive"))
+        or payload.get("fullyIdle") is False
+    ):
         return {}
 
     findings: list[tuple[str, str]] = []

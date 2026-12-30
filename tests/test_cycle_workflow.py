@@ -145,6 +145,7 @@ def test_workflow_base_module_reexports_and_stdlib_only():
 
     wf_source = CYCLE_WORKFLOW_WF.read_text(encoding="utf-8")
     compile(wf_source, str(CYCLE_WORKFLOW_WF), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    assert "print(json.dumps(_result" in wf_source
 
 
 def test_cycle_store_workflow_launch_stage_clean_reset_and_workflow_managed(tmp_path):
@@ -621,3 +622,245 @@ def test_cycle_workflow_pause_exit_and_clean_claim_map_verification(tmp_path):
     assert budget_summary["exit_reason"] == "budget_exhausted"
     assert budget_summary["rounds_executed"] == 1
     assert json.loads(budget_state_path.read_text(encoding="utf-8"))["workflow_managed"] is False
+
+
+def test_cycle_workflow_resilience_multiround_claim_map_e2big_and_stop_before_finish(tmp_path):
+    cycle_wf = _load_module(CYCLE_WORKFLOW_PY, "_test_cycle_workflow_mod3")
+
+    # 1. Multi-round cycle: non-padded prefix, real evidence_status, invented ID filtering,
+    #    multi-guardrail retry with confirmation_run_ids stripping, >100k CJK summary, and clean multi-round claim map.
+    project = tmp_path / "wf-resilient-proj"
+    _init_project(project)
+    spec_rel = _setup_managed_run_specs(project, sleep_seconds=0.05)
+    started = _mcp_call(
+        "ka_research_cycle",
+        {
+            "project": str(project),
+            "action": "start",
+            "goal": "Verify resilient multi-round workflow",
+            "rounds": 4,
+            "contract": {"pivot_policy": "fixed_method"},
+        },
+    )
+    assert started["ok"] is True, started
+    cid = started["cycle_id"]
+    state_path = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
+    exec_phases: list[str] = []
+    launched_ids: list[str] = []
+
+    def resilient_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nRun round 1.\n"}
+            if role == "R1 Actor":
+                return {
+                    "action": "execute",
+                    "direction": "m1",
+                    "intent": "explore_new",
+                    "decision": "pivot",
+                    "scope_status": "narrowed_diagnostic",
+                    "work_order": "Run experiment 1.",
+                }
+            if role == "R1 Executor":
+                exec_phases.append(json.loads(state_path.read_text(encoding="utf-8"))["phase"])
+                res = call_tool(
+                    "ka_experiment",
+                    {"project": str(project), "action": "run", "spec_path": spec_rel, "idempotency_key": f"{cid}-r1-custom"},
+                )
+                assert res["ok"] is True, res
+                launched_ids.append(res["run_id"])
+                return {
+                    "summary": "测" * 100_000,
+                    "outcome": "established",
+                    "run_ids": ["r_hallucinated_999"],
+                    "request_keys": [f"{cid}-r1-fake"],
+                    "incumbent": {
+                        "summary": "Narrowed candidate",
+                        "run_id": res["run_id"],
+                        "confirmation_run_ids": [res["run_id"], "r_hallucinated_confirm"],
+                    },
+                    "negative_result": {
+                        "title": "Ghost run filter check",
+                        "observation": "Observed variance.",
+                        "scope": "Subset",
+                        "explanation": "Small split.",
+                        "run_ids": [res["run_id"], "r_hallucinated_neg"],
+                    },
+                }
+            if role == "R2 Critic":
+                return {"assessment_markdown": "## Assessment\nRun round 2.\n"}
+            if role == "R2 Actor":
+                return {
+                    "action": "execute",
+                    "direction": "m1",
+                    "intent": "verify_robustness",
+                    "decision": "continue",
+                    "scope_status": "original",
+                    "work_order": "Run experiment 2.",
+                }
+            if role == "R2 Executor":
+                res = call_tool(
+                    "ka_experiment",
+                    {"project": str(project), "action": "run", "spec_path": spec_rel, "idempotency_key": f"{cid}-r0002-exp2"},
+                )
+                assert res["ok"] is True, res
+                launched_ids.append(res["run_id"])
+                return {
+                    "summary": "Confirmed original scope.",
+                    "outcome": "established",
+                    "incumbent": {
+                        "summary": "Confirmed M1",
+                        "metric": "score=0.85",
+                        "run_id": res["run_id"],
+                        "confirmation_run_ids": [launched_ids[0]],
+                    },
+                }
+            if role == "R3 Critic":
+                return {"assessment_markdown": "## Assessment\nFinish.\n"}
+            if role == "R3 Actor":
+                return {
+                    "action": "finish",
+                    "scope_status": "narrowed_diagnostic",
+                    "summary": "Finished after two backed rounds.",
+                    "incumbent": {
+                        "summary": "Should demote in finish",
+                        "run_id": launched_ids[1],
+                        "confirmation_run_ids": [launched_ids[0]],
+                    },
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _run()
+
+    res = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**started["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=resilient_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-resilient",
+            step_index=4,
+        )
+    )
+    assert res["ok"] is True, res
+    assert res["status"] == "completed" and res["round"] == 2 and res["rounds_executed"] == 2
+    assert exec_phases == ["executing"]
+    assert res["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
+    assert len(res["registered_negative_results"]) == 1 and res["registered_negative_results"][0]["ok"] is True
+
+    st = _mcp_call("ka_research_cycle", {"project": str(project), "action": "status", "cycle_id": cid})
+    assert st["launches"] == 2
+    assert all(r.get("evidence_status") is not None for r in st["requests"])
+    cm = json.loads(Path(res["claim_map_path"]).read_text(encoding="utf-8"))
+    by_claim = {c["claim_id"]: c for c in cm["claims"]}
+    assert launched_ids[0] in by_claim["R1"]["run_ids"]
+    assert launched_ids[1] in by_claim["R2"]["run_ids"] and launched_ids[0] in by_claim["R2"]["run_ids"]
+
+    # 2. External stop during Critic/Actor prevents finish from resurrecting cycle to completed.
+    project_stop = tmp_path / "wf-stop-before-finish"
+    _init_project(project_stop)
+    st_stop = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_stop), "action": "start", "goal": "Verify stop before finish", "rounds": 2},
+    )
+    cid_stop = st_stop["cycle_id"]
+
+    def stop_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nStopping.\n"}
+            if role == "R1 Actor":
+                stopped = _mcp_call(
+                    "ka_research_cycle",
+                    {"project": str(project_stop), "action": "stop", "cycle_id": cid_stop, "reason": "user abort"},
+                )
+                assert stopped["ok"] is True and stopped["status"] == "stopped"
+                return {"action": "finish", "summary": "Should not overwrite stopped status."}
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _run()
+
+    stop_res = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**st_stop["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=stop_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-stop-finish",
+            step_index=5,
+        )
+    )
+    assert stop_res["ok"] is True
+    assert stop_res["status"] == "stopped" and stop_res["exit_reason"] == "stopped"
+
+    # 3. replayed_incumbent_forbidden demotes incumbent -> screening_lead (stripping confirmation_run_ids) cleanly.
+    project_rep = tmp_path / "wf-replay-demote"
+    _init_project(project_rep)
+    base_spec_rel = _setup_managed_run_specs(project_rep, sleep_seconds=0.05)
+    up_res = call_tool(
+        "ka_experiment",
+        {"project": str(project_rep), "action": "run", "spec_path": base_spec_rel, "idempotency_key": "up-1"},
+    )
+    assert up_res["ok"] is True
+    for _ in range(100):
+        if call_tool("ka_research_status", {"project": str(project_rep), "run_id": up_res["run_id"]})["status"] == "completed":
+            break
+        import time as _time
+        _time.sleep(0.05)
+    rep_spec = json.loads((project_rep / base_spec_rel).read_text(encoding="utf-8"))
+    rep_spec["schema_version"] = 2
+    rep_spec["result_origin"] = {"kind": "replayed", "source_run_id": up_res["run_id"]}
+    (project_rep / "rep_spec.json").write_text(json.dumps(rep_spec, indent=2), encoding="utf-8")
+    st_rep = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_rep), "action": "start", "goal": "Verify replay demotion", "rounds": 2},
+    )
+    cid_rep = st_rep["cycle_id"]
+    rep_run_id: list[str] = []
+
+    def replay_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nScreen via replay.\n"}
+            if role == "R1 Actor":
+                return {"action": "execute", "direction": "m1", "intent": "explore_new", "work_order": "Run replay."}
+            if role == "R1 Executor":
+                rr = call_tool(
+                    "ka_experiment",
+                    {"project": str(project_rep), "action": "run", "spec_path": "rep_spec.json", "idempotency_key": f"{cid_rep}-r1-rep"},
+                )
+                assert rr["ok"] is True, rr
+                rep_run_id.append(rr["run_id"])
+                return {
+                    "summary": "Replayed screening hit.",
+                    "outcome": "exploratory",
+                    "incumbent": {"summary": "Replay candidate", "run_id": rr["run_id"], "confirmation_run_ids": [rr["run_id"]]},
+                }
+            if role == "R2 Critic":
+                return {"assessment_markdown": "## Assessment\nDone.\n"}
+            if role == "R2 Actor":
+                return {"action": "finish", "summary": "Completed after replay demotion."}
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _run()
+
+    rep_res = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**st_rep["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=replay_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-replay",
+            step_index=6,
+        )
+    )
+    assert rep_res["ok"] is True and rep_res["status"] == "completed"
+    rep_state = json.loads((project_rep / "Kvasir-agent" / "research" / "cycles" / cid_rep / "state.json").read_text(encoding="utf-8"))
+    assert rep_state.get("incumbent") is None
+    assert rep_state["screeningLead"]["runId"] == rep_run_id[0]

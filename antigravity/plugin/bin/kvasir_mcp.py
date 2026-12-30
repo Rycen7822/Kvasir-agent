@@ -4,38 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import sys
 from typing import Any, TextIO, cast
 
 BIN_DIR = Path(__file__).resolve().parent
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
 
+from kvasir_hook import resolve_source_root  # noqa: E402
 
-def _resolve_source_root() -> Path | None:
-    env_root = os.environ.get("KVASIR_SOURCE_ROOT", "").strip()
-    if env_root:
-        return Path(env_root).expanduser().resolve()
-    if len(BIN_DIR.parents) >= 3:
-        candidate = BIN_DIR.parents[2]
-        if (candidate / "kvasir_agent").is_dir():
-            return candidate
-    sibling_cfg = BIN_DIR.parent / "mcp_config.json"
-    if sibling_cfg.is_file():
-        try:
-            cfg = json.loads(sibling_cfg.read_text(encoding="utf-8"))
-            cfg_root = cfg.get("mcpServers", {}).get("core", {}).get("env", {}).get("KVASIR_SOURCE_ROOT", "")
-            if isinstance(cfg_root, str) and cfg_root.strip():
-                return Path(cfg_root).expanduser().resolve()
-        except (OSError, ValueError, AttributeError):
-            pass
-    return None
-
-
-SOURCE_ROOT = _resolve_source_root()
-for path_entry in (str(BIN_DIR), str(SOURCE_ROOT) if SOURCE_ROOT is not None else ""):
-    if path_entry and path_entry not in sys.path:
-        sys.path.insert(0, path_entry)
+SOURCE_ROOT = resolve_source_root(BIN_DIR)
+if SOURCE_ROOT is not None and str(SOURCE_ROOT) not in sys.path:
+    sys.path.insert(0, str(SOURCE_ROOT))
 
 from cycle_store import CYCLE_TOOL_DEFINITION, call_research_cycle  # noqa: E402
 from kvasir_agent.api import (  # noqa: E402
@@ -162,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--smoke",
         nargs=argparse.REMAINDER,
-        help="Run smoke check: initialize | tools/list | call <tool> <json>",
+        help="Run smoke check: initialize | tools/list | call <tool> [<json> | --stdin | --json-file <path>]",
     )
     args = parser.parse_args(argv)
     if args.smoke is not None:
@@ -173,11 +154,27 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(list_tools_payload(), ensure_ascii=False))
             return 0
         if args.smoke[0] == "call" and len(args.smoke) >= 2:
-            tool_args = json.loads(args.smoke[2]) if len(args.smoke) >= 3 else {}
-            result = dispatch_tool(args.smoke[1], tool_args)
+            try:
+                tool_name, rest = args.smoke[1], args.smoke[2:]
+                if not rest:
+                    raw_args: Any = {}
+                elif rest == ["--stdin"]:
+                    raw_text = sys.stdin.read().strip()
+                    raw_args = json.loads(raw_text) if raw_text else {}
+                elif len(rest) == 2 and rest[0] == "--json-file":
+                    raw_args = json.loads(Path(rest[1]).read_text(encoding="utf-8"))
+                elif len(rest) == 1 and not rest[0].startswith("--"):
+                    raw_args = json.loads(rest[0])
+                else:
+                    raise ValueError("Expected --smoke call <tool> [<json> | --stdin | --json-file <path>]")
+                if not isinstance(raw_args, dict):
+                    raise ValueError("Tool arguments must be a JSON object")
+                result = dispatch_tool(tool_name, raw_args)
+            except Exception as exc:
+                result = {"ok": False, "error_type": "smoke_error", "error": redact_text(str(exc))[:240]}
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result.get("ok") else 1
-        raise SystemExit("--smoke expects: initialize | tools/list | call <tool> [json]")
+        raise SystemExit("--smoke expects: initialize | tools/list | call <tool> [<json> | --stdin | --json-file <path>]")
     return run_stdio()
 
 

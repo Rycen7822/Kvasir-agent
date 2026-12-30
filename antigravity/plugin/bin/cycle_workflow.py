@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any, Callable
 
 
@@ -54,8 +55,13 @@ VALID_INTENTS = {
 VALID_OUTCOMES = {"completed", "established", "exploratory", "inconclusive", "refuted", "stalled", "failed", "partial"}
 VALID_DECISIONS = {"continue", "supplement", "pivot", "stop_inconclusive", "stop_refuted"}
 VALID_SCOPE_STATUSES = {"original", "narrowed_diagnostic", "secondary_only"}
+TERMINAL_CYCLE_STATUSES = {"stopped", "completed", "limited"}
 GUARDRAIL_ERROR_TYPES = {
-    "pivot_not_allowed", "pivot_limit_reached", "supplement_limit_reached", "scope_narrowed_incumbent",
+    "pivot_not_allowed",
+    "pivot_limit_reached",
+    "supplement_limit_reached",
+    "scope_narrowed_incumbent",
+    "replayed_incumbent_forbidden",
 }
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
@@ -133,11 +139,21 @@ class CycleMcpBridge(_base.SubprocessJsonBridge):
         self.admin_script = kvasir_root / "scripts" / "ka_admin.py"
 
     async def call_mcp(self, tool_name: str, tool_args: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
-        return await self.exec_python(
-            self.mcp_script,
-            ["--smoke", "call", tool_name, json.dumps(tool_args, ensure_ascii=False)],
-            timeout=timeout,
-        )
+        payload_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", prefix="kvasir_mcp_", suffix=".json", delete=False
+            ) as fh:
+                json.dump(tool_args, fh, ensure_ascii=False)
+                payload_path = Path(fh.name)
+            return await self.exec_python(
+                self.mcp_script,
+                ["--smoke", "call", tool_name, "--json-file", str(payload_path)],
+                timeout=timeout,
+            )
+        finally:
+            if payload_path is not None:
+                payload_path.unlink(missing_ok=True)
 
     async def cycle(self, action: str, *, timeout: float | None = None, **fields: Any) -> dict[str, Any]:
         payload = {
@@ -191,13 +207,41 @@ def _valid_choice(value: Any, allowed: set[str]) -> str | None:
     return text if text in allowed else None
 
 
-def _sanitize_record(raw: Any, *, allow_scope: bool = False, allow_confirm_ids: bool = False) -> dict[str, Any] | None:
+def _append_summary_note(base: str, note: str, *, max_len: int = 100_000) -> str:
+    sep = "\n\n"
+    if len(base) + len(sep) + len(note) <= max_len:
+        return f"{base}{sep}{note}"
+    keep_note = note[: max(1, max_len - len(sep) - 1)] if len(note) >= max_len - len(sep) else note
+    keep_base = max(0, max_len - len(sep) - len(keep_note))
+    prefix = base[:keep_base].rstrip()
+    return (f"{prefix}{sep}{keep_note}" if prefix else keep_note)[:max_len]
+
+
+def _sanitize_record(
+    raw: Any,
+    *,
+    allow_scope: bool = False,
+    allow_confirm_ids: bool = False,
+    valid_run_ids: set[str] | None = None,
+) -> dict[str, Any] | None:
     if not isinstance(raw, dict) or not (summary := _clean_str(raw.get("summary"), max_len=500)):
         return None
     limits = (*_RECORD_FIELD_LIMITS, ("scope", 300)) if allow_scope else _RECORD_FIELD_LIMITS
     out: dict[str, Any] = {"summary": summary, **{k: v for k, lim in limits if (v := _clean_str(raw.get(k), max_len=lim))}}
+    if "run_id" in out:
+        rid = out["run_id"]
+        if not _SAFE_ID_RE.fullmatch(rid) or (valid_run_ids is not None and rid not in valid_run_ids):
+            out.pop("run_id", None)
     if allow_confirm_ids and isinstance(raw.get("confirmation_run_ids"), list):
-        cids = list(dict.fromkeys(t for item in raw["confirmation_run_ids"] if isinstance(item, str) and _SAFE_ID_RE.fullmatch(t := item.strip())))[:20]
+        cids = list(
+            dict.fromkeys(
+                t
+                for item in raw["confirmation_run_ids"]
+                if isinstance(item, str)
+                and _SAFE_ID_RE.fullmatch(t := item.strip())
+                and (valid_run_ids is None or t in valid_run_ids)
+            )
+        )[:20]
         if cids:
             out["confirmation_run_ids"] = cids
     return out
@@ -300,14 +344,12 @@ def load_selected_evidence(project: Path, assessment: str, fallback_evidence: st
     return curated or fallback_evidence
 
 
-def scan_round_runs(project: Path, prefix: str) -> tuple[list[str], list[str], list[dict[str, Any]]]:
-    """Scan `<project>/Kvasir-agent/runs/*/run.json` matching `prefix`."""
+def _index_project_runs(project: Path) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
     runs_dir = project / "Kvasir-agent" / "runs"
     if not runs_dir.is_dir():
-        return [], [], []
-    request_keys: dict[str, None] = {}
-    run_ids: dict[str, None] = {}
-    active_runs: list[dict[str, Any]] = []
+        return {}, {}
+    key_to_run: dict[str, str] = {}
+    runs_by_id: dict[str, dict[str, Any]] = {}
     for run_file in sorted(runs_dir.glob("*/run.json")):
         try:
             rec = json.loads(run_file.read_text(encoding="utf-8"))
@@ -315,17 +357,34 @@ def scan_round_runs(project: Path, prefix: str) -> tuple[list[str], list[str], l
             continue
         if not isinstance(rec, dict):
             continue
+        rid = str(rec.get("run_id") or run_file.parent.name).strip()
+        if not rid or not _SAFE_ID_RE.fullmatch(rid):
+            continue
+        runs_by_id[rid] = rec
+        key = rec.get("idempotency_key")
+        if isinstance(key, str) and key:
+            key_to_run[key] = rid
+    return key_to_run, runs_by_id
+
+
+def _scan_cycle_runs(project: Path, prefix: str) -> list[dict[str, Any]]:
+    _, runs_by_id = _index_project_runs(project)
+    matched: list[dict[str, Any]] = []
+    for rid, rec in runs_by_id.items():
         key = rec.get("idempotency_key")
         if not isinstance(key, str) or not key.startswith(prefix):
             continue
-        rid = str(rec.get("run_id") or run_file.parent.name).strip()
-        status = str(rec.get("status") or "").strip()
-        request_keys[key] = None
-        if rid and _SAFE_ID_RE.fullmatch(rid):
-            run_ids[rid] = None
-        if rid and status not in TERMINAL_RUN_STATUSES:
-            active_runs.append({"run_id": rid, "key": key, "status": status})
-    return list(request_keys), list(run_ids), active_runs
+        matched.append({"run_id": rid, "key": key, "status": str(rec.get("status") or "").strip()})
+    return matched
+
+
+def scan_round_runs(project: Path, prefix: str) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    """Scan `<project>/Kvasir-agent/runs/*/run.json` matching `prefix`."""
+    entries = _scan_cycle_runs(project, prefix)
+    request_keys = list(dict.fromkeys(e["key"] for e in entries))
+    run_ids = list(dict.fromkeys(e["run_id"] for e in entries))
+    active_runs = [e for e in entries if e["status"] not in TERMINAL_RUN_STATUSES]
+    return request_keys, run_ids, active_runs
 
 
 def _normalize_critic_output(raw: Any) -> str:
@@ -428,18 +487,21 @@ def _build_executor_prompt(
 
 
 def _merge_round_identifiers(
+    project: Path,
     cycle_id: str,
     scanned_keys: list[str],
     scanned_ids: list[str],
     exec_result: dict[str, Any],
 ) -> tuple[list[str], list[str]]:
+    key_to_run, runs_by_id = _index_project_runs(project)
     keys = dict.fromkeys(scanned_keys)
-    for raw in exec_result.get("request_keys") or []:
-        if isinstance(raw, str) and (t := raw.strip()).startswith(f"{cycle_id}-") and len(t) <= 120:
-            keys[t] = None
     run_ids = dict.fromkeys(scanned_ids)
+    for raw in exec_result.get("request_keys") or []:
+        if isinstance(raw, str) and (t := raw.strip()).startswith(f"{cycle_id}-") and len(t) <= 120 and t in key_to_run:
+            keys[t] = None
+            run_ids[key_to_run[t]] = None
     for raw in exec_result.get("run_ids") or []:
-        if isinstance(raw, str) and _SAFE_ID_RE.fullmatch(t := raw.strip()):
+        if isinstance(raw, str) and _SAFE_ID_RE.fullmatch(t := raw.strip()) and t in runs_by_id:
             run_ids[t] = None
     return list(keys)[:100], list(run_ids)[:100]
 
@@ -488,11 +550,20 @@ class _CycleRunner:
         paused = await self.bridge.cycle("pause", reason=reason)
         return paused if paused.get("ok") else fallback
 
-    async def _wait_for_runs(self, prefix: str) -> dict[str, Any]:
+    async def _wait_for_runs(
+        self,
+        round_prefix: str,
+        *,
+        pre_existing_keys: set[str] | None = None,
+        pre_existing_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        cycle_prefix = f"{self.bridge.cycle_id}-"
+        prev_keys = pre_existing_keys or set()
+        prev_ids = pre_existing_ids or set()
         stopped = False
         timed_out = False
         while True:
-            _, _, active_runs = scan_round_runs(self.bridge.project, prefix)
+            _, _, active_runs = scan_round_runs(self.bridge.project, cycle_prefix)
             if not active_runs:
                 break
             still_active: list[str] = []
@@ -500,7 +571,7 @@ class _CycleRunner:
                 rid = item["run_id"]
                 st = await self.bridge.research_status(run_id=rid)
                 run_info = st.get("run") if isinstance(st.get("run"), dict) else {}
-                live_status = str(run_info.get("status") or st.get("status") or item.get("status") or "")
+                live_status = str(st.get("status") or run_info.get("status") or item.get("status") or "")
                 if live_status not in TERMINAL_RUN_STATUSES:
                     still_active.append(rid)
             if not still_active:
@@ -516,7 +587,14 @@ class _CycleRunner:
                         self.log(f"Warning: failed to stop managed run {rid}: {res.get('error')}")
                 break
             await asyncio.sleep(max(0.01, self.effective_poll))
-        keys, run_ids, _ = scan_round_runs(self.bridge.project, prefix)
+        entries = _scan_cycle_runs(self.bridge.project, cycle_prefix)
+        round_entries = [
+            e
+            for e in entries
+            if e["key"].startswith(round_prefix) or e["key"] not in prev_keys or e["run_id"] not in prev_ids
+        ]
+        keys = list(dict.fromkeys(e["key"] for e in round_entries))
+        run_ids = list(dict.fromkeys(e["run_id"] for e in round_entries))
         return {"request_keys": keys, "run_ids": run_ids, "stopped": stopped, "timed_out": timed_out}
 
     async def _maybe_register_negative(
@@ -565,8 +643,15 @@ class _CycleRunner:
             "dependencies": [],
             "metadata": metadata,
         }
+        _, runs_by_id = _index_project_runs(self.bridge.project)
         raw_rids = raw_negative.get("run_ids") if isinstance(raw_negative.get("run_ids"), list) else default_run_ids
-        unique_rids = list(dict.fromkeys(r.strip() for r in raw_rids if isinstance(r, str) and _SAFE_ID_RE.fullmatch(r.strip())))[:100]
+        unique_rids = list(
+            dict.fromkeys(
+                t
+                for r in raw_rids
+                if isinstance(r, str) and _SAFE_ID_RE.fullmatch(t := r.strip()) and t in runs_by_id
+            )
+        )[:100]
         if unique_rids:
             spec_doc["run_ids"] = unique_rids
 
@@ -578,35 +663,62 @@ class _CycleRunner:
         else:
             self.registered_negatives.append({"ok": True, "record_id": record_id, "spec_path": str(spec_path), "result": res})
 
+    async def _call_with_guardrail_retry(
+        self,
+        action: str,
+        kwargs: dict[str, Any],
+        *,
+        max_retries: int = 4,
+    ) -> dict[str, Any]:
+        payload = dict(kwargs)
+        seen_errors: set[str] = set()
+        res: dict[str, Any] = {}
+        for _ in range(max_retries + 1):
+            res = await self.bridge.cycle(action, **payload)
+            err_type = str(res.get("error_type") or "")
+            if res.get("ok") or err_type not in GUARDRAIL_ERROR_TYPES or err_type in seen_errors:
+                return res
+            seen_errors.add(err_type)
+            err_msg = str(res.get("error") or err_type)
+            self.log(f"Guardrail blocked {action} ({err_type}); retrying with adjusted metadata.")
+            if err_type == "scope_narrowed_incumbent":
+                demoted = payload.pop("incumbent", None)
+                if isinstance(demoted, dict) and not payload.get("diagnostic_lead"):
+                    clean_demoted = {k: v for k, v in demoted.items() if k != "confirmation_run_ids"}
+                    payload["diagnostic_lead"] = {**clean_demoted, "scope": str(payload.get("scope_status") or "narrowed")[:300]}
+            elif err_type == "replayed_incumbent_forbidden":
+                demoted = payload.pop("incumbent", None)
+                if isinstance(demoted, dict) and not payload.get("screening_lead"):
+                    payload["screening_lead"] = {k: v for k, v in demoted.items() if k != "confirmation_run_ids"}
+            else:
+                payload.pop("decision", None)
+            base_summary = str(payload.get("summary") or ("Research cycle completed." if action == "finish" else "Completed round"))
+            payload["summary"] = _append_summary_note(base_summary, f"[guardrail:{err_type}] {err_msg}")
+        return res
+
     async def _record_round_resilient(self, record_kwargs: dict[str, Any]) -> dict[str, Any]:
-        rec = await self.bridge.cycle("record_round", **record_kwargs)
-        if rec.get("ok") or rec.get("error_type") not in GUARDRAIL_ERROR_TYPES:
-            return rec
-        err_type = str(rec.get("error_type"))
-        err_msg = str(rec.get("error") or err_type)
-        self.log(f"Direction guardrail blocked record_round ({err_type}); preserving round with adjusted metadata.")
-        retry = dict(record_kwargs)
-        if err_type == "scope_narrowed_incumbent" and isinstance(demoted := retry.pop("incumbent", None), dict):
-            if not retry.get("diagnostic_lead"):
-                retry["diagnostic_lead"] = {**demoted, "scope": str(retry.get("scope_status") or "narrowed")}
-        if err_type != "scope_narrowed_incumbent":
-            retry.pop("decision", None)
-        retry["summary"] = f"{retry.get('summary') or 'Completed round'}\n\n[guardrail:{err_type}] {err_msg}"
-        return await self.bridge.cycle("record_round", **retry)
+        return await self._call_with_guardrail_retry("record_round", record_kwargs)
 
     async def _finish(self, round_dir: Path, round_num: int, actor_decision: dict[str, Any]) -> dict[str, Any]:
         await self._maybe_register_negative(
             round_dir, round_num, actor_decision.get("negative_result"), _clean_str(actor_decision.get("direction"), max_len=80), []
         )
-        fin = await self.bridge.cycle(
-            "finish",
-            summary=_clean_str(actor_decision.get("summary"), max_len=100_000) or "Research cycle completed.",
-            direction=_clean_str(actor_decision.get("direction"), max_len=80),
-            scope_status=_valid_choice(actor_decision.get("scope_status"), VALID_SCOPE_STATUSES),
-            incumbent=_sanitize_record(actor_decision.get("incumbent")),
-            diagnostic_lead=_sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True),
-        )
+        _, runs_by_id = _index_project_runs(self.bridge.project)
+        valid_ids = set(runs_by_id)
+        finish_kwargs = {
+            "summary": _clean_str(actor_decision.get("summary"), max_len=100_000) or "Research cycle completed.",
+            "direction": _clean_str(actor_decision.get("direction"), max_len=80),
+            "scope_status": _valid_choice(actor_decision.get("scope_status"), VALID_SCOPE_STATUSES),
+            "incumbent": _sanitize_record(actor_decision.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids),
+            "screening_lead": _sanitize_record(actor_decision.get("screening_lead"), valid_run_ids=valid_ids),
+            "diagnostic_lead": _sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids),
+        }
+        fin = await self._call_with_guardrail_retry("finish", {k: v for k, v in finish_kwargs.items() if v is not None})
         if not fin.get("ok"):
+            if fin.get("error_type") == "invalid_state":
+                st = await self.bridge.cycle("status")
+                if st.get("ok") and st.get("status") in TERMINAL_CYCLE_STATUSES:
+                    return st
             raise RuntimeError(f"finish failed: {fin.get('error')}")
         self.log(f"Cycle {self.bridge.cycle_id} finished: report={fin.get('report_path')}")
         return fin
@@ -636,6 +748,17 @@ class _CycleRunner:
             or f"Execute bounded investigation for round {round_num}."
         )
         _base.atomic_write_text(work_order_path, work_order_text.rstrip() + "\n")
+
+        pre_keys, pre_ids, _ = scan_round_runs(self.bridge.project, f"{self.bridge.cycle_id}-")
+        exec_started = await self.bridge.cycle("begin_execution")
+        if not exec_started.get("ok"):
+            st = await self.bridge.cycle("status")
+            if st.get("ok") and st.get("status") != "active":
+                return st, str(st.get("status")), False
+            raise RuntimeError(f"begin_execution failed for round {round_num}: {exec_started.get('error')}")
+        if exec_started.get("budget_exhausted") or exec_started.get("status") != "active":
+            reason = "budget_exhausted" if exec_started.get("budget_exhausted") else str(exec_started.get("status"))
+            return exec_started, reason, False
 
         self.phase(f"round-{round_num:04d}-executor")
         exec_prompt = _build_executor_prompt(
@@ -674,10 +797,21 @@ class _CycleRunner:
             )
             _base.atomic_write_text(artifact_path, fallback_body.rstrip() + "\n")
 
-        wait_info = await self._wait_for_runs(str(prep["request_key_prefix"]))
-        request_keys, run_ids = _merge_round_identifiers(
-            self.bridge.cycle_id, wait_info["request_keys"], wait_info["run_ids"], exec_result
+        wait_info = await self._wait_for_runs(
+            str(prep["request_key_prefix"]),
+            pre_existing_keys=set(pre_keys),
+            pre_existing_ids=set(pre_ids),
         )
+        post_exec = await self.bridge.cycle("status")
+        if wait_info["stopped"] or (post_exec.get("ok") and post_exec.get("status") in TERMINAL_CYCLE_STATUSES):
+            final_st = post_exec if post_exec.get("ok") else cur_status
+            return final_st, str(final_st.get("status") or "stopped"), False
+
+        request_keys, run_ids = _merge_round_identifiers(
+            self.bridge.project, self.bridge.cycle_id, wait_info["request_keys"], wait_info["run_ids"], exec_result
+        )
+        _, runs_by_id = _index_project_runs(self.bridge.project)
+        valid_ids = set(runs_by_id)
 
         direction = _clean_str(actor_decision.get("direction"), max_len=80)
         round_summary = (
@@ -686,7 +820,7 @@ class _CycleRunner:
             or f"Completed round {round_num}."
         )
         if clean_work_dir:
-            round_summary = f"{round_summary}\n\nClean workspace: {clean_work_dir}"
+            round_summary = _append_summary_note(round_summary, f"Clean workspace: {clean_work_dir}")
 
         record_kwargs = {
             "summary": round_summary,
@@ -705,22 +839,26 @@ class _CycleRunner:
             "request_keys": request_keys or None,
             "run_ids": run_ids or None,
             "incumbent": (
-                _sanitize_record(exec_result.get("incumbent"), allow_confirm_ids=True)
-                or _sanitize_record(actor_decision.get("incumbent"), allow_confirm_ids=True)
+                _sanitize_record(exec_result.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids)
+                or _sanitize_record(actor_decision.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids)
             ),
             "screening_lead": (
-                _sanitize_record(exec_result.get("screening_lead"))
-                or _sanitize_record(actor_decision.get("screening_lead"))
+                _sanitize_record(exec_result.get("screening_lead"), valid_run_ids=valid_ids)
+                or _sanitize_record(actor_decision.get("screening_lead"), valid_run_ids=valid_ids)
             ),
             "diagnostic_lead": (
-                _sanitize_record(exec_result.get("diagnostic_lead"), allow_scope=True)
-                or _sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True)
+                _sanitize_record(exec_result.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids)
+                or _sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids)
             ),
             "clean_reset": True if clean_reset else None,
             "stretch_target": stretch_target,
         }
         rec = await self._record_round_resilient({k: v for k, v in record_kwargs.items() if v is not None})
         if not rec.get("ok"):
+            if rec.get("error_type") == "invalid_state":
+                st = await self.bridge.cycle("status")
+                if st.get("ok") and st.get("status") in TERMINAL_CYCLE_STATUSES:
+                    return st, str(st.get("status")), False
             raise RuntimeError(f"record_round failed for round {round_num}: {rec.get('error')}")
 
         neg = exec_result.get("negative_result") or actor_decision.get("negative_result")
@@ -828,9 +966,13 @@ class _CycleRunner:
                     break
 
                 if actor_action == "finish":
+                    pre_finish = await self.bridge.cycle("status")
+                    if pre_finish.get("ok") and (stop := await self._check_pause(pre_finish, "Pause requested before cycle finish.")):
+                        final_payload, exit_reason = stop
+                        break
                     self.phase(f"round-{round_tag}-finish")
                     final_payload = await self._finish(Path(prep["round_dir"]), round_num, actor_decision)
-                    exit_reason = "finished"
+                    exit_reason = "finished" if final_payload.get("status") == "completed" else str(final_payload.get("status") or "stopped")
                     break
 
                 pre_exec = await self.bridge.cycle("status")
