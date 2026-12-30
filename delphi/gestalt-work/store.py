@@ -128,21 +128,235 @@ def _norm_note_text(text: str | None) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower()).strip(" .;,:")
 
 
+def _file_sha256(path_str: str | None) -> str:
+    if not path_str:
+        return "missing"
+    path = Path(path_str)
+    if not path.is_file():
+        return f"missing:{path_str}"
+    hasher = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            while chunk := fh.read(65536):
+                hasher.update(chunk)
+    except OSError:
+        return f"unreadable:{path_str}"
+    return hasher.hexdigest()
+
+
 def _note_echo_fingerprint(
     kind: str,
     summary: str,
-    file_names: list[str],
+    files: list[dict[str, Any]] | list[str],
     evidence: str | None = None,
     details: str | None = None,
+    limitations: str | None = None,
 ) -> str:
+    file_entries: list[list[str]] = []
+    for item in files:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "")
+            digest = str(item.get("sha256") or _file_sha256(item.get("snapshot_path")))
+            file_entries.append([name, digest])
+        else:
+            file_entries.append([str(item), ""])
+    file_entries.sort()
     payload = {
         "kind": kind,
         "summary": _norm_note_text(summary),
-        "files": sorted(file_names),
+        "files": file_entries,
         "evidence": _norm_note_text(evidence),
         "details": _norm_note_text(details),
+        "limitations": _norm_note_text(limitations),
     }
     return hashlib.sha256(canonical(payload).encode("utf-8")).hexdigest()[:16]
+
+
+HARD_CONFIG_FIELDS = frozenset({
+    "worker_count",
+    "starting_workers",
+    "max_total_workers",
+    "stagger_seconds",
+    "quick_retire_seconds",
+    "workspace_mode",
+    "verify_cmd",
+    "reviewer_on_landing",
+    "referee_enabled",
+    "referee_interval_seconds",
+    "plateau_threshold",
+    "worker_home_isolation",
+})
+
+RELAY_CONFIG_FIELDS = frozenset({
+    "keep_files",
+    "eval_cmd",
+    "direction",
+    "unit",
+    "worker_count",
+    "max_total_workers",
+    "swarm_mode",
+    "hint_first_leg",
+    "targets",
+    "eval_timeout_seconds",
+    "referee_enabled",
+    "referee_interval_seconds",
+    "plateau_threshold",
+    "nelson_taper",
+    "taper_after_waves",
+    "taper_width",
+    "diversity_top_m",
+    "stagger_seconds",
+    "promotion_gate",
+})
+
+RELAY_REQUIRED_FIELDS = frozenset({"keep_files", "eval_cmd", "direction"})
+
+
+def _int_in(val: Any, label: str, low: int, high: int) -> int:
+    if type(val) is not int or not low <= val <= high:
+        raise ValueError(f"{label} must be an integer from {low} to {high}")
+    return val
+
+
+def _bool_val(val: Any, label: str) -> bool:
+    if type(val) is not bool:
+        raise ValueError(f"{label} must be a boolean")
+    return val
+
+
+def normalize_hard_config(worker_count: int, config: dict | None) -> dict:
+    worker_count = _int_in(worker_count, "worker_count", 2, 8)
+    raw = dict(config or {})
+    max_total = _int_in(raw.get("max_total_workers", min(32, worker_count * 4)), "max_total_workers", worker_count, 32)
+    stagger = _int_in(raw.get("stagger_seconds", 20), "stagger_seconds", 0, 120)
+    quick_retire = _int_in(raw.get("quick_retire_seconds", 300), "quick_retire_seconds", 0, 1800)
+    ws_mode = raw.get("workspace_mode", "files")
+    if ws_mode not in {"git", "files"}:
+        raise ValueError("workspace_mode must be git or files")
+    verify_cmd = raw.get("verify_cmd")
+    if verify_cmd is not None:
+        if not isinstance(verify_cmd, str) or len(verify_cmd) > 500:
+            raise ValueError("verify_cmd must be text of at most 500 characters")
+        verify_cmd = verify_cmd.strip() or None
+    reviewer = _bool_val(raw.get("reviewer_on_landing", False), "reviewer_on_landing")
+    referee_enabled = _bool_val(raw.get("referee_enabled", True), "referee_enabled")
+    referee_interval = _int_in(raw.get("referee_interval_seconds", 720), "referee_interval_seconds", 0, 3600)
+    plateau_threshold = _int_in(raw.get("plateau_threshold", 80), "plateau_threshold", 0, 100)
+    worker_home_isolation = _bool_val(raw.get("worker_home_isolation", True), "worker_home_isolation")
+    starting_workers = _int_in(raw.get("starting_workers", worker_count), "starting_workers", 1, worker_count)
+    normalized: dict[str, Any] = {
+        "worker_count": worker_count,
+        "max_total_workers": max_total,
+        "stagger_seconds": stagger,
+        "quick_retire_seconds": quick_retire,
+        "workspace_mode": ws_mode,
+        "verify_cmd": verify_cmd,
+        "reviewer_on_landing": reviewer,
+    }
+    if referee_enabled is not True:
+        normalized["referee_enabled"] = referee_enabled
+    if referee_interval != 720:
+        normalized["referee_interval_seconds"] = referee_interval
+    if plateau_threshold != 80:
+        normalized["plateau_threshold"] = plateau_threshold
+    if worker_home_isolation is not True:
+        normalized["worker_home_isolation"] = worker_home_isolation
+    if starting_workers != worker_count:
+        normalized["starting_workers"] = starting_workers
+    return normalized
+
+
+def normalize_relay_config(worker_count: int, config: dict | None) -> dict:
+    worker_count = _int_in(worker_count, "worker_count", 1, 8)
+    raw = dict(config or {})
+    raw_keep = raw.get("keep_files")
+    if not isinstance(raw_keep, list) or not 1 <= len(raw_keep) <= 50:
+        raise ValueError("keep_files must list 1 to 50 relative file paths")
+    keep_files: list[str] = []
+    seen_keep: set[str] = set()
+    for item in raw_keep:
+        rel = validate_relative_keep_path(item).as_posix()
+        if rel in seen_keep:
+            raise ValueError(f"Duplicate entry in keep_files: {item!r}")
+        seen_keep.add(rel)
+        keep_files.append(rel)
+
+    eval_cmd = raw.get("eval_cmd")
+    if not isinstance(eval_cmd, str) or not eval_cmd.strip() or len(eval_cmd) > 1000:
+        raise ValueError("eval_cmd must be nonempty text of at most 1000 characters")
+    eval_cmd = eval_cmd.strip()
+
+    direction = raw.get("direction")
+    if direction not in {"minimize", "maximize"}:
+        raise ValueError("direction must be minimize or maximize")
+
+    unit = raw.get("unit", "")
+    if not isinstance(unit, str) or len(unit) > 40:
+        raise ValueError("unit must be text of at most 40 characters")
+    unit = unit.strip()
+
+    max_total = _int_in(
+        raw.get("max_total_workers", min(32, worker_count * 4)),
+        "max_total_workers",
+        worker_count,
+        64,
+    )
+    swarm_mode = raw.get("swarm_mode", "greedy")
+    if swarm_mode not in {"greedy", "isolated", "selective"}:
+        raise ValueError("swarm_mode must be greedy, isolated, or selective")
+    if swarm_mode == "selective" and worker_count < 2:
+        raise ValueError("swarm_mode='selective' requires worker_count >= 2")
+
+    hint_first_leg = _bool_val(raw.get("hint_first_leg", False), "hint_first_leg")
+
+    raw_targets = raw.get("targets", [])
+    if raw_targets is None:
+        raw_targets = []
+    if not isinstance(raw_targets, list) or len(raw_targets) > 20:
+        raise ValueError("targets must be a list of at most 20 finite numbers")
+    targets: list[float] = []
+    for idx, val in enumerate(raw_targets):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError("targets must contain only finite numbers")
+        num = float(val)
+        if idx > 0 and not _is_better_score(num, targets[-1], direction):
+            raise ValueError(f"targets must be strictly monotone in direction={direction}")
+        targets.append(num)
+
+    eval_timeout = _int_in(raw.get("eval_timeout_seconds", 300), "eval_timeout_seconds", 1, 3600)
+    referee_enabled = _bool_val(raw.get("referee_enabled", True), "referee_enabled")
+    referee_interval = _int_in(raw.get("referee_interval_seconds", 720), "referee_interval_seconds", 0, 3600)
+    plateau_threshold = _int_in(raw.get("plateau_threshold", 80), "plateau_threshold", 0, 100)
+    nelson_taper = _bool_val(raw.get("nelson_taper", True), "nelson_taper")
+    taper_after_waves = _int_in(raw.get("taper_after_waves", 2), "taper_after_waves", 1, 10)
+    taper_width = _int_in(raw.get("taper_width", 1), "taper_width", 1, worker_count)
+    diversity_top_m = _int_in(raw.get("diversity_top_m", 2), "diversity_top_m", 1, 4)
+    stagger = _int_in(raw.get("stagger_seconds", 5), "stagger_seconds", 0, 120)
+    promotion_gate = normalize_promotion_gate(raw.get("promotion_gate"))
+
+    normalized: dict[str, Any] = {
+        "keep_files": keep_files,
+        "eval_cmd": eval_cmd,
+        "direction": direction,
+        "unit": unit,
+        "worker_count": worker_count,
+        "max_total_workers": max_total,
+        "swarm_mode": swarm_mode,
+        "hint_first_leg": hint_first_leg,
+        "targets": targets,
+        "eval_timeout_seconds": eval_timeout,
+        "referee_enabled": referee_enabled,
+        "referee_interval_seconds": referee_interval,
+        "plateau_threshold": plateau_threshold,
+        "nelson_taper": nelson_taper,
+        "taper_after_waves": taper_after_waves,
+        "taper_width": taper_width,
+        "diversity_top_m": diversity_top_m,
+        "stagger_seconds": stagger,
+    }
+    if promotion_gate is not None:
+        normalized["promotion_gate"] = promotion_gate
+    return normalized
 
 
 def normalize_promotion_gate(raw: Any) -> dict | None:
@@ -459,159 +673,10 @@ class GestaltStore:
         return result
 
     def _normalize_hard_config(self, worker_count: int, config: dict | None) -> dict:
-        def _int_in(val, label: str, low: int, high: int) -> int:
-            if type(val) is not int or not low <= val <= high:
-                raise ValueError(f"{label} must be an integer from {low} to {high}")
-            return val
-
-        worker_count = _int_in(worker_count, "worker_count", 2, 8)
-        raw = dict(config or {})
-        max_total = _int_in(raw.get("max_total_workers", min(32, worker_count * 4)), "max_total_workers", worker_count, 32)
-        stagger = _int_in(raw.get("stagger_seconds", 20), "stagger_seconds", 0, 120)
-        quick_retire = _int_in(raw.get("quick_retire_seconds", 300), "quick_retire_seconds", 0, 1800)
-        ws_mode = raw.get("workspace_mode", "files")
-        if ws_mode not in {"git", "files"}:
-            raise ValueError("workspace_mode must be git or files")
-        verify_cmd = raw.get("verify_cmd")
-        if verify_cmd is not None:
-            if not isinstance(verify_cmd, str) or len(verify_cmd) > 500:
-                raise ValueError("verify_cmd must be text of at most 500 characters")
-            verify_cmd = verify_cmd.strip() or None
-        reviewer = raw.get("reviewer_on_landing", False)
-        if type(reviewer) is not bool:
-            raise ValueError("reviewer_on_landing must be a boolean")
-        referee_enabled = raw.get("referee_enabled", True)
-        if type(referee_enabled) is not bool:
-            raise ValueError("referee_enabled must be a boolean")
-        referee_interval = _int_in(raw.get("referee_interval_seconds", 720), "referee_interval_seconds", 0, 3600)
-        plateau_threshold = _int_in(raw.get("plateau_threshold", 80), "plateau_threshold", 0, 100)
-        worker_home_isolation = raw.get("worker_home_isolation", True)
-        if type(worker_home_isolation) is not bool:
-            raise ValueError("worker_home_isolation must be a boolean")
-        starting_workers = _int_in(raw.get("starting_workers", worker_count), "starting_workers", 1, worker_count)
-        normalized = {
-            "worker_count": worker_count,
-            "max_total_workers": max_total,
-            "stagger_seconds": stagger,
-            "quick_retire_seconds": quick_retire,
-            "workspace_mode": ws_mode,
-            "verify_cmd": verify_cmd,
-            "reviewer_on_landing": reviewer,
-        }
-        # Persist non-default optional hard-mode overrides without breaking legacy 7-key default config snapshots.
-        if referee_enabled is not True:
-            normalized["referee_enabled"] = referee_enabled
-        if referee_interval != 720:
-            normalized["referee_interval_seconds"] = referee_interval
-        if plateau_threshold != 80:
-            normalized["plateau_threshold"] = plateau_threshold
-        if worker_home_isolation is not True:
-            normalized["worker_home_isolation"] = worker_home_isolation
-        if starting_workers != worker_count:
-            normalized["starting_workers"] = starting_workers
-        return normalized
+        return normalize_hard_config(worker_count, config)
 
     def _normalize_relay_config(self, worker_count: int, config: dict | None) -> dict:
-        def _int_in(val, label: str, low: int, high: int) -> int:
-            if type(val) is not int or not low <= val <= high:
-                raise ValueError(f"{label} must be an integer from {low} to {high}")
-            return val
-
-        def _bool_val(val, label: str) -> bool:
-            if type(val) is not bool:
-                raise ValueError(f"{label} must be a boolean")
-            return val
-
-        worker_count = _int_in(worker_count, "worker_count", 1, 8)
-        raw = dict(config or {})
-        raw_keep = raw.get("keep_files")
-        if not isinstance(raw_keep, list) or not 1 <= len(raw_keep) <= 50:
-            raise ValueError("keep_files must list 1 to 50 relative file paths")
-        keep_files: list[str] = []
-        seen_keep: set[str] = set()
-        for item in raw_keep:
-            rel = validate_relative_keep_path(item).as_posix()
-            if rel in seen_keep:
-                raise ValueError(f"Duplicate entry in keep_files: {item!r}")
-            seen_keep.add(rel)
-            keep_files.append(rel)
-
-        eval_cmd = raw.get("eval_cmd")
-        if not isinstance(eval_cmd, str) or not eval_cmd.strip() or len(eval_cmd) > 1000:
-            raise ValueError("eval_cmd must be nonempty text of at most 1000 characters")
-        eval_cmd = eval_cmd.strip()
-
-        direction = raw.get("direction")
-        if direction not in {"minimize", "maximize"}:
-            raise ValueError("direction must be minimize or maximize")
-
-        unit = raw.get("unit", "")
-        if not isinstance(unit, str) or len(unit) > 40:
-            raise ValueError("unit must be text of at most 40 characters")
-        unit = unit.strip()
-
-        max_total = _int_in(
-            raw.get("max_total_workers", min(32, worker_count * 4)),
-            "max_total_workers",
-            worker_count,
-            64,
-        )
-        swarm_mode = raw.get("swarm_mode", "greedy")
-        if swarm_mode not in {"greedy", "isolated", "selective"}:
-            raise ValueError("swarm_mode must be greedy, isolated, or selective")
-        if swarm_mode == "selective" and worker_count < 2:
-            raise ValueError("swarm_mode='selective' requires worker_count >= 2")
-
-        hint_first_leg = _bool_val(raw.get("hint_first_leg", False), "hint_first_leg")
-
-        raw_targets = raw.get("targets", [])
-        if raw_targets is None:
-            raw_targets = []
-        if not isinstance(raw_targets, list) or len(raw_targets) > 20:
-            raise ValueError("targets must be a list of at most 20 finite numbers")
-        targets: list[float] = []
-        for idx, val in enumerate(raw_targets):
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
-                raise ValueError("targets must contain only finite numbers")
-            num = float(val)
-            if idx > 0 and not _is_better_score(num, targets[-1], direction):
-                raise ValueError(f"targets must be strictly monotone in direction={direction}")
-            targets.append(num)
-
-        eval_timeout = _int_in(raw.get("eval_timeout_seconds", 300), "eval_timeout_seconds", 1, 3600)
-        referee_enabled = _bool_val(raw.get("referee_enabled", True), "referee_enabled")
-        referee_interval = _int_in(raw.get("referee_interval_seconds", 720), "referee_interval_seconds", 0, 3600)
-        plateau_threshold = _int_in(raw.get("plateau_threshold", 80), "plateau_threshold", 0, 100)
-        nelson_taper = _bool_val(raw.get("nelson_taper", True), "nelson_taper")
-        taper_after_waves = _int_in(raw.get("taper_after_waves", 2), "taper_after_waves", 1, 10)
-        taper_width = _int_in(raw.get("taper_width", 1), "taper_width", 1, worker_count)
-        diversity_top_m = _int_in(raw.get("diversity_top_m", 2), "diversity_top_m", 1, 4)
-        stagger = _int_in(raw.get("stagger_seconds", 5), "stagger_seconds", 0, 120)
-        promotion_gate = normalize_promotion_gate(raw.get("promotion_gate"))
-
-        normalized = {
-            "keep_files": keep_files,
-            "eval_cmd": eval_cmd,
-            "direction": direction,
-            "unit": unit,
-            "worker_count": worker_count,
-            "max_total_workers": max_total,
-            "swarm_mode": swarm_mode,
-            "hint_first_leg": hint_first_leg,
-            "targets": targets,
-            "eval_timeout_seconds": eval_timeout,
-            "referee_enabled": referee_enabled,
-            "referee_interval_seconds": referee_interval,
-            "plateau_threshold": plateau_threshold,
-            "nelson_taper": nelson_taper,
-            "taper_after_waves": taper_after_waves,
-            "taper_width": taper_width,
-            "diversity_top_m": diversity_top_m,
-            "stagger_seconds": stagger,
-        }
-        if promotion_gate is not None:
-            normalized["promotion_gate"] = promotion_gate
-        return normalized
+        return normalize_relay_config(worker_count, config)
 
     def _run_registered(self, run_id: str) -> bool:
         try:
@@ -702,6 +767,8 @@ class GestaltStore:
                 if mode == "relay_climb" and "baseline_score" in stored_config:
                     stored_config.setdefault("incumbent_score", stored_config["baseline_score"])
                     stored_config.setdefault("incumbent_hash", stored_config.get("baseline_hash"))
+                    if stored_config.get("baseline_exact_digest"):
+                        stored_config.setdefault("incumbent_exact_digest", stored_config["baseline_exact_digest"])
                     stored_config.setdefault("incumbent_agent_id", None)
                     stored_config.setdefault("pool_consecutive_stalls", 0)
                 conn.execute(
@@ -911,15 +978,28 @@ class GestaltStore:
             execute,
         )
 
-    def _create(self, conn, run_id: str, actor: str, payload: dict) -> dict:
+    def _create(
+        self,
+        conn,
+        run_id: str,
+        actor: str,
+        payload: dict,
+        *,
+        check_depends_on: bool = True,
+    ) -> tuple[dict, bool]:
         key = " ".join(payload["title"].casefold().split())
         row = conn.execute("select task_id from tasks where run_id=? and title_key=?", (run_id, key)).fetchone()
         if row:
             task = self._task(conn, run_id, row[0])
-            if (task["description"], task["output_scope"], set(task["depends_on"])) != (
-                    payload.get("description", ""), payload.get("output_scope", []), set(payload.get("depends_on", []))):
+            mismatch = (task["description"], task["output_scope"]) != (
+                payload.get("description", ""),
+                payload.get("output_scope", []),
+            )
+            if check_depends_on and set(task["depends_on"]) != set(payload.get("depends_on", [])):
+                mismatch = True
+            if mismatch:
                 raise ValueError("Existing title has another task definition; choose a distinct title")
-            return task
+            return task, False
         task_id = identity("task")
         conn.execute(
             "insert into tasks(task_id,run_id,title,title_key,description,output_scope,"
@@ -938,7 +1018,7 @@ class GestaltStore:
         )
         self._set_dependencies(conn, run_id, task_id, payload.get("depends_on", []))
         self._event(conn, run_id, actor, "task_created", {"task_id": task_id, "title": payload["title"]})
-        return self._task(conn, run_id, task_id)
+        return self._task(conn, run_id, task_id), True
 
     def _release_abandoned_in_tx(self, conn, run_id: str, payload: dict) -> dict:
         owner_agent_id = payload.get("owner_agent_id")
@@ -1016,28 +1096,33 @@ class GestaltStore:
                 return self._release_abandoned_in_tx(conn, run_id, payload)
             if actor != "parent":
                 worker = self._worker(conn, run_id, actor)
-                if operation in {"claim", "reserve", "batch"} and worker["status"] in TERMINAL_WORKERS:
-                    raise ValueError("Ended worker cannot claim or create batch work")
+                if operation in {"create", "claim", "reserve", "batch"} and worker["status"] in TERMINAL_WORKERS:
+                    raise ValueError("Ended worker cannot create, claim, or batch work")
             if operation == "batch":
-                tasks = [
+                created_pairs = [
                     self._create(
                         conn,
                         run_id,
                         actor,
                         {key: item[key] for key in ("title", "description", "output_scope") if key in item},
+                        check_depends_on=False,
                     )
                     for item in payload["items"]
                 ]
+                tasks = [pair[0] for pair in created_pairs]
                 mapping = {item["id"]: task["task_id"] for item, task in zip(payload["items"], tasks)}
                 if len(set(mapping.values())) != len(tasks):
                     raise ValueError("Batch items require distinct task titles")
-                for item, task in zip(payload["items"], tasks):
+                for item, (task, created) in zip(payload["items"], created_pairs):
                     dependencies = [mapping.get(name, name) for name in item.get("depends_on", [])]
-                    self._set_dependencies(conn, run_id, task["task_id"], dependencies)
+                    if created:
+                        self._set_dependencies(conn, run_id, task["task_id"], dependencies)
+                    elif set(dependencies) != set(task["depends_on"]):
+                        raise ValueError("Existing title has another task definition; choose a distinct title")
                 self._event(conn, run_id, actor, "task_batch", {"task_ids": list(mapping.values())})
                 return {"task_ids": mapping, "tasks": [self._task(conn, run_id, tid) for tid in mapping.values()]}
             if operation in {"create", "reserve"}:
-                task = self._create(conn, run_id, actor, payload)
+                task, _ = self._create(conn, run_id, actor, payload)
                 if operation == "create" or task["state"] == "done":
                     return {"task": task}
             else:
@@ -1097,8 +1182,11 @@ class GestaltStore:
         return self.mutate(run_id, request_id, "update", payload, execute)
 
     def _file(self, name: str) -> Path:
-        path = Path(name).expanduser()
-        path = (self.project / path).resolve() if not path.is_absolute() else path.resolve()
+        try:
+            path = Path(name).expanduser()
+            path = (self.project / path).resolve() if not path.is_absolute() else path.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError("Artifact path could not be resolved") from exc
         if not (path.is_relative_to(self.project) or path.is_relative_to(self.root)) or not path.is_file():
             raise ValueError("Artifact must be an existing project or Delphi-state file")
         return path
@@ -1211,9 +1299,10 @@ class GestaltStore:
         fp = _note_echo_fingerprint(
             kind,
             payload["summary"],
-            [f["name"] for f in frozen["files"]],
+            frozen["files"],
             payload.get("evidence"),
             payload.get("details"),
+            payload.get("limitations"),
         )
         prior_rows = conn.execute(
             "select * from publications where run_id=? and kind=? "
@@ -1232,9 +1321,10 @@ class GestaltStore:
             existing_fp = _note_echo_fingerprint(
                 kind,
                 existing_pub["summary"],
-                [f["name"] for f in existing_files],
+                existing_files,
                 existing_pub.get("evidence"),
                 existing_details,
+                existing_pub.get("limitations"),
             )
             if existing_fp == fp:
                 sequence = self._event(
@@ -1327,6 +1417,9 @@ class GestaltStore:
             mode=run.get("mode", "async_collaboration"),
             op=payload["op"],
         )
+        worker = self.worker(run_id, payload["agent_id"])
+        if worker["status"] in TERMINAL_WORKERS:
+            raise ValueError("Ended worker cannot publish notes or complete tasks")
         publication_id = identity("publication")
         frozen = self._freeze(run_id, publication_id, payload)
         try:
@@ -1339,7 +1432,9 @@ class GestaltStore:
                     mode=current_run.get("mode", "async_collaboration"),
                     op=payload["op"],
                 )
-                self._worker(conn, run_id, payload["agent_id"])
+                current_worker = self._worker(conn, run_id, payload["agent_id"])
+                if current_worker["status"] in TERMINAL_WORKERS:
+                    raise ValueError("Ended worker cannot publish notes or complete tasks")
                 task = self._task(conn, run_id, payload["task_id"]) if payload.get("task_id") else None
                 target_task = (
                     self._task(conn, run_id, payload["target_task_id"])
@@ -2115,11 +2210,12 @@ class GestaltStore:
                 (run_id,),
             )
         ]
-        run_end_ns = (
-            max((ev["created_ns"] for ev in events if isinstance(ev.get("created_ns"), int)), default=None)
-            if run.get("status") != "active"
-            else None
-        )
+        last_event_ns = max((ev["created_ns"] for ev in events if isinstance(ev.get("created_ns"), int)), default=None)
+        if run.get("status") == "active":
+            now_ns = time.time_ns()
+            run_end_ns = max(now_ns, last_event_ns) if last_event_ns is not None else now_ns
+        else:
+            run_end_ns = last_event_ns
         return summarize_gestalt_effort(
             workers,
             events,
@@ -2325,7 +2421,11 @@ class GestaltStore:
                 "task_counts": counts,
                 "tasks": tasks,
                 "events": events,
-                "ready_task_ids": [task["task_id"] for task in tasks if task["state"] == "queued" and task["ready"]],
+                "ready_task_ids": (
+                    worker_alerts["ready_task_ids"]
+                    if worker_alerts is not None
+                    else self._ready_task_ids(conn, run_id)
+                ),
                 "active_directives": self._active_directives(conn, run_id),
                 "open_suggestions": self._open_suggestions(conn, run_id),
                 "stale_claims": self._stale_claims(conn, run_id),
@@ -2415,7 +2515,7 @@ class GestaltStore:
         exact_keep_digest: str | None = None,
         defer_promotion: bool = False,
     ) -> dict:
-        if isinstance(score, bool) or not math.isfinite(float(score)):
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(float(score)):
             raise ValueError("Relay evaluation score must be finite")
         score_f = float(score)
         keep_hash_s = str(keep_hash)
@@ -2425,6 +2525,8 @@ class GestaltStore:
 
         with self.connect(write=True) as conn:
             run = self._run(conn, run_id)
+            if run["status"] != "active":
+                raise ValueError("Run is finished; open a new run for new work")
             self._worker(conn, run_id, agent_id)
             config = json.loads(run.get("config_json") or "{}")
             eff_dir = direction or str(config.get("direction", "minimize"))
@@ -2495,6 +2597,10 @@ class GestaltStore:
                 config["incumbent_score"] = score_f
                 config["incumbent_agent_id"] = agent_id
                 config["incumbent_hash"] = keep_hash_s
+                if exact_keep_digest is not None:
+                    config["incumbent_exact_digest"] = str(exact_keep_digest)
+                else:
+                    config.pop("incumbent_exact_digest", None)
                 config["pool_consecutive_stalls"] = 0
                 config.pop("screening_lead", None)
                 conn.execute(
@@ -2578,6 +2684,19 @@ class GestaltStore:
             }
 
     @staticmethod
+    def _matches_relay_digest(
+        row_keep_hash: Any,
+        row_exact_digest: Any,
+        target_keep_hash: str,
+        target_exact_digest: str | None,
+    ) -> bool:
+        row_exact = str(row_exact_digest) if row_exact_digest else None
+        target_exact = str(target_exact_digest) if target_exact_digest else None
+        if target_exact is not None and row_exact is not None:
+            return row_exact == target_exact
+        return bool(target_keep_hash) and str(row_keep_hash) == target_keep_hash
+
+    @staticmethod
     def _relay_pair_observations(
         conn: sqlite3.Connection,
         run_id: str,
@@ -2597,17 +2716,24 @@ class GestaltStore:
         cand_obs = [
             {"score": float(r[0]), "code_digest": str(r[2] or r[1])}
             for r in rows
-            if (exact_keep_digest and r[2] == exact_keep_digest) or r[1] == keep_hash
+            if GestaltStore._matches_relay_digest(r[1], r[2], keep_hash, exact_keep_digest)
         ]
         inc_hash = str(config.get("incumbent_hash") or config.get("baseline_hash") or "")
+        raw_inc_exact = config.get("incumbent_exact_digest")
+        if raw_inc_exact:
+            inc_exact: str | None = str(raw_inc_exact)
+        elif config.get("incumbent_hash") in {None, config.get("baseline_hash")} and config.get("baseline_exact_digest"):
+            inc_exact = str(config["baseline_exact_digest"])
+        else:
+            inc_exact = None
         inc_obs = [
             {"score": float(r[0]), "code_digest": str(r[2] or r[1])}
             for r in rows
-            if inc_hash and r[1] == inc_hash
+            if GestaltStore._matches_relay_digest(r[1], r[2], inc_hash, inc_exact)
         ]
         if not inc_obs and (config.get("incumbent_score") is not None or config.get("baseline_score") is not None):
             inc_score = float(config.get("incumbent_score", config.get("baseline_score", 0.0)))
-            inc_obs = [{"score": inc_score, "code_digest": str(config.get("baseline_exact_digest") or inc_hash or "baseline")}]
+            inc_obs = [{"score": inc_score, "code_digest": str(inc_exact or inc_hash or "baseline")}]
         return rows, cand_obs, inc_obs
 
     def relay_pair_deterministic(self, run_id: str, keep_hash: str, exact_keep_digest: str | None) -> bool:
@@ -2634,18 +2760,34 @@ class GestaltStore:
         direction: str,
     ) -> dict:
         """Record fresh confirmation evals and decide screening_lead -> confirmed_incumbent promotion."""
+        validated_confirm: list[tuple[float, int]] = []
+        for item in confirm_results:
+            if not isinstance(item, dict) or "score" not in item:
+                raise ValueError("Confirmation result must be an object with a finite score")
+            raw_sc = item["score"]
+            if isinstance(raw_sc, bool) or not isinstance(raw_sc, (int, float)):
+                raise ValueError("Confirmation evaluation score must be finite")
+            sc_f = float(raw_sc)
+            if not math.isfinite(sc_f):
+                raise ValueError("Confirmation evaluation score must be finite")
+            raw_dur = item.get("duration_ms", 0)
+            if isinstance(raw_dur, bool):
+                raise ValueError("Confirmation duration_ms must be an integer")
+            validated_confirm.append((sc_f, int(raw_dur)))
         keep_hash_s = str(keep_hash)
+        exact_digest_s = str(exact_keep_digest) if exact_keep_digest is not None else None
         now_ns = time.time_ns()
         with self.connect(write=True) as conn:
             run = self._run(conn, run_id)
+            if run["status"] != "active":
+                raise ValueError("Run is finished; open a new run for new work")
             self._worker(conn, run_id, agent_id)
             config = json.loads(run.get("config_json") or "{}")
             eff_dir = direction or str(config.get("direction", "minimize"))
             gate_cfg = config.get("promotion_gate") or {}
             last_eval_id: str | None = None
             fresh_obs: list[dict[str, Any]] = []
-            for idx, item in enumerate(confirm_results):
-                sc = float(item["score"])
+            for idx, (sc, dur_ms) in enumerate(validated_confirm):
                 eid = identity("eval")
                 last_eval_id = eid
                 conn.execute(
@@ -2661,17 +2803,17 @@ class GestaltStore:
                         int(wave),
                         sc,
                         keep_hash_s,
-                        str(exact_keep_digest) if exact_keep_digest is not None else None,
+                        exact_digest_s,
                         0,
                         0,
-                        int(item.get("duration_ms", 0)),
+                        dur_ms,
                         None,
                         now_ns + idx + 1,
                     ),
                 )
-                fresh_obs.append({"score": sc, "code_digest": str(exact_keep_digest or keep_hash_s)})
+                fresh_obs.append({"score": sc, "code_digest": str(exact_digest_s or keep_hash_s)})
 
-            all_rows, cand_obs, inc_obs = self._relay_pair_observations(conn, run_id, config, keep_hash_s, exact_keep_digest)
+            all_rows, cand_obs, inc_obs = self._relay_pair_observations(conn, run_id, config, keep_hash_s, exact_digest_s)
             grouped: dict[str, list[dict[str, Any]]] = {}
             for r in all_rows:
                 key = str(r[2] or r[1])
@@ -2694,19 +2836,32 @@ class GestaltStore:
                 require_confirmation=True,
                 fresh_obs=fresh_obs if fresh_obs else None,
             )
-            promoted = decision["status"] == "promote"
-            config.pop("screening_lead", None)
+            decision_status = decision["status"]
+            promoted = decision_status == "promote"
             config["last_promotion_decision"] = decision
             if promoted:
+                config.pop("screening_lead", None)
                 confirmed_score = float(decision["candidate_mean"])
                 config["incumbent_score"] = confirmed_score
                 config["incumbent_agent_id"] = agent_id
                 config["incumbent_hash"] = keep_hash_s
+                if exact_digest_s is not None:
+                    config["incumbent_exact_digest"] = exact_digest_s
+                else:
+                    config.pop("incumbent_exact_digest", None)
                 config["pool_consecutive_stalls"] = 0
                 if last_eval_id is not None:
                     conn.execute(
                         "update relay_evals set improved_global=1 where run_id=? and eval_id=?",
                         (run_id, last_eval_id),
+                    )
+                elif exact_digest_s is not None:
+                    conn.execute(
+                        "update relay_evals set improved_global=1 where run_id=? and eval_id=("
+                        "select eval_id from relay_evals where run_id=? "
+                        "and (exact_keep_digest=? or (exact_keep_digest is null and keep_hash=?)) "
+                        "order by created_ns desc limit 1)",
+                        (run_id, run_id, exact_digest_s, keep_hash_s),
                     )
                 else:
                     conn.execute(
@@ -2732,7 +2887,22 @@ class GestaltStore:
                         "promotion_decision": decision,
                     },
                 )
+            elif decision_status == "stage_screening_lead":
+                existing_lead = config.get("screening_lead")
+                lead_eval_id = (
+                    existing_lead.get("eval_id")
+                    if isinstance(existing_lead, dict) and existing_lead.get("keep_hash") == keep_hash_s
+                    else last_eval_id
+                )
+                config["screening_lead"] = {
+                    "eval_id": lead_eval_id,
+                    "agent_id": agent_id,
+                    "score": float(decision["candidate_mean"]),
+                    "keep_hash": keep_hash_s,
+                    "exact_keep_digest": exact_digest_s,
+                }
             else:
+                config.pop("screening_lead", None)
                 if keep_hash_s != config.get("incumbent_hash"):
                     rejected_mean = float(decision["candidate_mean"])
                     inc_raw = config.get("incumbent_score", config.get("baseline_score"))
@@ -2781,6 +2951,8 @@ class GestaltStore:
     ) -> dict:
         with self.connect(write=True) as conn:
             run = self._run(conn, run_id)
+            if run["status"] != "active":
+                raise ValueError("Run is finished; open a new run for new work")
             worker = self._worker(conn, run_id, agent_id)
             config = json.loads(run.get("config_json") or "{}")
             direction = str(config.get("direction", "minimize"))

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import importlib
 import json
-import math
 from pathlib import Path
 import re
 import shlex
@@ -12,8 +11,15 @@ import sys
 import uuid
 
 from delphi.api import check_fields, next_call, templates, text, write_json
-from kvasir_agent.services.clean_overlay import validate_relative_keep_path, verify_regular_keep_files
-from .store import GestaltStore, normalize_promotion_gate
+from kvasir_agent.services.clean_overlay import verify_regular_keep_files
+from .store import (
+    GestaltStore,
+    HARD_CONFIG_FIELDS,
+    RELAY_CONFIG_FIELDS,
+    RELAY_REQUIRED_FIELDS,
+    normalize_hard_config,
+    normalize_relay_config,
+)
 
 
 POLICY = Path(__file__).with_name("policy.md")
@@ -103,154 +109,22 @@ def _strings(value, label: str, count: int = 20, size: int = 1024) -> None:
 
 
 def _resolve_hard_config(project: str, payload: dict) -> dict:
-    worker_count = payload.get("worker_count", 4)
-    ws_mode = payload.get("workspace_mode")
-    if ws_mode is None:
+    check_fields(payload, HARD_CONFIG_FIELDS)
+    raw = dict(payload)
+    if "workspace_mode" not in raw:
         git_mod = _load_git_integration()
-        ws_mode = "git" if (git_mod is not None and git_mod.is_git_repo(project)) else "files"
-    elif ws_mode == "git":
+        raw["workspace_mode"] = "git" if (git_mod is not None and git_mod.is_git_repo(project)) else "files"
+    elif raw["workspace_mode"] == "git":
         _require_git_workspace(project)
-    verify_cmd = payload.get("verify_cmd")
-    if isinstance(verify_cmd, str):
-        verify_cmd = verify_cmd.strip() or None
-    resolved = {
-        "worker_count": worker_count,
-        "max_total_workers": payload.get("max_total_workers", min(32, worker_count * 4)),
-        "stagger_seconds": payload.get("stagger_seconds", 20),
-        "quick_retire_seconds": payload.get("quick_retire_seconds", 300),
-        "workspace_mode": ws_mode,
-        "verify_cmd": verify_cmd,
-        "reviewer_on_landing": payload.get("reviewer_on_landing", False),
-        "referee_enabled": payload.get("referee_enabled", True),
-        "referee_interval_seconds": payload.get("referee_interval_seconds", 720),
-        "plateau_threshold": payload.get("plateau_threshold", 80),
-        "worker_home_isolation": payload.get("worker_home_isolation", True),
-    }
-    if "starting_workers" in payload:
-        resolved["starting_workers"] = payload["starting_workers"]
-    return resolved
+    return normalize_hard_config(raw.get("worker_count", 4), raw)
 
 
-def _resolve_relay_config(project: str, payload: dict) -> dict:
-    worker_count = payload.get("worker_count", 4)
-    keep_files = [validate_relative_keep_path(item).as_posix() for item in payload["keep_files"]]
-    raw_targets = payload.get("targets", [])
-    targets = [float(x) for x in raw_targets] if raw_targets else []
-    unit = payload.get("unit", "")
-    resolved = {
-        "keep_files": keep_files,
-        "eval_cmd": payload["eval_cmd"].strip(),
-        "direction": payload["direction"],
-        "unit": unit.strip() if isinstance(unit, str) else "",
-        "worker_count": worker_count,
-        "max_total_workers": payload.get("max_total_workers", min(32, worker_count * 4)),
-        "swarm_mode": payload.get("swarm_mode", "greedy"),
-        "hint_first_leg": payload.get("hint_first_leg", False),
-        "targets": targets,
-        "eval_timeout_seconds": payload.get("eval_timeout_seconds", 300),
-        "referee_enabled": payload.get("referee_enabled", True),
-        "referee_interval_seconds": payload.get("referee_interval_seconds", 720),
-        "plateau_threshold": payload.get("plateau_threshold", 80),
-        "nelson_taper": payload.get("nelson_taper", True),
-        "taper_after_waves": payload.get("taper_after_waves", 2),
-        "taper_width": payload.get("taper_width", 1),
-        "diversity_top_m": payload.get("diversity_top_m", 2),
-        "stagger_seconds": payload.get("stagger_seconds", 5),
-    }
-    promotion_gate = normalize_promotion_gate(payload.get("promotion_gate"))
-    if promotion_gate is not None:
-        resolved["promotion_gate"] = promotion_gate
-    return resolved
-
-
-def _validate_relay_open_payload(project: str, payload: dict) -> None:
-    check_fields(
-        payload,
-        {
-            "keep_files",
-            "eval_cmd",
-            "direction",
-            "unit",
-            "worker_count",
-            "max_total_workers",
-            "swarm_mode",
-            "hint_first_leg",
-            "targets",
-            "eval_timeout_seconds",
-            "referee_enabled",
-            "referee_interval_seconds",
-            "plateau_threshold",
-            "nelson_taper",
-            "taper_after_waves",
-            "taper_width",
-            "diversity_top_m",
-            "stagger_seconds",
-            "promotion_gate",
-        },
-        {"keep_files", "eval_cmd", "direction"},
-    )
-    raw_keep = payload["keep_files"]
-    if not isinstance(raw_keep, list) or not 1 <= len(raw_keep) <= 50:
-        raise ValueError("keep_files must list 1 to 50 relative file paths")
-    project_root = Path(project).expanduser().resolve()
-    normalized_keep = verify_regular_keep_files(project_root, raw_keep)
-    seen_keep: set[str] = set()
-    for raw, posix in zip(raw_keep, normalized_keep):
-        if posix in seen_keep:
-            raise ValueError(f"Duplicate entry in keep_files: {raw!r}")
-        seen_keep.add(posix)
-
-    eval_cmd = payload["eval_cmd"]
-    if not isinstance(eval_cmd, str) or not eval_cmd.strip() or len(eval_cmd) > 1000:
-        raise ValueError("eval_cmd must be nonempty text of at most 1000 characters")
-
-    direction = payload["direction"]
-    if direction not in {"minimize", "maximize"}:
-        raise ValueError("direction must be minimize or maximize")
-
-    if "unit" in payload and (not isinstance(payload["unit"], str) or len(payload["unit"]) > 40):
-        raise ValueError("unit must be text of at most 40 characters")
-
-    worker_count = payload.get("worker_count", 4)
-    _integer(worker_count, "worker_count", 1, 8)
-    _integer(
-        payload.get("max_total_workers", min(32, worker_count * 4)),
-        "max_total_workers",
-        worker_count,
-        64,
-    )
-    swarm_mode = payload.get("swarm_mode", "greedy")
-    if swarm_mode not in {"greedy", "isolated", "selective"}:
-        raise ValueError("swarm_mode must be greedy, isolated, or selective")
-    if swarm_mode == "selective" and worker_count < 2:
-        raise ValueError("swarm_mode='selective' requires worker_count >= 2")
-    for bool_key in ("hint_first_leg", "referee_enabled", "nelson_taper"):
-        if bool_key in payload and type(payload[bool_key]) is not bool:
-            raise ValueError(f"{bool_key} must be a boolean")
-
-    if "targets" in payload and payload["targets"] is not None:
-        raw_targets = payload["targets"]
-        if not isinstance(raw_targets, list) or len(raw_targets) > 20:
-            raise ValueError("targets must be a list of at most 20 finite numbers")
-        prev: float | None = None
-        for val in raw_targets:
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
-                raise ValueError("targets must contain only finite numbers")
-            num = float(val)
-            if prev is not None:
-                ok = (num < prev - 1e-9) if direction == "minimize" else (num > prev + 1e-9)
-                if not ok:
-                    raise ValueError(f"targets must be strictly monotone in direction={direction}")
-            prev = num
-
-    _integer(payload.get("eval_timeout_seconds", 300), "eval_timeout_seconds", 1, 3600)
-    _integer(payload.get("referee_interval_seconds", 720), "referee_interval_seconds", 0, 3600)
-    _integer(payload.get("plateau_threshold", 80), "plateau_threshold", 0, 100)
-    _integer(payload.get("taper_after_waves", 2), "taper_after_waves", 1, 10)
-    _integer(payload.get("taper_width", 1), "taper_width", 1, worker_count)
-    _integer(payload.get("diversity_top_m", 2), "diversity_top_m", 1, 4)
-    _integer(payload.get("stagger_seconds", 5), "stagger_seconds", 0, 120)
-    normalize_promotion_gate(payload.get("promotion_gate"))
+def _resolve_relay_config(project: str, payload: dict, *, verify_files: bool = False) -> dict:
+    check_fields(payload, RELAY_CONFIG_FIELDS, RELAY_REQUIRED_FIELDS)
+    normalized = normalize_relay_config(payload.get("worker_count", 4), payload)
+    if verify_files:
+        verify_regular_keep_files(Path(project).expanduser().resolve(), normalized["keep_files"])
+    return normalized
 
 
 def validate(args: dict, payload: dict) -> None:
@@ -264,54 +138,10 @@ def validate(args: dict, payload: dict) -> None:
                 raise ValueError("worker_count must be 2 or 4")
             return
         if mode == "hard":
-            check_fields(
-                payload,
-                {
-                    "worker_count",
-                    "starting_workers",
-                    "max_total_workers",
-                    "stagger_seconds",
-                    "quick_retire_seconds",
-                    "workspace_mode",
-                    "verify_cmd",
-                    "reviewer_on_landing",
-                    "referee_enabled",
-                    "referee_interval_seconds",
-                    "plateau_threshold",
-                    "worker_home_isolation",
-                },
-            )
-            worker_count = payload.get("worker_count", 4)
-            _integer(worker_count, "worker_count", 2, 8)
-            _integer(payload.get("starting_workers", worker_count), "starting_workers", 1, worker_count)
-            _integer(
-                payload.get("max_total_workers", min(32, worker_count * 4)),
-                "max_total_workers",
-                worker_count,
-                32,
-            )
-            _integer(payload.get("stagger_seconds", 20), "stagger_seconds", 0, 120)
-            _integer(payload.get("quick_retire_seconds", 300), "quick_retire_seconds", 0, 1800)
-            if "workspace_mode" in payload:
-                ws_mode = payload["workspace_mode"]
-                if ws_mode not in {"git", "files"}:
-                    raise ValueError("workspace_mode must be git or files")
-                if ws_mode == "git":
-                    _require_git_workspace(args["project"])
-            if "verify_cmd" in payload and payload["verify_cmd"] is not None:
-                if not isinstance(payload["verify_cmd"], str) or len(payload["verify_cmd"]) > 500:
-                    raise ValueError("verify_cmd must be text of at most 500 characters")
-            if "reviewer_on_landing" in payload and type(payload["reviewer_on_landing"]) is not bool:
-                raise ValueError("reviewer_on_landing must be a boolean")
-            if "referee_enabled" in payload and type(payload["referee_enabled"]) is not bool:
-                raise ValueError("referee_enabled must be a boolean")
-            _integer(payload.get("referee_interval_seconds", 720), "referee_interval_seconds", 0, 3600)
-            _integer(payload.get("plateau_threshold", 80), "plateau_threshold", 0, 100)
-            if "worker_home_isolation" in payload and type(payload["worker_home_isolation"]) is not bool:
-                raise ValueError("worker_home_isolation must be a boolean")
+            _resolve_hard_config(args["project"], payload)
             return
         if mode == "relay_climb":
-            _validate_relay_open_payload(args["project"], payload)
+            _resolve_relay_config(args["project"], payload, verify_files=True)
             return
         raise ValueError("Gestalt-Work supports mode=async_collaboration, mode=hard or mode=relay_climb")
 
@@ -742,7 +572,7 @@ def _collect(store: GestaltStore, args: dict) -> dict:
     return {"success": all(item["success"] for item in deliveries), "deliveries": deliveries}
 
 
-def dispatch(args: dict, payload: dict, identities: dict) -> dict:
+def dispatch(args: dict, payload: dict, _identities: dict) -> dict:
     store, action = GestaltStore(args["project"]), args["action"]
     if action == "open":
         mode = args.get("mode", "async_collaboration")
@@ -750,7 +580,7 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
             config = _resolve_hard_config(args["project"], payload)
             git_mod = _load_git_integration() if config["workspace_mode"] == "git" else None
             on_create = (
-                (lambda rid: git_mod.init_integration_repo(store.project, rid))
+                (lambda rid: git_mod.init_integration_repo(store.project, rid, verify_cmd=config.get("verify_cmd")))
                 if git_mod is not None
                 else None
             )

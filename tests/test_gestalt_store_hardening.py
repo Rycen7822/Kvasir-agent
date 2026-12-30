@@ -636,3 +636,595 @@ def test_referee_budget_redaction_and_fail_closed_missing_score():
     t0 = time.monotonic()
     assert _REF_MOD.extract_json_object("{x" * 2000 + "}" * 2000) is None
     assert time.monotonic() - t0 < 1.0
+
+    # referee.extract_json_object reuses _workflow_common.extract_json_object even when loaded standalone.
+    wf_common = importlib.import_module("delphi.gestalt-work._workflow_common")
+    assert _REF_MOD.extract_json_object is wf_common.extract_json_object
+    ref_path = Path(__file__).resolve().parents[1] / "delphi" / "gestalt-work" / "referee.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util, pathlib; "
+                f"spec = importlib.util.spec_from_file_location('_standalone_ref', {str(ref_path)!r}); "
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                "assert mod.extract_json_object('prefix {\"ok\": 1} suffix') == {'ok': 1}"
+            ),
+        ],
+        env={**os.environ, "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_r2_verify_cmd_persisted_in_integration_git_and_fails_closed_on_corrupt_db(tmp_path):
+    project = _init_git_repo(tmp_path / "r2-verify")
+    stored_cmd = f"{sys.executable} -c 'import app; assert app.X == 1'"
+    opened = _delphi(
+        project,
+        "open",
+        mode="hard",
+        goal="Authoritative verify_cmd in integration.git",
+        request_id="open-r2-verify",
+        input={"worker_count": 2, "workspace_mode": "git", "verify_cmd": stored_cmd},
+    )
+    assert opened["ok"], opened
+    run_id = opened["run_id"]
+    integration_repo = Path(opened["integration_repo"])
+    assert _git(integration_repo, "config", "--local", "--get", "gestalt.verifyCmd").stdout.strip() == stored_cmd
+
+    wt = _GIT_MOD.create_worktree(project, run_id, "s1-g1")
+    repo = Path(wt["repo_dir"])
+    (repo / "app.py").write_text("X = 999\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-q", "-m", "break invariant")
+
+    # Pointing --state-dir to an empty directory cannot bypass verify_cmd via override or omission.
+    empty_state = tmp_path / "empty_state_dir"
+    empty_state.mkdir()
+    for extra in (["--verify-cmd", "true"], []):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(_DELPHI_CLI),
+                "--state-dir",
+                str(empty_state),
+                "gestalt-work",
+                "merge",
+                "--project",
+                str(project),
+                "--run-id",
+                run_id,
+                "--agent-id",
+                "s1-g1",
+                "--repo-dir",
+                str(repo),
+                *extra,
+            ],
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        res = json.loads(proc.stdout)
+        assert proc.returncode == 1 and not res["ok"]
+
+    # Direct locked_merge rejects conflicting verify_cmd override.
+    with pytest.raises(ValueError, match="verify_cmd"):
+        _GIT_MOD.locked_merge(project, run_id, "s1-g1", repo, verify_cmd="true")
+
+    # Corrupt state.sqlite3 fails closed even on a legacy repo lacking gestalt.verifyCmd.
+    _git(integration_repo, "config", "--local", "--unset", "gestalt.verifyCmd")
+    corrupt_state = tmp_path / "corrupt_state"
+    corrupt_db = corrupt_state / "gestalt-work" / "state.sqlite3"
+    corrupt_db.parent.mkdir(parents=True)
+    corrupt_db.write_bytes(b"not a valid sqlite database")
+    proc_corrupt = subprocess.run(
+        [
+            sys.executable,
+            str(_DELPHI_CLI),
+            "--state-dir",
+            str(corrupt_state),
+            "gestalt-work",
+            "merge",
+            "--project",
+            str(project),
+            "--run-id",
+            run_id,
+            "--agent-id",
+            "s1-g1",
+            "--repo-dir",
+            str(repo),
+        ],
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    res_corrupt = json.loads(proc_corrupt.stdout)
+    assert proc_corrupt.returncode == 1 and not res_corrupt["ok"]
+    assert _GIT_MOD.git_progress_summary(project, run_id)["commit_count"] == 0
+
+
+def test_r2_git_verify_reap_does_not_hang_on_detached_setsid_child(tmp_path):
+    project = _init_git_repo(tmp_path / "r2-setsid")
+    opened = _delphi(
+        project,
+        "open",
+        mode="hard",
+        goal="Bounded setsid child reap",
+        request_id="open-r2-setsid",
+        input={"worker_count": 2, "workspace_mode": "git"},
+    )
+    run_id = opened["run_id"]
+    wt = _GIT_MOD.create_worktree(project, run_id, "s1-g1")
+    repo = Path(wt["repo_dir"])
+    (repo / "app.py").write_text("X = 2\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-q", "-m", "touch app")
+
+    pid_file = tmp_path / "detached.pid"
+    cmd = (
+        f"{sys.executable} -c "
+        f"\"import os, pathlib, subprocess, time; "
+        f"p = subprocess.Popen(['sleep', '20'], start_new_session=True); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); "
+        f"time.sleep(20)\""
+    )
+    t0 = time.monotonic()
+    try:
+        res = _GIT_MOD.locked_merge(project, run_id, "s1-g1", repo, verify_cmd=cmd, verify_timeout=1)
+        elapsed = time.monotonic() - t0
+        assert not res["ok"] and res.get("timed_out") is True and res["returncode"] == 124
+        assert elapsed < 7.0, f"locked_merge hung on detached setsid child: {elapsed:.2f}s"
+    finally:
+        if pid_file.is_file():
+            try:
+                os.kill(int(pid_file.read_text(encoding="utf-8").strip()), 9)
+            except (OSError, ValueError):
+                pass
+
+
+def test_r2_git_and_isolation_rmtree_handle_0000_dirs_and_standalone_import(tmp_path):
+    if os.geteuid() != 0:
+        project = _init_git_repo(tmp_path / "r2-0000")
+        opened = _delphi(
+            project,
+            "open",
+            mode="hard",
+            goal="Clean 0000 dirs",
+            request_id="open-r2-0000",
+            input={"worker_count": 2, "workspace_mode": "git"},
+        )
+        run_id = opened["run_id"]
+        repo = Path(_GIT_MOD.create_worktree(project, run_id, "s1-g1")["repo_dir"])
+
+        locked_sub = repo / "locked_dir" / "nested"
+        locked_sub.mkdir(parents=True)
+        secret_file = locked_sub / "f.txt"
+        secret_file.write_text("x", encoding="utf-8")
+        os.chmod(secret_file, 0o000)
+        os.chmod(locked_sub, 0o000)
+        os.chmod(locked_sub.parent, 0o000)
+        try:
+            cleaned = _GIT_MOD.cleanup_worktree(project, run_id, "s1-g1")
+            assert cleaned["removed"] is True and not repo.exists()
+        finally:
+            if repo.exists():
+                for p in (locked_sub.parent, locked_sub, secret_file):
+                    if p.exists():
+                        os.chmod(p, 0o700)
+
+        iso_root = tmp_path / "iso_0000"
+        iso_nested = iso_root / "a" / "b"
+        iso_nested.mkdir(parents=True)
+        (iso_nested / "c.txt").write_text("y", encoding="utf-8")
+        os.chmod(iso_nested / "c.txt", 0o000)
+        os.chmod(iso_nested, 0o000)
+        os.chmod(iso_root / "a", 0o000)
+        _ISO_MOD.cleanup_isolated_home(iso_root)
+        assert not iso_root.exists()
+
+    # Standalone loading without kvasir_agent on sys.path succeeds for both modules.
+    repo_root = Path(__file__).resolve().parents[1]
+    for mod_name in ("git_integration.py", "isolation.py"):
+        mod_path = repo_root / "delphi" / "gestalt-work" / mod_name
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                (
+                    "import importlib.util; "
+                    f"spec = importlib.util.spec_from_file_location('_m', {str(mod_path)!r}); "
+                    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"{mod_name} standalone load failed: {proc.stderr}"
+
+
+def test_r2_relay_exact_digest_isolation_stage_lead_race_and_finished_run_guards(tmp_path):
+    project = tmp_path / "r2-relay-guards"
+    project.mkdir()
+    (project / "solver.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    store = _STORE_MOD.GestaltStore(str(project))
+    opened = store.open(
+        "open-r2-relay",
+        "Maximize exact digest",
+        2,
+        mode="relay_climb",
+        config={
+            "keep_files": ["solver.py"],
+            "eval_cmd": "true",
+            "direction": "maximize",
+            "promotion_gate": {"confirm_runs": 2, "min_se_multiple": 1.0, "prior_spread": 0.05},
+        },
+        on_create=lambda _rid: {
+            "baseline_score": 0.50,
+            "baseline_hash": "same_ws_hash",
+            "baseline_exact_digest": "exact_v1",
+            "best_dir": str(tmp_path / "best"),
+            "relay_dir": str(tmp_path / "relay"),
+            "base_dir": str(tmp_path / "base"),
+        },
+    )
+    run_id = opened["run_id"]
+    store.prepare(run_id, "p1", "s1-g1")
+    store.prepare(run_id, "p2", "s2-g1")
+
+    # Indentation collision: same keep_hash as baseline, distinct exact_keep_digest, jumping 0.50 -> 0.99.
+    store.record_relay_eval(
+        run_id,
+        agent_id="s1-g1",
+        slot_idx=1,
+        wave=1,
+        score=0.50,
+        keep_hash="same_ws_hash",
+        exact_keep_digest="exact_v1",
+        duration_ms=10,
+        candidate_dir=None,
+        snapshot_dir=str(tmp_path / "c_v1"),
+        direction="maximize",
+        diversity_top_m=2,
+        defer_promotion=True,
+    )
+    rec_v2 = store.record_relay_eval(
+        run_id,
+        agent_id="s1-g1",
+        slot_idx=1,
+        wave=1,
+        score=0.99,
+        keep_hash="same_ws_hash",
+        exact_keep_digest="exact_v2",
+        duration_ms=10,
+        candidate_dir=None,
+        snapshot_dir=str(tmp_path / "c_v2"),
+        direction="maximize",
+        diversity_top_m=2,
+        defer_promotion=True,
+    )
+    assert rec_v2["deferred_promotion"] is True
+
+    # Bool and non-finite confirmation scores fail atomically before touching DB.
+    for bad_score in (True, False, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite"):
+            store.confirm_relay_promotion(
+                run_id,
+                agent_id="s1-g1",
+                slot_idx=1,
+                wave=1,
+                keep_hash="same_ws_hash",
+                exact_keep_digest="exact_v2",
+                confirm_results=[{"score": 0.99, "duration_ms": 5}, {"score": bad_score, "duration_ms": 5}],
+                snapshot_dir=str(tmp_path / "c_v2"),
+                direction="maximize",
+            )
+
+    conf_v2 = store.confirm_relay_promotion(
+        run_id,
+        agent_id="s1-g1",
+        slot_idx=1,
+        wave=1,
+        keep_hash="same_ws_hash",
+        exact_keep_digest="exact_v2",
+        confirm_results=[{"score": 0.99, "duration_ms": 5}, {"score": 0.99, "duration_ms": 5}],
+        snapshot_dir=str(tmp_path / "c_v2"),
+        direction="maximize",
+    )
+    assert conf_v2["promoted"] is True
+    assert conf_v2["decision"]["candidate_mean"] == pytest.approx(0.99)
+    assert conf_v2["decision"]["incumbent_mean"] == pytest.approx(0.50)
+    assert conf_v2["incumbent_score"] == pytest.approx(0.99)
+    assert json.loads(store.run(run_id)["config_json"])["incumbent_exact_digest"] == "exact_v2"
+
+    # Promotion race: peer promotes a non-deterministic incumbent (1 eval), then deterministic candidate calls confirm with [].
+    store.record_relay_eval(
+        run_id,
+        agent_id="s2-g1",
+        slot_idx=2,
+        wave=1,
+        score=1.20,
+        keep_hash="inc_single",
+        exact_keep_digest="exact_inc_single",
+        duration_ms=10,
+        candidate_dir=None,
+        snapshot_dir=str(tmp_path / "c_inc"),
+        direction="maximize",
+        diversity_top_m=2,
+        defer_promotion=False,
+    )
+    for _ in range(2):
+        store.record_relay_eval(
+            run_id,
+            agent_id="s1-g1",
+            slot_idx=1,
+            wave=1,
+            score=1.50,
+            keep_hash="cand_race",
+            exact_keep_digest="exact_cand_race",
+            duration_ms=10,
+            candidate_dir=None,
+            snapshot_dir=str(tmp_path / "c_race"),
+            direction="maximize",
+            diversity_top_m=2,
+            defer_promotion=True,
+        )
+    # Seed an existing relay_candidates row for cand_race to ensure stage_screening_lead does not delete it.
+    with store.connect(write=True) as conn:
+        conn.execute(
+            "insert or replace into relay_candidates values(?,?,?,?,?,?,?,?)",
+            (run_id, "cand_race", 1.10, "s1-g1", 1, 1, str(tmp_path / "c_race"), time.time_ns()),
+        )
+    race_res = store.confirm_relay_promotion(
+        run_id,
+        agent_id="s1-g1",
+        slot_idx=1,
+        wave=1,
+        keep_hash="cand_race",
+        exact_keep_digest="exact_cand_race",
+        confirm_results=[],
+        snapshot_dir=str(tmp_path / "c_race"),
+        direction="maximize",
+    )
+    assert race_res["promoted"] is False
+    assert race_res["decision"]["status"] == "stage_screening_lead"
+    with store.connect() as conn:
+        assert conn.execute(
+            "select 1 from relay_candidates where run_id=? and keep_hash='cand_race'", (run_id,)
+        ).fetchone() is not None
+        assert conn.execute(
+            "select count(*) from events where run_id=? and kind='relay_promotion_rejected'", (run_id,)
+        ).fetchone()[0] == 0
+    assert store.relay_summary(run_id).get("screening_lead", {}).get("keep_hash") == "cand_race"
+
+    # Legacy exact_keep_digest IS NULL rows still fall back to keep_hash matching.
+    with store.connect(write=True) as conn:
+        conn.execute(
+            "insert into relay_evals values('e_leg',?,'s1-g1',1,1,0.42,'legacy_h',NULL,1,0,1,NULL,?)",
+            (run_id, time.time_ns()),
+        )
+        _, c_obs, _ = store._relay_pair_observations(conn, run_id, {}, "legacy_h", "new_exact")
+    assert len(c_obs) == 1 and c_obs[0]["score"] == pytest.approx(0.42)
+
+    # Finished run blocks all three relay write methods.
+    store.record(run_id, "r1", "s1-g1", "not_started", None)
+    store.record(run_id, "r2", "s2-g1", "not_started", None)
+    report = project / "final.md"
+    report.write_text("Done\n", encoding="utf-8")
+    store.finish(run_id, "fin-1", str(report), "completed", "")
+
+    with pytest.raises(ValueError, match="finished"):
+        store.record_relay_eval(
+            run_id,
+            agent_id="s1-g1",
+            slot_idx=1,
+            wave=1,
+            score=9.99,
+            keep_hash="after_fin",
+            duration_ms=1,
+            candidate_dir=None,
+            snapshot_dir=str(tmp_path / "af"),
+            direction="maximize",
+            diversity_top_m=2,
+        )
+    with pytest.raises(ValueError, match="finished"):
+        store.confirm_relay_promotion(
+            run_id,
+            agent_id="s1-g1",
+            slot_idx=1,
+            wave=1,
+            keep_hash="after_fin",
+            exact_keep_digest="after_fin_ex",
+            confirm_results=[{"score": 9.99}],
+            snapshot_dir=str(tmp_path / "af"),
+            direction="maximize",
+        )
+    with pytest.raises(ValueError, match="finished"):
+        store.record_relay_leg_complete(
+            run_id,
+            agent_id="s1-g1",
+            improved_global=False,
+            starting_score=1.20,
+            stop_reason="completed",
+        )
+    assert store.relay_summary(run_id)["incumbent_score"] == pytest.approx(1.20)
+
+
+def test_r2_store_batch_deps_terminal_worker_ready_ids_effort_symlink_and_echo_fold(tmp_path):
+    project = tmp_path / "r2-store-misc"
+    project.mkdir()
+    store = _STORE_MOD.GestaltStore(str(project))
+    opened = store.open("open-misc", "R2 store invariants", 2, mode="hard", config={"workspace_mode": "files"})
+    run_id = opened["run_id"]
+    assert opened["config"] == {
+        "worker_count": 2,
+        "max_total_workers": 8,
+        "stagger_seconds": 20,
+        "quick_retire_seconds": 300,
+        "workspace_mode": "files",
+        "verify_cmd": None,
+        "reviewer_on_landing": False,
+    }
+    store.prepare(run_id, "p1", "s1-g1")
+    store.record(run_id, "r1", "s1-g1", "started", "h1")
+    store.prepare(run_id, "p2", "s2-g1")
+    store.record(run_id, "r2", "s2-g1", "started", "h2")
+
+    # 1. Batch redeclare with identical deps succeeds; mutating existing task's deps fails atomically.
+    batch_items = [
+        {"id": "a", "title": "Task A"},
+        {"id": "b", "title": "Task B", "depends_on": ["a"]},
+        {"id": "c", "title": "Task C"},
+    ]
+    b1 = store.task_action(run_id, "b1", {"op": "batch", "agent_id": "s1-g1", "items": batch_items})
+    b2 = store.task_action(run_id, "b2", {"op": "batch", "agent_id": "s2-g1", "items": batch_items})
+    assert b2["task_ids"] == b1["task_ids"]
+
+    with pytest.raises(ValueError, match="Existing title has another task definition"):
+        store.task_action(
+            run_id,
+            "b3-mutate",
+            {
+                "op": "batch",
+                "agent_id": "s2-g1",
+                "items": [
+                    {"id": "a", "title": "Task A"},
+                    {"id": "c", "title": "Task C", "depends_on": ["a"]},
+                    {"id": "d", "title": "Should Rollback"},
+                ],
+            },
+        )
+    assert store.status(run_id)["task_counts"].get("queued") == 3
+    with store.connect() as conn:
+        assert store._task(conn, run_id, b1["task_ids"]["c"])["depends_on"] == []
+
+    # 2. status()["ready_task_ids"] is not truncated by the 20-task page limit.
+    many = [{"id": "blocker", "title": "Blocker root"}]
+    for i in range(22):
+        many.append({"id": f"blk_{i}", "title": f"Blocked leaf {i}", "depends_on": ["blocker"]})
+    many.append({"id": "late_ready", "title": "Late ready task"})
+    b_many = store.task_action(run_id, "b-many", {"op": "batch", "items": many})
+    store.task_action(run_id, "cl-a", {"op": "claim", "agent_id": "s1-g1", "task_id": b1["task_ids"]["a"]})
+    store.task_action(run_id, "cl-blk", {"op": "claim", "agent_id": "s2-g1", "task_id": b_many["task_ids"]["blocker"]})
+    st_page = store.status(run_id, limit=20)
+    assert b_many["task_ids"]["late_ready"] in st_page["ready_task_ids"]
+    assert st_page["generation_stats"]["ready_tasks"] == len(st_page["ready_task_ids"])
+
+    # 3. Hard-mode echo folding distinguishes distinct snapshot file contents and limitations.
+    bench = project / "bench.json"
+    bench.write_text('{"score": 0.50}\n', encoding="utf-8")
+    p_fact1 = store.publish(
+        run_id,
+        "pub-f1",
+        {
+            "op": "note",
+            "agent_id": "s1-g1",
+            "kind": "FACT",
+            "summary": "Benchmark measurement recorded",
+            "limitations": "small batch only",
+            "paths": [str(bench)],
+        },
+    )
+    bench.write_text('{"score": 0.95}\n', encoding="utf-8")
+    p_fact2 = store.publish(
+        run_id,
+        "pub-f2",
+        {
+            "op": "note",
+            "agent_id": "s1-g1",
+            "kind": "FACT",
+            "summary": "Benchmark measurement recorded",
+            "limitations": "small batch only",
+            "paths": [str(bench)],
+        },
+    )
+    assert not p_fact2.get("echo_folded") and p_fact2["publication_id"] != p_fact1["publication_id"]
+    assert "0.95" in Path(p_fact2["files"][0]["snapshot_path"]).read_text(encoding="utf-8")
+
+    p_fact3 = store.publish(
+        run_id,
+        "pub-f3",
+        {
+            "op": "note",
+            "agent_id": "s1-g1",
+            "kind": "FACT",
+            "summary": "Benchmark measurement recorded",
+            "limitations": "full dataset",
+            "paths": [str(bench)],
+        },
+    )
+    assert not p_fact3.get("echo_folded") and p_fact3["publication_id"] != p_fact2["publication_id"]
+
+    p_fact4 = store.publish(
+        run_id,
+        "pub-f4",
+        {
+            "op": "note",
+            "agent_id": "s2-g1",
+            "kind": "FACT",
+            "summary": "Benchmark measurement recorded",
+            "limitations": "full dataset",
+            "paths": [str(bench)],
+        },
+    )
+    assert p_fact4.get("echo_folded") is True and p_fact4["duplicate_of"] == p_fact3["publication_id"]
+
+    # 4. Symlink loop in _file() raises ValueError (maps to invalid_input via ka_delphi, not RuntimeError).
+    loop_a = project / "loop_a"
+    loop_b = project / "loop_b"
+    os.symlink(loop_b, loop_a)
+    os.symlink(loop_a, loop_b)
+    with pytest.raises(ValueError, match="resolved"):
+        store._file(str(loop_a))
+    bad_note = _delphi(
+        project,
+        "update",
+        run_id=run_id,
+        request_id="req-loop",
+        input={"op": "note", "agent_id": "s1-g1", "kind": "FACT", "summary": "Loop test", "paths": [str(loop_a)]},
+    )
+    assert not bad_note["ok"] and bad_note.get("error_type") == "invalid_input"
+
+    # 5. Active-run effort_summary uses live wall clock instead of reporting 0.0.
+    one_hour_ago = time.time_ns() - 3600 * 1_000_000_000
+    with store.connect(write=True) as conn:
+        conn.execute("update runs set created_ns=? where run_id=?", (one_hour_ago, run_id))
+        conn.execute("update workers set started_ns=? where run_id=? and agent_id='s1-g1'", (one_hour_ago, run_id))
+        conn.execute("update events set created_ns=? where run_id=?", (one_hour_ago, run_id))
+    eff = store.status(run_id)["effort_summary"]
+    assert eff["wall_hours"] >= 0.99
+    assert eff["working_agent_hours"] >= 0.99
+
+    # 6. Terminal worker cannot create tasks, publish notes, or complete tasks.
+    store.record(run_id, "r1-fail", "s1-g1", "failed", None)
+    with pytest.raises(ValueError, match="Ended worker"):
+        store.task_action(run_id, "cr-term", {"op": "create", "agent_id": "s1-g1", "title": "After failure"})
+    with pytest.raises(ValueError, match="Ended worker"):
+        store.publish(run_id, "note-term", {"op": "note", "agent_id": "s1-g1", "kind": "FACT", "summary": "Late fact"})
+    with pytest.raises(ValueError, match="Ended worker"):
+        store.publish(
+            run_id,
+            "done-term",
+            {
+                "op": "done",
+                "agent_id": "s1-g1",
+                "task_id": b1["task_ids"]["a"],
+                "claim_version": 1,
+                "summary": "Verified pytest passed 10/10",
+            },
+        )
+    assert store.worker(run_id, "s1-g1")["tasks_completed"] == 0
+    with store.connect() as conn:
+        assert store._task(conn, run_id, b1["task_ids"]["a"])["state"] == "claimed"
+
+    # 7. SKILL.md omits unsupported must_not_regress_gates and stays under 4500 chars.
+    skill_md = (Path(__file__).resolve().parents[1] / "skills" / "delphi-gestalt-work" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "must_not_regress_gates" not in skill_md
+    assert len(skill_md) < 4500

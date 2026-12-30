@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import fcntl
+import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import sqlite3
-import stat
 import subprocess
 import sys
 import time
@@ -200,7 +200,48 @@ def is_git_repo(project: str | Path) -> bool:
     return _resolve_head_commit(project_path) is not None
 
 
-def init_integration_repo(project: str | Path, run_id: str) -> dict:
+def _load_force_rmtree():
+    try:
+        return importlib.import_module("kvasir_agent.services.clean_overlay").force_rmtree
+    except ModuleNotFoundError:
+        pass
+    key = "_kvasir_clean_overlay"
+    cached = sys.modules.get(key)
+    if cached is not None:
+        return cached.force_rmtree
+    path = Path(__file__).resolve().parents[2] / "kvasir_agent" / "services" / "clean_overlay.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load clean_overlay.py from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+    return mod.force_rmtree
+
+
+_rmtree = _load_force_rmtree()
+
+
+def _read_repo_verify_cmd(integration_repo: Path) -> str | None:
+    proc = _git(["config", "--local", "--get", "gestalt.verifyCmd"], cwd=integration_repo, check=False)
+    if proc.returncode == 1:
+        return None
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to read gestalt.verifyCmd from {integration_repo}: {proc.stderr.strip()[:300]}")
+    cmd = proc.stdout.strip()
+    return cmd or None
+
+
+def init_integration_repo(
+    project: str | Path,
+    run_id: str,
+    *,
+    verify_cmd: str | None = None,
+) -> dict:
     """Create or reuse <project>/.work/gestalt-work/<run_id>/integration.git seeded from HEAD."""
     _validate_identifier(run_id, "run_id")
     project_path = _resolve_project(project)
@@ -208,11 +249,18 @@ def init_integration_repo(project: str | Path, run_id: str) -> dict:
     if not head_commit:
         raise ValueError(f"Project is not a valid git repository with a resolvable HEAD commit: {project_path}")
 
+    clean_verify = verify_cmd.strip() if isinstance(verify_cmd, str) and verify_cmd.strip() else None
     branch = _branch_name(run_id)
     branch_ref = f"refs/heads/{branch}"
     integration_repo = _integration_repo_path(project_path, run_id)
 
     if _is_initialized_integration_repo(integration_repo, branch):
+        existing_verify = _read_repo_verify_cmd(integration_repo)
+        if clean_verify is not None:
+            if existing_verify is None:
+                _git(["config", "--local", "--", "gestalt.verifyCmd", clean_verify], cwd=integration_repo)
+            elif existing_verify != clean_verify:
+                raise ValueError("Integration repository already has a different gestalt.verifyCmd")
         base_commit = _resolve_ref_commit(integration_repo, _BASE_REF) or _resolve_ref_commit(integration_repo, branch_ref)
         return {
             "integration_repo": str(integration_repo),
@@ -228,6 +276,8 @@ def init_integration_repo(project: str | Path, run_id: str) -> dict:
         _git(["init", "--bare", "--", str(integration_repo)])
         _git(["config", "receive.denyNonFastForwards", "true"], cwd=integration_repo)
         _git(["config", "receive.denyDeletes", "true"], cwd=integration_repo)
+        if clean_verify is not None:
+            _git(["config", "--local", "--", "gestalt.verifyCmd", clean_verify], cwd=integration_repo)
         # Push by raw path and commit SHA so project's working tree, index, branches and remotes stay untouched.
         _git(
             ["push", "--no-verify", "--", str(integration_repo), f"{head_commit}:{branch_ref}"],
@@ -289,36 +339,6 @@ def create_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
         raise
 
     return {"repo_dir": str(worktree_dir), "branch": branch, "head": head}
-
-
-def _rmtree(path: Path) -> None:
-    if not path.exists() and not path.is_symlink():
-        return
-    if path.is_symlink():
-        path.unlink(missing_ok=True)
-        return
-
-    def _make_writable(func, target, _exc) -> None:
-        parent = os.path.dirname(target)
-        if parent and not os.path.islink(parent):
-            try:
-                os.chmod(parent, stat.S_IRWXU)
-            except OSError:
-                pass
-        if not os.path.islink(target):
-            try:
-                os.chmod(target, stat.S_IRWXU)
-            except OSError:
-                pass
-        try:
-            func(target)
-        except FileNotFoundError:
-            pass
-
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_make_writable)
-    else:
-        shutil.rmtree(path, onerror=_make_writable)
 
 
 def _safe_rmtree(path: Path) -> None:
@@ -394,8 +414,21 @@ def _reap_process_group(proc: subprocess.Popen[bytes]) -> bytes:
             proc.kill()
         except OSError:
             pass
-        out, _ = proc.communicate()
-        return out or b""
+        try:
+            out, _ = proc.communicate(timeout=_VERIFY_KILL_GRACE_SECONDS)
+            return out or b""
+        except subprocess.TimeoutExpired as exc:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            return exc.output if isinstance(exc.output, bytes) else b""
 
 
 def _run_verify_cmd(repo_path: Path, verify_cmd: str, timeout: int) -> dict | None:
@@ -558,15 +591,9 @@ def _log_git_event(
             conn.close()
 
 
-def read_run_verify_cmd(project: str | Path, run_id: str) -> str | None:
-    """Best-effort lookup of config.verify_cmd from SQLite when the run exists."""
-    try:
-        _validate_identifier(run_id, "run_id")
-        project_path = _resolve_project(project)
-    except ValueError:
-        return None
+def _read_db_verify_cmd(project_path: Path, run_id: str) -> str | None:
     db_path = _state_db_path(project_path)
-    if not db_path.is_file():
+    if not db_path.exists() and not db_path.is_symlink():
         return None
     conn = None
     try:
@@ -578,16 +605,36 @@ def read_run_verify_cmd(project: str | Path, run_id: str) -> str | None:
         if not row or not row[0]:
             return None
         config = json.loads(row[0])
-        if isinstance(config, dict):
-            cmd = config.get("verify_cmd")
-            if isinstance(cmd, str) and cmd.strip():
-                return cmd.strip()
-    except (sqlite3.Error, OSError, ValueError, TypeError):
-        return None
+        if not isinstance(config, dict):
+            raise ValueError(f"Corrupt run config_json for {run_id}")
+        cmd = config.get("verify_cmd")
+        if cmd is None:
+            return None
+        if not isinstance(cmd, str):
+            raise ValueError(f"Corrupt verify_cmd for {run_id}")
+        return cmd.strip() or None
     finally:
         if conn is not None:
             conn.close()
-    return None
+
+
+def read_run_verify_cmd(project: str | Path, run_id: str) -> str | None:
+    """Authoritative lookup of verify_cmd from integration.git config and SQLite run state."""
+    _validate_identifier(run_id, "run_id")
+    project_path = _resolve_project(project)
+    branch = _branch_name(run_id)
+    integration_repo = _integration_repo_path(project_path, run_id)
+    repo_cmd = (
+        _read_repo_verify_cmd(integration_repo)
+        if _is_initialized_integration_repo(integration_repo, branch)
+        else None
+    )
+    db_cmd = _read_db_verify_cmd(project_path, run_id)
+    if repo_cmd is not None and db_cmd is not None and repo_cmd != db_cmd:
+        raise ValueError(
+            f"Conflicting verify_cmd between integration.git and state.sqlite3 for run {run_id}"
+        )
+    return repo_cmd if repo_cmd is not None else db_cmd
 
 
 def locked_merge(
@@ -613,6 +660,17 @@ def locked_merge(
 
     if not _is_initialized_integration_repo(integration_repo, branch):
         raise ValueError(f"Integration repository is not initialized for run {run_id}")
+
+    stored_verify_cmd = read_run_verify_cmd(project_path, run_id)
+    if verify_cmd is not None and not isinstance(verify_cmd, str):
+        raise ValueError("verify_cmd must be a string")
+    caller_verify_cmd = verify_cmd.strip() if isinstance(verify_cmd, str) else None
+    if stored_verify_cmd is not None:
+        if verify_cmd is not None and caller_verify_cmd != stored_verify_cmd:
+            raise ValueError("Cannot override run's configured verify_cmd")
+        effective_verify: str | None = stored_verify_cmd
+    else:
+        effective_verify = caller_verify_cmd or None
 
     repo_path = Path(repo_dir).expanduser().resolve()
     if not repo_path.is_dir():
@@ -722,7 +780,6 @@ def locked_merge(
         )
         return failed_res
 
-    effective_verify = verify_cmd.strip() if isinstance(verify_cmd, str) and verify_cmd.strip() else None
     if effective_verify is not None:
         failed = _run_verify_cmd(repo_path, effective_verify, verify_timeout)
         if failed is not None:

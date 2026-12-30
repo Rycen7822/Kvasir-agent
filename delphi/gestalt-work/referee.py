@@ -9,9 +9,12 @@ Modeled on nanoclimb's budget-redacted Two-Gate plateau referee (`referee.rs` & 
 """
 from __future__ import annotations
 
-import json
+import importlib
+import importlib.util
 import math
+from pathlib import Path
 import re
+import sys
 from typing import Any
 
 
@@ -106,45 +109,28 @@ def min_elapsed_before_referee(base_interval_seconds: float, consecutive_stalls:
     return base * (1.0 + 0.5 * steps)
 
 
-def extract_json_object(text: str) -> dict[str, Any] | None:
-    """Extract the rightmost valid outer JSON object embedded in `text`, or None."""
-    if not isinstance(text, str) or "{" not in text:
-        return None
+def _load_workflow_common() -> Any:
+    if __package__:
+        return importlib.import_module("._workflow_common", __package__)
+    key = "_gestalt_work_workflow_common"
+    cached = sys.modules.get(key)
+    if cached is not None:
+        return cached
+    path = Path(__file__).resolve().with_name("_workflow_common.py")
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load _workflow_common.py from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+    return mod
 
-    stripped = text.strip()
-    if stripped.startswith("{") and stripped.endswith("}"):
-        try:
-            direct = json.loads(stripped)
-            if isinstance(direct, dict):
-                return direct
-        except ValueError:
-            pass
 
-    decoder = json.JSONDecoder()
-    outer_objects: list[dict[str, Any]] = []
-    covered_until = 0
-    idx = 0
-    length = len(text)
-    while idx < length:
-        start = text.find("{", idx)
-        if start == -1:
-            break
-        if start < covered_until:
-            idx = covered_until
-            continue
-        try:
-            obj, end = decoder.raw_decode(text, start)
-        except ValueError:
-            idx = start + 1
-            continue
-        if isinstance(obj, dict):
-            outer_objects.append(obj)
-            covered_until = end
-            idx = end
-        else:
-            idx = start + 1
-
-    return outer_objects[-1] if outer_objects else None
+extract_json_object = _load_workflow_common().extract_json_object
 
 
 def _default_verdict(threshold: int, reason: str) -> dict[str, Any]:

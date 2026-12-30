@@ -7,11 +7,12 @@ refresh tokens when an access token is present, and excludes memory, session, hi
 and prompt files.
 """
 from dataclasses import dataclass
+import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
-import stat
+import sys
 
 
 __all__ = [
@@ -23,7 +24,31 @@ __all__ = [
     "cleanup_isolated_home",
 ]
 
-_WALK_DEPTH_MAX = 64
+
+def _load_force_rmtree():
+    try:
+        return importlib.import_module("kvasir_agent.services.clean_overlay").force_rmtree
+    except ModuleNotFoundError:
+        pass
+    key = "_kvasir_clean_overlay"
+    cached = sys.modules.get(key)
+    if cached is not None:
+        return cached.force_rmtree
+    path = Path(__file__).resolve().parents[2] / "kvasir_agent" / "services" / "clean_overlay.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load clean_overlay.py from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+    return mod.force_rmtree
+
+
+_force_rmtree = _load_force_rmtree()
 
 _EXCLUDED_CREDENTIAL_MARKERS: tuple[str, ...] = (
     "gates.sqlite",
@@ -147,71 +172,9 @@ def _stage_sanitized_credentials_copy(src: Path, dst: Path) -> bool:
     return stripped
 
 
-def _make_tree_owner_writable(root: Path) -> None:
-    """Walk `root` top-down without following symlinks and mark dirs 0700 / files 0600."""
-    pending: list[tuple[Path, int]] = [(root, 0)]
-    while pending:
-        current, depth = pending.pop()
-        if depth > _WALK_DEPTH_MAX:
-            continue
-        try:
-            st = os.lstat(current)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            continue
-        if stat.S_ISDIR(st.st_mode):
-            try:
-                os.chmod(current, (stat.S_IMODE(st.st_mode) | 0o700))
-            except OSError:
-                pass
-            try:
-                with os.scandir(current) as it:
-                    for entry in it:
-                        entry_path = Path(entry.path)
-                        try:
-                            entry_st = os.lstat(entry_path)
-                        except OSError:
-                            continue
-                        if stat.S_ISLNK(entry_st.st_mode):
-                            continue
-                        if stat.S_ISDIR(entry_st.st_mode):
-                            pending.append((entry_path, depth + 1))
-                        elif stat.S_ISREG(entry_st.st_mode):
-                            try:
-                                os.chmod(entry_path, (stat.S_IMODE(entry_st.st_mode) | 0o600))
-                            except OSError:
-                                pass
-            except OSError:
-                continue
-        elif stat.S_ISREG(st.st_mode):
-            try:
-                os.chmod(current, (stat.S_IMODE(st.st_mode) | 0o600))
-            except OSError:
-                pass
-
-
 def cleanup_isolated_home(home_root: Path) -> None:
     """Make read-only entries owner-writable and cleanly remove `home_root` if it exists."""
-    root = Path(home_root).expanduser()
-    try:
-        st = os.lstat(root)
-    except FileNotFoundError:
-        return
-    except OSError:
-        return
-
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        if not stat.S_ISLNK(st.st_mode):
-            try:
-                os.chmod(root, (stat.S_IMODE(st.st_mode) | 0o600))
-            except OSError:
-                pass
-        root.unlink(missing_ok=True)
-        return
-
-    _make_tree_owner_writable(root)
-    shutil.rmtree(root)
+    _force_rmtree(Path(home_root).expanduser())
 
 
 def stage_isolated_agent_home(
