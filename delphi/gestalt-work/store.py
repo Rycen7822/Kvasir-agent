@@ -875,7 +875,7 @@ class GestaltStore:
                         ordinal = next(slot for slot in range(1, run["worker_count"] + 1) if slot not in occupied)
                     generation = max(((w["generation"] or 1) for w in workers if w["ordinal"] == ordinal), default=0) + 1
             else:
-                if not followup_of and len(workers) >= run["worker_count"]:
+                if not followup_of and sum(1 for w in workers if w["status"] != "not_started") >= run["worker_count"]:
                     raise ValueError("Configured worker_count is already prepared")
                 if len(occupied) >= run["worker_count"]:
                     raise ValueError("All configured worker slots are occupied")
@@ -1786,7 +1786,9 @@ class GestaltStore:
 
     def retire(self, run_id: str, request_id: str, payload: dict) -> dict:
         def execute(conn):
-            self._worker(conn, run_id, payload["agent_id"])
+            worker = self._worker(conn, run_id, payload["agent_id"])
+            if worker["status"] in TERMINAL_WORKERS:
+                raise ValueError("Ended worker cannot retire")
             claimed = conn.execute(
                 "select task_id from tasks where run_id=? and owner=? and state='claimed'",
                 (run_id, payload["agent_id"]),
@@ -2837,6 +2839,20 @@ class GestaltStore:
                 fresh_obs=fresh_obs if fresh_obs else None,
             )
             decision_status = decision["status"]
+            if (
+                decision_status == "stage_screening_lead"
+                and not fresh_obs
+                and decision.get("deterministic_candidate")
+                and decision.get("deterministic_incumbent")
+                and not decision.get("clears_se")
+            ):
+                decision = {
+                    **decision,
+                    "status": "reject",
+                    "reasons": ["gain_within_se"],
+                    "confirmation_skipped_reason": "deterministic_verified",
+                }
+                decision_status = "reject"
             promoted = decision_status == "promote"
             config["last_promotion_decision"] = decision
             if promoted:

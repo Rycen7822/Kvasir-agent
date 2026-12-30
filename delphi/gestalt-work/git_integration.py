@@ -349,7 +349,7 @@ def _safe_rmtree(path: Path) -> None:
 
 
 def cleanup_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
-    """Archive any uncommitted tracked/staged diff and remove the worker's isolated clone."""
+    """Archive any unmerged commits or uncommitted tracked/staged diff and remove the worker's isolated clone."""
     _validate_identifier(run_id, "run_id")
     _validate_identifier(agent_id, "agent_id")
     project_path = _resolve_project(project)
@@ -371,7 +371,15 @@ def cleanup_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
     try:
         head = _resolve_head_commit(worktree_dir)
         if head:
-            diff_proc = _git(["diff", "--binary", "HEAD"], cwd=worktree_dir, check=False, binary=True)
+            diff_base = "HEAD"
+            remote_ref = f"refs/remotes/origin/{_branch_name(run_id)}"
+            remote_head = _resolve_ref_commit(worktree_dir, remote_ref)
+            if remote_head:
+                mb_proc = _git(["merge-base", head, remote_head], cwd=worktree_dir, check=False)
+                merge_base = mb_proc.stdout.strip() if mb_proc.returncode == 0 else ""
+                if merge_base and merge_base != head:
+                    diff_base = merge_base
+            diff_proc = _git(["diff", "--binary", diff_base], cwd=worktree_dir, check=False, binary=True)
             patch = diff_proc.stdout if diff_proc.returncode == 0 else b""
         else:
             staged = _git(["diff", "--binary", "--cached"], cwd=worktree_dir, check=False, binary=True)
@@ -569,7 +577,7 @@ def _log_git_event(
         conn = sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True, timeout=10)
         conn.execute("begin immediate")
         row = conn.execute(
-            "select 1 from runs where run_id=? and project=?",
+            "select 1 from runs where run_id=? and project=? and status='active'",
             (run_id, str(project_path)),
         ).fetchone()
         if row is not None:
@@ -589,6 +597,39 @@ def _log_git_event(
     finally:
         if conn is not None:
             conn.close()
+
+
+def _read_db_run_status(project_path: Path, run_id: str) -> str | None:
+    db_path = _state_db_path(project_path)
+    if not db_path.exists() and not db_path.is_symlink():
+        return None
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5)
+        row = conn.execute(
+            "select status from runs where run_id=? and project=?",
+            (run_id, str(project_path)),
+        ).fetchone()
+        if not row:
+            return None
+        status = row[0]
+        if not isinstance(status, str):
+            raise ValueError(f"Corrupt run status for {run_id}")
+        return status
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _finished_run_error(project_path: Path, run_id: str) -> dict | None:
+    status = _read_db_run_status(project_path, run_id)
+    if status is not None and status != "active":
+        return {
+            "ok": False,
+            "run_finished": True,
+            "error": f"Run {run_id} is finished (status={status}); refusing to merge.",
+        }
+    return None
 
 
 def _read_db_verify_cmd(project_path: Path, run_id: str) -> str | None:
@@ -660,6 +701,10 @@ def locked_merge(
 
     if not _is_initialized_integration_repo(integration_repo, branch):
         raise ValueError(f"Integration repository is not initialized for run {run_id}")
+
+    finished_err = _finished_run_error(project_path, run_id)
+    if finished_err is not None:
+        return finished_err
 
     stored_verify_cmd = read_run_verify_cmd(project_path, run_id)
     if verify_cmd is not None and not isinstance(verify_cmd, str):
@@ -791,6 +836,10 @@ def locked_merge(
     with lock_path.open("a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
+            finished_err = _finished_run_error(project_path, run_id)
+            if finished_err is not None:
+                return finished_err
+
             current_head = _resolve_head_commit(repo_path)
             if current_head != local_head:
                 return {

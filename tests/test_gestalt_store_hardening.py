@@ -1228,3 +1228,323 @@ def test_r2_store_batch_deps_terminal_worker_ready_ids_effort_symlink_and_echo_f
     )
     assert "must_not_regress_gates" not in skill_md
     assert len(skill_md) < 4500
+
+
+def test_r3_gestalt_cli_call_catches_runtime_and_subprocess_errors(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "cli-call-err"
+    project.mkdir()
+    (project / "solver.py").write_text("X = 1\n", encoding="utf-8")
+    req_file = tmp_path / "open_fail.json"
+    req_file.write_text(
+        json.dumps(
+            {
+                "project": str(project),
+                "workflow": "gestalt_work",
+                "action": "open",
+                "mode": "relay_climb",
+                "goal": "Baseline fails",
+                "request_id": "open-fail-base",
+                "input": {
+                    "keep_files": ["solver.py"],
+                    "eval_cmd": f"{sys.executable} -c \"import sys; sys.stderr.write('BOOM_EVAL_ERR\\n'); raise SystemExit(2)\"",
+                    "direction": "maximize",
+                    "worker_count": 2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc, res = _run_gestalt_cli(project, "call", "--json-file", str(req_file))
+    assert rc == 1
+    assert res["ok"] is False
+    assert res["error_type"] == "state_error"
+    assert "BOOM_EVAL_ERR" in res["error"]
+    assert len(res["error"]) <= 1200
+
+    cli_mod = importlib.import_module("delphi.gestalt-work.cli")
+    long_tail = "TAIL_MARKER_END"
+    monkeypatch.setattr(
+        cli_mod,
+        "dispatch_checked",
+        lambda _data: (_ for _ in ()).throw(RuntimeError("HEAD_SUMMARY\n" + ("x" * 2000) + "\n" + long_tail)),
+    )
+    rc_long = cli_mod.main(["call", "--json-file", str(req_file)])
+    out_long = json.loads(capsys.readouterr().out)
+    assert rc_long == 1
+    assert out_long["ok"] is False and out_long["error_type"] == "state_error"
+    assert len(out_long["error"]) <= 1200
+    assert "HEAD_SUMMARY" in out_long["error"] and long_tail in out_long["error"]
+
+    monkeypatch.setattr(
+        cli_mod,
+        "dispatch_checked",
+        lambda _data: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd="git", timeout=15)),
+    )
+    rc_sub = cli_mod.main(["call", "--json-file", str(req_file)])
+    out_sub = json.loads(capsys.readouterr().out)
+    assert rc_sub == 1
+    assert out_sub["ok"] is False and out_sub["error_type"] == "state_error"
+    assert "timed out" in out_sub["error"]
+
+
+def test_r3_async_not_started_recovery_and_terminal_worker_cannot_retire(tmp_path):
+    project = tmp_path / "async-retire-r3"
+    project.mkdir()
+    store = _STORE_MOD.GestaltStore(str(project))
+
+    opened_async = store.open("open-async", "Recover failed launch", 2, mode="async_collaboration")
+    run_async = opened_async["run_id"]
+    w1 = store.prepare(run_async, "p-w1", "w1")
+    w2 = store.prepare(run_async, "p-w2", "w2")
+    assert w1["ordinal"] == 1 and w2["ordinal"] == 2
+
+    store.record(run_async, "r-w1-ns", "w1", "not_started", None)
+    w1_retry = store.prepare(run_async, "p-w1-retry", "w1_retry")
+    assert w1_retry["ordinal"] == 1 and w1_retry["generation"] == 1
+
+    with pytest.raises(ValueError, match="worker_count is already prepared"):
+        store.prepare(run_async, "p-w3-over", "w3")
+
+    store.record(run_async, "r-w1r-start", "w1_retry", "started", "host-1")
+    store.record(run_async, "r-w1r-end", "w1_retry", "ended", None)
+    with pytest.raises(ValueError, match="worker_count is already prepared"):
+        store.prepare(run_async, "p-w3-still-over", "w3")
+    w1_follow = store.prepare(run_async, "p-w1-f2", "w1_f2", followup_of="w1_retry")
+    assert w1_follow["ordinal"] == 1 and w1_follow["generation"] == 2
+
+    opened_hard = store.open("open-hard-ret", "Protect retired_reason", 2, mode="hard", config={"workspace_mode": "files"})
+    run_hard = opened_hard["run_id"]
+    store.prepare(run_hard, "ph-1", "s1-g1")
+    store.record(run_hard, "rh-1s", "s1-g1", "started", "host-h1")
+    store.record(run_hard, "rh-1c", "s1-g1", "cancelled", None)
+    with store.connect(write=True) as conn:
+        conn.execute(
+            "update workers set retired_reason='plateau_reset' where run_id=? and agent_id='s1-g1'",
+            (run_hard,),
+        )
+
+    with pytest.raises(ValueError, match="Ended worker cannot retire"):
+        store.retire(
+            run_hard,
+            "ret-cancelled",
+            {"op": "retire", "agent_id": "s1-g1", "outcome": "completed_slice", "summary": "stale retire"},
+        )
+    assert store.worker(run_hard, "s1-g1")["retired_reason"] == "plateau_reset"
+
+    store.prepare(run_hard, "ph-2", "s2-g1")
+    store.record(run_hard, "rh-2ns", "s2-g1", "not_started", None)
+    with pytest.raises(ValueError, match="Ended worker cannot retire"):
+        store.retire(
+            run_hard,
+            "ret-ns",
+            {"op": "retire", "agent_id": "s2-g1", "outcome": "no_work", "summary": "never ran"},
+        )
+    with store.connect() as conn:
+        assert conn.execute(
+            "select count(*) from events where run_id=? and kind='worker_retired'",
+            (run_hard,),
+        ).fetchone()[0] == 0
+
+
+def test_r3_deterministic_sub_se_rejects_cleanly_without_sticking_screening_lead(tmp_path):
+    project = tmp_path / "det-sub-se"
+    project.mkdir()
+    (project / "solver.py").write_text("SCORE = 0.50\n", encoding="utf-8")
+    (project / "eval.py").write_text("import solver\nprint(f'kvasir_score={solver.SCORE}')\n", encoding="utf-8")
+
+    opened = _delphi(
+        project,
+        "open",
+        mode="relay_climb",
+        goal="Deterministic sub-SE rejection",
+        request_id="open-sub-se",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{sys.executable} eval.py",
+            "direction": "maximize",
+            "worker_count": 2,
+            "promotion_gate": {"confirm_runs": 2, "min_se_multiple": 1.0, "se_floor": 0.05},
+        },
+    )
+    assert opened["ok"], opened
+    run_id = opened["run_id"]
+    base_hash = opened["config"]["baseline_hash"]
+    store = _STORE_MOD.GestaltStore(str(project))
+    assert _delphi(project, "prepare", run_id=run_id, agent_id="s1-g1", request_id="p-se1")["ok"]
+    staged = _RELAY_EVAL_MOD.stage_relay_leg(project, run_id, "s1-g1")
+
+    # Evaluate baseline twice so incumbent is deterministically verified (>=2 identical evals in relay_evals).
+    for _ in range(2):
+        res_base = _RELAY_EVAL_MOD.evaluate_relay_candidate(project, run_id, "s1-g1")
+        assert res_base["ok"]
+
+    # Sub-SE deterministic candidate (0.52 vs 0.50, gain=0.02 <= se_floor=0.05).
+    (Path(staged["work_dir"]) / "solver.py").write_text("SCORE = 0.52\n", encoding="utf-8")
+    res_first = _RELAY_EVAL_MOD.evaluate_relay_candidate(project, run_id, "s1-g1")
+    assert res_first["ok"] and not res_first["improved_global"]
+    assert res_first["promotion_decision"]["status"] == "reject"
+    assert res_first["promotion_decision"]["reasons"] == ["gain_within_se"]
+
+    # On the 2nd eval, relay_pair_deterministic is True, so relay_eval passes confirm_results=[].
+    assert store.relay_pair_deterministic(run_id, res_first["keep_hash"], res_first.get("exact_keep_digest")) is True
+    res_second = _RELAY_EVAL_MOD.evaluate_relay_candidate(project, run_id, "s1-g1")
+    assert res_second["ok"] and not res_second["improved_global"]
+    assert res_second["promotion_decision"]["status"] == "reject"
+    assert res_second["promotion_decision"]["reasons"] == ["gain_within_se"]
+    assert res_second["promotion_decision"]["confirmation_skipped_reason"] == "deterministic_verified"
+
+    summary = store.relay_summary(run_id)
+    assert summary.get("screening_lead") is None
+    assert summary["incumbent_hash"] == base_hash
+    assert summary["top_candidates"][0]["keep_hash"] == base_hash
+    with store.connect() as conn:
+        rej_count = conn.execute(
+            "select count(*) from events where run_id=? and kind='relay_promotion_rejected'",
+            (run_id,),
+        ).fetchone()[0]
+    assert rej_count == 2
+
+
+def test_r3_locked_merge_blocks_finished_run_and_cleanup_archives_unmerged_commits(tmp_path):
+    project = _init_git_repo(tmp_path / "fin-and-cleanup")
+    opened = _delphi(
+        project,
+        "open",
+        mode="hard",
+        goal="Block finished merge and archive unmerged commits",
+        request_id="open-fin-clean",
+        input={"worker_count": 3, "workspace_mode": "git"},
+    )
+    assert opened["ok"], opened
+    run_id = opened["run_id"]
+    store = _STORE_MOD.GestaltStore(str(project))
+    store.prepare(run_id, "p1", "s1-g1")
+    store.record(run_id, "r1s", "s1-g1", "started", "h1")
+    store.prepare(run_id, "p2", "s2-g1")
+    store.record(run_id, "r2s", "s2-g1", "started", "h2")
+    store.prepare(run_id, "p3", "s3-g1")
+    store.record(run_id, "r3s", "s3-g1", "started", "h3")
+
+    r1 = Path(_GIT_MOD.create_worktree(project, run_id, "s1-g1")["repo_dir"])
+    r2 = Path(_GIT_MOD.create_worktree(project, run_id, "s2-g1")["repo_dir"])
+    r3 = Path(_GIT_MOD.create_worktree(project, run_id, "s3-g1")["repo_dir"])
+
+    # s1-g1 merges peer_merged.py while active.
+    (r1 / "peer_merged.py").write_text("PEER = 1\n", encoding="utf-8")
+    _git(r1, "add", "peer_merged.py")
+    _git(r1, "commit", "-q", "-m", "merge peer")
+    assert _GIT_MOD.locked_merge(project, run_id, "s1-g1", r1)["ok"]
+
+    # s2-g1 commits unmerged work, hits needs_rebase (origin/gestalt/<run_id> diverges), plus staged & unstaged edits.
+    (r2 / "unmerged_work.py").write_text("SAVED_COMMIT = 42\n", encoding="utf-8")
+    _git(r2, "add", "unmerged_work.py")
+    _git(r2, "commit", "-q", "-m", "local unmerged commit")
+    m2_rebase = _GIT_MOD.locked_merge(project, run_id, "s2-g1", r2)
+    assert not m2_rebase["ok"] and m2_rebase.get("needs_rebase") is True
+    (r2 / "staged_wip.py").write_text("STAGED_WIP = 7\n", encoding="utf-8")
+    _git(r2, "add", "staged_wip.py")
+    (r2 / "app.py").write_text("X = 99\n", encoding="utf-8")
+
+    clean2 = _GIT_MOD.cleanup_worktree(project, run_id, "s2-g1")
+    assert clean2["removed"] is True and clean2["archived_patch"] is not None
+    patch2 = Path(clean2["archived_patch"]).read_text(encoding="utf-8")
+    assert "SAVED_COMMIT = 42" in patch2
+    assert "STAGED_WIP = 7" in patch2
+    assert "X = 99" in patch2
+    assert "peer_merged.py" not in patch2
+
+    # Cleanly merged s1-g1 with no extra commits or dirty edits produces no archive patch.
+    clean1 = _GIT_MOD.cleanup_worktree(project, run_id, "s1-g1")
+    assert clean1["removed"] is True and clean1["archived_patch"] is None
+
+    # s3-g1 has a clean working tree with an unmerged commit after verify_failed; also prepare rebase to test finished run.
+    _git(r3, "fetch", "origin")
+    _git(r3, "rebase", f"origin/gestalt/{run_id}")
+    (r3 / "late_feature.py").write_text("LATE = 1\n", encoding="utf-8")
+    _git(r3, "add", "late_feature.py")
+    _git(r3, "commit", "-q", "-m", "late feature")
+
+    # Finish the run, then confirm locked_merge (pre-lock) and _log_git_event reject mutations.
+    for aid in ("s1-g1", "s2-g1", "s3-g1"):
+        store.record(run_id, f"end-{aid}", aid, "ended", None)
+    final_md = project / "final_hard.md"
+    final_md.write_text("Finished\n", encoding="utf-8")
+    store.finish(run_id, "fin-hard", str(final_md), "completed", "")
+
+    verify_marker = tmp_path / "should_not_run.txt"
+    late_merge = _GIT_MOD.locked_merge(
+        project,
+        run_id,
+        "s3-g1",
+        r3,
+        verify_cmd=f"echo ran > {verify_marker}",
+    )
+    assert late_merge["ok"] is False and late_merge.get("run_finished") is True
+    assert not verify_marker.exists()
+    assert _GIT_MOD.git_progress_summary(project, run_id)["commit_count"] == 1
+
+    with store.connect() as conn:
+        ev_before = conn.execute("select count(*) from events where run_id=?", (run_id,)).fetchone()[0]
+    _GIT_MOD._log_git_event(project, run_id, "s3-g1", "code_merged", {"agent_id": "s3-g1", "commit": "deadbeef"})
+    with store.connect() as conn:
+        ev_after = conn.execute("select count(*) from events where run_id=?", (run_id,)).fetchone()[0]
+    assert ev_after == ev_before
+
+    # Cleanup of s3-g1 (clean working tree, 1 unmerged commit ahead of origin) archives late_feature.py.
+    clean3 = _GIT_MOD.cleanup_worktree(project, run_id, "s3-g1")
+    assert clean3["removed"] is True and clean3["archived_patch"] is not None
+    assert "LATE = 1" in Path(clean3["archived_patch"]).read_text(encoding="utf-8")
+
+    # Under merge.lock race: run finishes while verify_cmd is executing -> locked_merge refuses to push.
+    opened2 = _delphi(
+        project,
+        "open",
+        mode="hard",
+        goal="Mid-verify finish race",
+        request_id="open-race-fin",
+        input={"worker_count": 2, "workspace_mode": "git"},
+    )
+    assert opened2["ok"], opened2
+    run_id2 = opened2["run_id"]
+    store.prepare(run_id2, "p2-1", "s1-g1")
+    store.record(run_id2, "r2-1s", "s1-g1", "started", "hr1")
+    store.record(run_id2, "r2-1e", "s1-g1", "ended", None)
+    r_race = Path(_GIT_MOD.create_worktree(project, run_id2, "s1-g1")["repo_dir"])
+    (r_race / "race.py").write_text("RACE = 1\n", encoding="utf-8")
+    _git(r_race, "add", "race.py")
+    _git(r_race, "commit", "-q", "-m", "race commit")
+
+    finish_script = tmp_path / "finish_mid_verify.py"
+    finish_script.write_text(
+        "import importlib, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
+        "store = importlib.import_module('delphi.gestalt-work.store').GestaltStore(sys.argv[1])\n"
+        "store.finish(sys.argv[2], 'fin-mid-verify', sys.argv[3], 'completed', '')\n",
+        encoding="utf-8",
+    )
+    race_res = _GIT_MOD.locked_merge(
+        project,
+        run_id2,
+        "s1-g1",
+        r_race,
+        verify_cmd=f"{sys.executable} {finish_script} {project} {run_id2} {final_md}",
+    )
+    assert race_res["ok"] is False and race_res.get("run_finished") is True
+    assert _GIT_MOD.git_progress_summary(project, run_id2)["commit_count"] == 0
+    with store.connect() as conn:
+        assert conn.execute(
+            "select count(*) from events where run_id=? and kind='code_merged'",
+            (run_id2,),
+        ).fetchone()[0] == 0
+
+    # Standalone git integration without any state.sqlite3 still merges cleanly.
+    standalone = _init_git_repo(tmp_path / "standalone-git")
+    _GIT_MOD.init_integration_repo(standalone, "standalone_run")
+    rw = Path(_GIT_MOD.create_worktree(standalone, "standalone_run", "w1")["repo_dir"])
+    (rw / "solo.py").write_text("SOLO = 1\n", encoding="utf-8")
+    _git(rw, "add", "solo.py")
+    _git(rw, "commit", "-q", "-m", "solo commit")
+    solo_res = _GIT_MOD.locked_merge(standalone, "standalone_run", "w1", rw)
+    assert solo_res["ok"] is True
+    assert _GIT_MOD.git_progress_summary(standalone, "standalone_run")["commit_count"] == 1

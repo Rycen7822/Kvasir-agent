@@ -88,7 +88,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _format_relay_error(exc: BaseException, limit: int = 1200) -> str:
-    msg = str(exc).strip()
+    msg = str(exc).strip() or type(exc).__name__
     if len(msg) <= limit:
         return msg
     head, _, rest = msg.partition("\n")
@@ -107,8 +107,9 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(data, dict) or data.get("workflow") != "gestalt_work":
                 raise ValueError("Use workflow=gestalt_work")
             result = dispatch_checked(data)
-        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
-            result = {"ok": False, "error_type": "invalid_input", "error": str(exc)[:400]}
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            error_type = "state_error" if isinstance(exc, (RuntimeError, subprocess.SubprocessError)) else "invalid_input"
+            result = {"ok": False, "error_type": error_type, "error": _format_relay_error(exc)}
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result["ok"] else 1
 
