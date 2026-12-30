@@ -69,6 +69,8 @@ def protocol_issues(protocol, spec, environment):
         issues.append("metric_selection_mismatch")
     if spec["resources"]["timeout_seconds"] != protocol["budget"]["timeout_seconds"]:
         issues.append("protocol_budget_mismatch")
+    if isinstance(spec.get("null_control"), dict) and spec["null_control"].get("enabled"):
+        issues.append("null_control_not_allowed_in_comparison")
     return sorted(set(issues))
 
 
@@ -136,14 +138,25 @@ def compare(service, protocol):
         failures = service.run_issues(record)
         if protocol_settings(saved) != protocol_settings(protocol):
             failures.append("protocol_snapshot_mismatch")
+        if (isinstance(spec.get("null_control"), dict) and spec["null_control"].get("enabled")) or isinstance(
+            record.get("null_control_result"), dict
+        ):
+            failures.append("null_control_not_allowed_in_comparison")
         origin = spec.get("result_origin", {"kind": "unknown"})
         if origin["kind"] == "cached":
             failures.append("reused_result_not_independent")
+        elif replay_screening:
+            if origin["kind"] != "replayed":
+                failures.append("replay_screening_requires_replayed_origin")
+            else:
+                src_id = origin.get("source_run_id")
+                staged = record.get("replay_source")
+                if not isinstance(src_id, str) or not src_id.strip():
+                    failures.append("replay_missing_source_run_id")
+                elif not isinstance(staged, dict) or staged.get("source_run_id") != src_id:
+                    failures.append("replay_source_not_staged")
         elif origin["kind"] == "replayed":
-            if not replay_screening:
-                failures.append("reused_result_not_independent")
-            elif not origin.get("source_run_id"):
-                failures.append("replay_missing_source_run_id")
+            failures.append("reused_result_not_independent")
         failures += protocol_issues(protocol, spec, record["environment"])
         row = {"run_id": record["run_id"], "pair_id": pair_id, "role": role,
                "seed": spec["seed"], "seed_evidence": "declared", "status": record["status"],
@@ -174,9 +187,21 @@ def compare(service, protocol):
             issues.append(f"{pair['pair_id']}:baseline_pair_mismatch")
             continue
         if replay_screening:
-            b_src = (b["spec"].get("result_origin") or {}).get("source_run_id")
-            c_src = (c["spec"].get("result_origin") or {}).get("source_run_id")
-            if not b_src or not c_src or b_src != c_src:
+            b_origin = b["spec"].get("result_origin") or {}
+            c_origin = c["spec"].get("result_origin") or {}
+            b_src = b_origin.get("source_run_id")
+            c_src = c_origin.get("source_run_id")
+            b_staged = b.get("replay_source") if isinstance(b.get("replay_source"), dict) else {}
+            c_staged = c.get("replay_source") if isinstance(c.get("replay_source"), dict) else {}
+            if (
+                b_origin.get("kind") != "replayed"
+                or c_origin.get("kind") != "replayed"
+                or not b_src
+                or not c_src
+                or b_src != c_src
+                or b_staged.get("source_run_id") != b_src
+                or c_staged.get("source_run_id") != c_src
+            ):
                 issues.append(f"{pair['pair_id']}:replay_source_mismatch")
                 continue
         delta = c["metric"] - b["metric"]

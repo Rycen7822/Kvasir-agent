@@ -129,33 +129,60 @@ class Migration:
     def apply(self, plan):
         if not isinstance(plan, dict) or plan.get("project") != str(self.state.project):
             raise EvidenceError("invalid_plan", "Migration plan belongs to a different project.")
-        # Older plans mapped paths to checksums; only their path keys are needed.
-        plan = {**plan, "sources": sorted(plan["sources"])}
-        migration_id = plan.get("migration_id", "")
-        if not re.fullmatch(r"v3-[a-f0-9]{24}", migration_id):
+        raw_sources = plan.get("sources")
+        if not isinstance(raw_sources, (list, dict)) or not all(isinstance(name, str) and name for name in raw_sources):
+            raise EvidenceError("invalid_plan", "Migration plan sources must be non-empty path strings.")
+        sources = sorted(raw_sources)
+        if len(sources) != len(set(sources)):
+            raise EvidenceError("invalid_plan", "Migration plan contains duplicate sources.")
+        migration_id = plan.get("migration_id")
+        if not isinstance(migration_id, str) or not re.fullmatch(r"v3-[a-f0-9]{24}", migration_id):
             raise EvidenceError("invalid_plan", "Migration plan identity is invalid.")
+        path_map = plan.get("path_map")
         journal_rel = f"migrations/{migration_id}"
-        if plan["path_map"] != {name: f"{journal_rel}/archive/{name}" for name in plan["sources"]}:
+        if not isinstance(path_map, dict) or path_map != {name: f"{journal_rel}/archive/{name}" for name in sources}:
             raise EvidenceError("invalid_plan", "Migration archive paths are invalid.")
-        for name in plan["sources"]:
+        runs = plan.get("runs")
+        conflicts = plan.get("conflicts")
+        if not isinstance(runs, list) or not isinstance(conflicts, list):
+            raise EvidenceError("invalid_plan", "Migration plan runs and conflicts must be lists.")
+        # Older plans mapped paths to checksums; only their path keys are needed.
+        plan = {**plan, "sources": sources}
+        sources_set = set(sources)
+        for name in sources:
             self.state.path(name)
-        for run in plan["runs"]:
-            if (run["source"] not in plan["sources"]
+        for run in runs:
+            if (not isinstance(run, dict)
+                    or not isinstance(run.get("source"), str)
+                    or run["source"] not in sources_set
+                    or not isinstance(run.get("old_id"), str)
+                    or not isinstance(run.get("run_id"), str)
                     or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", run["run_id"])
-                    or run["destination"] != f"runs/{run['run_id']}/run.json"):
+                    or run.get("destination") != f"runs/{run['run_id']}/run.json"):
                 raise EvidenceError("invalid_plan", "Migration run mapping is invalid.")
 
         def same_plan(saved):
-            return {**saved, "sources": sorted(saved["sources"])} == plan
+            return (
+                isinstance(saved, dict)
+                and isinstance(saved.get("sources"), (list, dict))
+                and {**saved, "sources": sorted(saved["sources"])} == plan
+            )
 
-        done_path = self.state.path(f"{journal_rel}/complete.json")
-        pending_path = self.state.path("migrations/pending.json")
-        if not done_path.exists() and not pending_path.exists():
+        def verify_fresh():
             current = self.plan(plan)
             if any(current[key] != plan[key] for key in ("sources", "path_map", "runs")):
                 raise EvidenceError("stale_plan", "Migration source paths or run mappings changed.")
             if plan["conflicts"] or current["conflicts"]:
                 raise EvidenceError("migration_conflict", "Migration has unresolved conflicts.")
+
+        done_path = self.state.path(f"{journal_rel}/complete.json")
+        pending_path = self.state.path("migrations/pending.json")
+        if not done_path.exists() and not pending_path.exists():
+            try:
+                verify_fresh()
+            except EvidenceError:
+                if not done_path.exists() and not pending_path.exists():
+                    raise
         with self.state.locked(create=True):
             if done_path.exists():
                 if not same_plan(read_json(self.state.path(f"{journal_rel}/plan.json"), limit=50_000_000)):
@@ -175,6 +202,7 @@ class Migration:
                 if not same_plan(pending["plan"]):
                     raise EvidenceError("migration_pending", "A different migration is pending.")
             else:
+                verify_fresh()
                 pending = {"plan": plan,
                            "manifest": {"schema_version": 3, "layout_version": 3, "project_id": uuid4().hex,
                                         "created_at": now(), "provenance": {"migration_id": migration_id,

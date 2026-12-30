@@ -55,14 +55,28 @@ def _stage_replay_source(state, run_dir, origin, exec_env):
     force_rmtree(replay_dir)
     replay_dir.mkdir(parents=True, exist_ok=True)
     art_hashes = {}
-    for art in src_rec.get("artifacts") or []:
-        rel = art["path"]
-        src_art = within(src_run_dir, rel, exists=True)
-        dst_art = within(replay_dir, rel)
-        dst_art.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src_art, dst_art)
-        art_hashes[rel] = art.get("sha256")
-    chmod_tree_readonly(replay_dir)
+    try:
+        for art in src_rec.get("artifacts") or []:
+            rel = art["path"]
+            src_art = within(src_run_dir, rel, exists=True)
+            if not src_art.is_file():
+                raise EvidenceError("artifact_unavailable", f"Replay source artifact is not a file: {rel}")
+            dst_art = within(replay_dir, rel)
+            dst_art.parent.mkdir(parents=True, exist_ok=True)
+            hasher = hashlib.sha256()
+            with src_art.open("rb") as src_f, dst_art.open("wb") as dst_f:
+                while chunk := src_f.read(1_048_576):
+                    hasher.update(chunk)
+                    dst_f.write(chunk)
+            actual_sha = hasher.hexdigest()
+            expected_sha = art.get("sha256")
+            if expected_sha is not None and (not isinstance(expected_sha, str) or actual_sha != expected_sha.lower()):
+                raise EvidenceError("artifact_hash_mismatch", f"Replay source artifact sha256 mismatch: {rel}")
+            art_hashes[rel] = actual_sha
+        chmod_tree_readonly(replay_dir)
+    except Exception:
+        force_rmtree(replay_dir)
+        raise
     exec_env["KVASIR_REPLAY_SOURCE_DIR"] = str(replay_dir.resolve())
     exec_env["KVASIR_REPLAY_SOURCE_RUN_ID"] = src_id
     return replay_dir, {"source_run_id": src_id, "artifact_hashes": art_hashes}
@@ -117,9 +131,12 @@ def execute(project, run_id):
     overlay_tmp = None
     replay_dir = None
     null_tmp = None
+    repo = None
     overlay_meta = None
     replay_meta = None
     null_meta = None
+    overlay_apparatus = None
+    finish_apparatus = None
 
     def _cleanup_overlay():
         for path in (overlay_work, overlay_tmp, replay_dir, null_tmp):
@@ -155,7 +172,14 @@ def execute(project, run_id):
                             repo, overlay_work,
                             base_ref=clean_overlay.get("base_ref") or env["baseline"].get("commit"),
                         )
-                        base_keep_dir = _snapshot_base_keep(overlay_work, overlay_tmp, keep_files) if audit_on else None
+                        overlay_apparatus = compute_apparatus_digest(
+                            state.project, env, overlay_work=overlay_work, repo_root=repo,
+                        )
+                        base_keep_dir = (
+                            _snapshot_base_keep(overlay_work, overlay_tmp, keep_files)
+                            if (audit_on and snap["method"] == "git_archive")
+                            else None
+                        )
                         overlay_keep_files(repo, overlay_work, keep_files)
                         keep_hash = hash_keep_files(overlay_work, keep_files)
                         keep_hash_exact = hash_keep_files_exact(overlay_work, keep_files)
@@ -169,7 +193,10 @@ def execute(project, run_id):
                                 literal_cap=int(static_audit_cfg.get("literal_cap", 200)),
                                 base_root=base_keep_dir,
                             )
-                            force_rmtree(base_keep_dir)
+                            if base_keep_dir is not None:
+                                force_rmtree(base_keep_dir)
+                    except EvidenceError:
+                        raise
                     except (ValueError, RuntimeError, OSError) as exc:
                         raise EvidenceError("overlay_stage_failed", str(exc)[:240]) from exc
                     exec_cwd = overlay_work / rel_cwd
@@ -210,6 +237,8 @@ def execute(project, run_id):
                             start_new_session=True, env=exec_env,
                         )
                         execution_started = time.monotonic()
+                        if overlay_apparatus is not None:
+                            record["apparatus"] = overlay_apparatus
                         record.update(status="running", process=process_identity(process.pid), started_at=now())
                         state.write(f"runs/{run_id}/run.json", record)
             if process:
@@ -320,6 +349,13 @@ def execute(project, run_id):
                           exit_code=process.returncode if process else None,
                           error_type=exc.kind if isinstance(exc, EvidenceError) else "execution_error")
         finally:
+            if overlay_work is not None and repo is not None and isinstance(record.get("environment"), dict):
+                try:
+                    finish_apparatus = compute_apparatus_digest(
+                        state.project, record["environment"], overlay_work=overlay_work, repo_root=repo,
+                    )
+                except (EvidenceError, OSError):
+                    pass
             _cleanup_overlay()
         if overlay_meta is not None:
             record["clean_overlay_result"] = {
@@ -330,7 +366,11 @@ def execute(project, run_id):
             record["replay_source"] = replay_meta
         if null_meta is not None:
             record["null_control_result"] = null_meta
-        if isinstance(record.get("environment"), dict):
+        if overlay_apparatus is not None:
+            record["apparatus"] = overlay_apparatus
+        if finish_apparatus is not None:
+            record["apparatus_at_finish"] = finish_apparatus
+        elif overlay_work is None and isinstance(record.get("environment"), dict):
             try:
                 record["apparatus_at_finish"] = compute_apparatus_digest(state.project, record["environment"])
             except (EvidenceError, OSError):

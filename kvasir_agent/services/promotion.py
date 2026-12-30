@@ -100,11 +100,11 @@ def check_gate_regressions(
         direction = str(spec.get("direction", "maximize"))
         threshold = _finite(spec["threshold"], f"gate {name} threshold")
         inc_vals = _gate_values(incumbent_obs, name, f"incumbent gate {name}")
-        if not inc_vals or not all(_meets_gate(v, threshold, direction) for v in inc_vals):
+        if not inc_vals or len(inc_vals) != len(incumbent_obs) or not all(_meets_gate(v, threshold, direction) for v in inc_vals):
             continue
         reliable.append(name)
         cand_vals = _gate_values(candidate_obs, name, f"candidate gate {name}")
-        if not cand_vals or any(not _meets_gate(v, threshold, direction) for v in cand_vals):
+        if not cand_vals or len(cand_vals) != len(candidate_obs) or any(not _meets_gate(v, threshold, direction) for v in cand_vals):
             regressed.append(name)
     return reliable, regressed
 
@@ -128,6 +128,21 @@ def evaluate_promotion(
     """Decoupled screening_lead -> confirmed_incumbent promotion gate."""
     if not candidate_obs or not incumbent_obs:
         raise ValueError("Both candidate_obs and incumbent_obs must be non-empty.")
+    if direction not in {"maximize", "minimize"}:
+        raise ValueError(f"Unsupported direction: {direction!r}")
+    if pooled_sd is not None:
+        pooled_sd = _finite(pooled_sd, "pooled_sd")
+        if pooled_sd < 0.0:
+            raise ValueError("pooled_sd must be >= 0.")
+    prior_spread = _finite(prior_spread, "prior_spread")
+    if prior_spread < 0.0:
+        raise ValueError("prior_spread must be >= 0.")
+    se_floor = _finite(se_floor, "se_floor")
+    if se_floor < 0.0:
+        raise ValueError("se_floor must be >= 0.")
+    min_se_multiple = _finite(min_se_multiple, "min_se_multiple")
+    if min_se_multiple < 0.0:
+        raise ValueError("min_se_multiple must be >= 0.")
     cand_distinct, det_c = deduplicate_observations(candidate_obs)
     inc_distinct, det_i = deduplicate_observations(incumbent_obs)
     cand_scores = [obs["score"] for obs in cand_distinct]
@@ -144,12 +159,12 @@ def evaluate_promotion(
     else:
         gain = _directional_delta(cand_mean, inc_mean, direction)
         sample_sd = pooled_within_sd([cand_scores, inc_scores])
-        if pooled_sd is not None and _finite(pooled_sd, "pooled_sd") > 0.0:
-            sigma = float(pooled_sd)
+        if pooled_sd is not None and pooled_sd > 0.0:
+            sigma = pooled_sd
         elif sample_sd is not None and sample_sd > 0.0:
             sigma = sample_sd
         else:
-            sigma = _finite(prior_spread, "prior_spread") if prior_spread else 0.0
+            sigma = prior_spread
         sigma_used = sigma if sigma > 0.0 else None
         var_c = 0.0 if det_c else (sigma ** 2) / len(cand_scores)
         var_i = 0.0 if det_i else (sigma ** 2) / len(inc_scores)
@@ -194,7 +209,7 @@ def evaluate_promotion(
     else:
         if not clears_se:
             reasons.append("gain_within_se")
-        if fresh_gain is not None and fresh_gain < 0.0:
+        if fresh_gain is not None and fresh_gain <= 0.0:
             reasons.append("fresh_confirmation_below_incumbent")
         status = "promote" if not reasons else "reject"
 

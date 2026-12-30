@@ -21,16 +21,33 @@ def _sha256_file(path: Path) -> tuple[str, int]:
     return hasher.hexdigest(), size
 
 
-def compute_apparatus_digest(project: Path | str, environment: dict[str, Any]) -> dict[str, Any]:
+def compute_apparatus_digest(
+    project: Path | str,
+    environment: dict[str, Any],
+    *,
+    overlay_work: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
     """Hash declared protected_files bytes only (never candidate code, keep_files, or plugin code)."""
     project_root = Path(project).resolve()
+    overlay_resolved = Path(overlay_work).resolve() if overlay_work is not None else None
+    repo_resolved = Path(repo_root).resolve() if repo_root is not None else None
     declared = sorted(
         {item["path"]: item for item in (environment.get("protected_files") or []) if isinstance(item, dict) and item.get("path")}.items()
     )
     files: list[dict[str, Any]] = []
     combined = hashlib.sha256()
     for rel_path, item in declared:
-        target = within(project_root, rel_path, exists=True)
+        if overlay_resolved is not None and repo_resolved is not None:
+            proj_target = within(project_root, rel_path)
+            if proj_target.is_relative_to(repo_resolved):
+                repo_rel = proj_target.relative_to(repo_resolved).as_posix()
+                overlay_target = within(overlay_resolved, repo_rel)
+                target = overlay_target if overlay_target.exists() else within(project_root, rel_path, exists=True)
+            else:
+                target = within(project_root, rel_path, exists=True)
+        else:
+            target = within(project_root, rel_path, exists=True)
         if not target.is_file():
             raise EvidenceError("input_unavailable", f"Declared protected file is not a file: {rel_path}")
         digest, size = _sha256_file(target)

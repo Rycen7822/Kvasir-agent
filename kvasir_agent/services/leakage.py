@@ -142,18 +142,22 @@ def stage_shuffled_train_csv(
         raise EvidenceError("invalid_null_control", "Train CSV must contain at least 2 rows for target permutation.")
     original = [row[target_column] for row in rows]
     distinct_targets = len(set(original))
+    if distinct_targets < 2:
+        raise EvidenceError("invalid_null_control", "Train CSV target column must contain at least 2 distinct values for permutation.")
     rng = random.Random(int(control_seed))
     shuffled = list(original)
     rng.shuffle(shuffled)
-    if distinct_targets > 1 and shuffled == original:
+    if shuffled == original:
         shuffled = shuffled[1:] + shuffled[:1]
+    changed_rows = sum(a != b for a, b in zip(original, shuffled))
+    if changed_rows == 0:
+        raise EvidenceError("invalid_null_control", "Target permutation changed zero rows.")
     dst_csv.parent.mkdir(parents=True, exist_ok=True)
     with dst_csv.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         for row, new_target in zip(rows, shuffled):
             writer.writerow({**row, target_column: new_target})
-    changed_rows = sum(a != b for a, b in zip(original, shuffled))
     return {
         "row_count": len(rows),
         "target_column": target_column,
@@ -207,6 +211,12 @@ def audit_leakage_runs(service: Any, spec: dict[str, Any]) -> tuple[list[str], l
         except (KeyError, TypeError):
             cand_env_settings = None
     cand_spec = cand.get("spec") if isinstance(cand.get("spec"), dict) else {}
+    cand_origin = cand_spec.get("result_origin")
+    if isinstance(cand_origin, dict) and cand_origin.get("kind") in {"replayed", "cached"}:
+        issues.append("candidate:reused_result_not_independent")
+    cand_null = cand_spec.get("null_control")
+    if (isinstance(cand_null, dict) and cand_null.get("enabled")) or isinstance(cand.get("null_control_result"), dict):
+        issues.append("candidate:null_control_enabled")
     cand_cmd = cand_spec.get("command")
     cand_base_ref = overlay.get("base_ref") if isinstance(overlay, dict) else None
 
@@ -219,7 +229,16 @@ def audit_leakage_runs(service: Any, spec: dict[str, Any]) -> tuple[list[str], l
             return value
 
     cand_cwd_norm = _norm_cwd(cand_spec.get("cwd"))
-    direction = spec.get("direction") or cand.get("environment", {}).get("primary_metric", {}).get("direction", "maximize")
+    env_metric = (
+        cand_env.get("primary_metric")
+        if isinstance(cand_env, dict) and isinstance(cand_env.get("primary_metric"), dict)
+        else {}
+    )
+    env_direction = env_metric.get("direction")
+    spec_direction = spec.get("direction")
+    if spec_direction is not None and env_direction in {"maximize", "minimize"} and spec_direction != env_direction:
+        issues.append("direction_mismatch")
+    direction = env_direction if env_direction in {"maximize", "minimize"} else (spec_direction or "maximize")
     null_reports: list[dict[str, Any]] = []
     seen_seeds: set[int] = set()
 
@@ -235,6 +254,9 @@ def audit_leakage_runs(service: Any, spec: dict[str, Any]) -> tuple[list[str], l
         n_issues = service.run_issues(nrec)
         issues.extend(f"null:{nid}:{item}" for item in n_issues)
         n_spec = nrec.get("spec") if isinstance(nrec.get("spec"), dict) else {}
+        n_origin = n_spec.get("result_origin")
+        if isinstance(n_origin, dict) and n_origin.get("kind") in {"replayed", "cached"}:
+            issues.append(f"null:{nid}:reused_result_not_independent")
         n_env = nrec.get("environment")
         n_env_settings = None
         if isinstance(n_env, dict):
@@ -256,6 +278,18 @@ def audit_leakage_runs(service: Any, spec: dict[str, Any]) -> tuple[list[str], l
             if cseed in seen_seeds:
                 issues.append(f"null:{nid}:duplicate_control_seed")
             seen_seeds.add(cseed)
+        n_res = nrec.get("null_control_result")
+        changed_rows = n_res.get("changed_rows") if isinstance(n_res, dict) else None
+        distinct_targets = n_res.get("distinct_targets") if isinstance(n_res, dict) else None
+        if (
+            not isinstance(n_res, dict)
+            or type(changed_rows) is not int
+            or changed_rows <= 0
+            or type(distinct_targets) is not int
+            or distinct_targets <= 1
+            or (isinstance(n_ctrl, dict) and n_ctrl.get("enabled") and n_res.get("control_seed") != int(n_ctrl["control_seed"]))
+        ):
+            issues.append(f"null:{nid}:invalid_null_control_result")
         n_overlay = nrec.get("clean_overlay_result")
         n_exact = n_overlay.get("keep_hash_exact") if isinstance(n_overlay, dict) else None
         if not isinstance(n_exact, str) or n_exact != cand_exact:

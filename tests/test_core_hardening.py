@@ -1,7 +1,8 @@
-"""Regression tests for Round 1 Kvasir core service hardening fixes."""
+"""Regression tests for Kvasir core service hardening fixes (Rounds 1 and 2)."""
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -14,19 +15,25 @@ import pytest
 
 from kvasir_agent.api import call_tool, tools_list_payload
 from kvasir_agent.services import evidence_runner
+from kvasir_agent.services.apparatus import summarize_apparatus_drift
 from kvasir_agent.services.clean_overlay import (
     stage_base_snapshot,
     validate_relative_keep_path,
 )
-from kvasir_agent.services.effort import evaluate_collective_bar, normalize_test_outcomes
+from kvasir_agent.services.effort import (
+    evaluate_collective_bar,
+    normalize_test_outcomes,
+    summarize_gestalt_effort,
+)
 from kvasir_agent.services.evidence import EvidenceService
 from kvasir_agent.services.evidence_contracts import EvidenceError
-from kvasir_agent.services.leakage import scan_keep_files
+from kvasir_agent.services.explicit_migration import Migration
+from kvasir_agent.services.leakage import scan_keep_files, stage_shuffled_train_csv
 from kvasir_agent.services.promotion import deduplicate_observations, evaluate_promotion
 from kvasir_agent.services.research_records import ResearchRecords, _canonical_origin
 from kvasir_agent.services.research_state import ResearchState, within
 from test_comparison_evidence import bound_run, check as check_comparison, protocol_for
-from test_evidence_v3 import finish, start, write
+from test_evidence_v3 import finish, legacy, start, write
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -630,3 +637,591 @@ def test_packaging_includes_mcp_and_public_catalog_budget():
     force_include = data["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
     assert force_include.get("mcp") == "mcp"
     assert len(json.dumps(tools_list_payload(), separators=(",", ":"))) < 5500
+
+
+def test_r2_nongit_clean_overlay_runs_full_static_audit_and_rejects_excluded_cwd(tmp_path):
+    root, state, spec = _make_project(tmp_path)
+    (root / "eval_tokens.txt").write_text("FORBIDDEN_EVAL_ID_99\n", encoding="utf-8")
+    (root / "candidate.py").write_text(
+        "# FORBIDDEN_EVAL_ID_99 https://evil.example.com/leak\n"
+        "VALS = [1.1, 2.2, 3.3, 4.4, 5.5, 6.6, 7.7]\n"
+        "SCORE = 0.85\n",
+        encoding="utf-8",
+    )
+    run_cmd = [
+        sys.executable, "-c",
+        "import json, os, pathlib, sys; sys.path.insert(0, str(pathlib.Path.cwd())); import candidate; "
+        "(pathlib.Path(os.environ['KVASIR_RUN_DIR']) / 'metrics.json').write_text(json.dumps({'score': candidate.SCORE}))",
+    ]
+    v2_spec = {
+        **spec,
+        "schema_version": 2,
+        "command": run_cmd,
+        "clean_overlay": {
+            "enabled": True,
+            "keep_files": ["candidate.py"],
+            "static_audit": {
+                "enabled": True,
+                "token_sources": [{"path": "eval_tokens.txt"}],
+                "ban_urls": True,
+                "literal_cap": 5,
+            },
+        },
+    }
+    service = EvidenceService(str(root))
+    write(root / "run_dirty.json", v2_spec)
+    rid = service.run("run_dirty.json", "nongit-leaky")["run_id"]
+    rec = finish(state, rid)
+    assert rec["status"] == "completed"
+    ov = rec["clean_overlay_result"]
+    assert ov["method"] == "clean_copy"
+    sa = ov["static_audit"]
+    assert sa["diff_scoped"] is False
+    assert sa["ok"] is False
+    assert {"forbidden_token", "url_or_doi", "dense_numeric_table"} <= {f["kind"] for f in sa["findings"]}
+
+    write(root / "chk_leak.json", {"schema_version": 2, "target": "leakage_audit", "candidate_run_id": rid})
+    chk = service.check("chk_leak.json")
+    assert chk["status"] == "failed"
+
+    (root / "candidate.py").write_text("SCORE = 0.75\n", encoding="utf-8")
+    write(root / "run_clean.json", v2_spec)
+    rid_clean = service.run("run_clean.json", "nongit-clean")["run_id"]
+    rec_clean = finish(state, rid_clean)
+    assert rec_clean["clean_overlay_result"]["static_audit"]["ok"] is True
+    assert rec_clean["clean_overlay_result"]["static_audit"]["diff_scoped"] is False
+
+    # Preflight rejects clean_overlay cwd traversing EXCLUDED_NAMES (e.g. Kvasir-agent clean-work).
+    excluded_cwd = root / "Kvasir-agent" / "research" / "cycles" / "c_deadbeef" / "clean-work"
+    excluded_cwd.mkdir(parents=True)
+    write(root / "run_bad_cwd.json", {
+        **v2_spec,
+        "cwd": str(excluded_cwd.relative_to(root).as_posix()),
+    })
+    with pytest.raises(EvidenceError) as exc:
+        service.run("run_bad_cwd.json", "bad-excluded-cwd")
+    assert exc.value.kind == "invalid_overlay_cwd"
+
+
+def test_r2_leakage_audit_direction_vacuous_null_and_origin_bypasses(tmp_path):
+    const_csv = tmp_path / "const.csv"
+    const_csv.write_text("x,y\n1,0\n2,0\n3,0\n", encoding="utf-8")
+    with pytest.raises(EvidenceError) as exc:
+        stage_shuffled_train_csv(const_csv, tmp_path / "out.csv", "y", 7)
+    assert exc.value.kind == "invalid_null_control"
+
+    proj = tmp_path / "leak_r2"
+    proj.mkdir()
+    (proj / "eval.py").write_text("print('eval')\n", encoding="utf-8")
+    (proj / "candidate.py").write_text("SCORE = 0.95\n", encoding="utf-8")
+    (proj / "train.csv").write_text("x,y\n1,0\n2,1\n3,0\n4,1\n", encoding="utf-8")
+    _git_init_commit(proj, ["eval.py", "candidate.py", "train.csv"])
+    ResearchState(str(proj)).initialize()
+    write(proj / "env.json", {
+        "schema_version": 1, "env_id": "e1", "baseline": {"repo_path": "."},
+        "protected_files": [{"path": "eval.py", "version": "v1"}],
+        "datasets": [{"path": "train.csv", "version": "v1"}],
+        "primary_metric": {"name": "score", "direction": "maximize", "parser": "json_path", "path": "score"},
+    })
+    service = EvidenceService(str(proj))
+    run_cmd = [
+        sys.executable, "-c",
+        "import json, os, pathlib, candidate; "
+        "(pathlib.Path(os.environ['KVASIR_RUN_DIR']) / 'metrics.json').write_text(json.dumps({'score': candidate.SCORE}))",
+    ]
+    base_spec = {
+        "schema_version": 2, "purpose": "baseline", "command": run_cmd, "cwd": ".",
+        "environment_path": "env.json", "method_id": "m1", "seed": 1,
+        "resources": {"timeout_seconds": 20, "max_log_bytes": 65536},
+        "metrics_path": "metrics.json", "outputs": ["metrics.json"],
+        "clean_overlay": {"enabled": True, "keep_files": ["candidate.py"]},
+    }
+    write(proj / "cand.json", base_spec)
+    cand_id = service.run("cand.json", "r2-cand")["run_id"]
+    finish(service.state, cand_id)
+
+    null_spec = {
+        **base_spec,
+        "null_control": {"enabled": True, "train_csv_path": "train.csv", "target_column": "y", "control_seed": 11},
+    }
+    write(proj / "null.json", null_spec)
+    null_id = service.run("null.json", "r2-null")["run_id"]
+    finish(service.state, null_id)
+
+    # (a) Conflicting direction cannot flip null_bound to pass a cheating null run (0.95 vs 0.60 on maximize env).
+    write(proj / "chk_dir.json", {
+        "schema_version": 2, "target": "leakage_audit", "candidate_run_id": cand_id,
+        "null_run_ids": [null_id], "null_bound": 0.60, "direction": "minimize",
+    })
+    res_dir = service.check("chk_dir.json")
+    rep_dir = json.loads(Path(res_dir["report_path"]).read_text(encoding="utf-8"))
+    assert res_dir["status"] == "failed"
+    assert "direction_mismatch" in rep_dir["issues"]
+    assert f"null:{null_id}:null_control_failed_to_collapse" in rep_dir["issues"]
+
+    # (b) Vacuous null_control_result (changed_rows=0 / distinct_targets=1) rejected.
+    nrec = service.state.read_run(null_id)
+    nrec_vac = {**nrec, "null_control_result": {**nrec["null_control_result"], "changed_rows": 0, "distinct_targets": 1}}
+    service.state.write(f"runs/{null_id}/run.json", nrec_vac)
+    write(proj / "chk_vac.json", {
+        "schema_version": 2, "target": "leakage_audit", "candidate_run_id": cand_id,
+        "null_run_ids": [null_id], "null_bound": 1.0,
+    })
+    rep_vac = json.loads(Path(service.check("chk_vac.json")["report_path"]).read_text(encoding="utf-8"))
+    assert f"null:{null_id}:invalid_null_control_result" in rep_vac["issues"]
+
+    # (c) Cached/replayed origins rejected on both candidate and null runs; (d) null_control on candidate rejected.
+    write(proj / "cand_cached.json", {**base_spec, "result_origin": {"kind": "cached"}})
+    cached_id = service.run("cand_cached.json", "r2-cached")["run_id"]
+    finish(service.state, cached_id)
+    write(proj / "null_cached.json", {
+        **null_spec,
+        "result_origin": {"kind": "cached"},
+        "null_control": {**null_spec["null_control"], "control_seed": 12},
+    })
+    null_cached_id = service.run("null_cached.json", "r2-null-cached")["run_id"]
+    finish(service.state, null_cached_id)
+    write(proj / "chk_cached.json", {
+        "schema_version": 2, "target": "leakage_audit", "candidate_run_id": cached_id,
+        "null_run_ids": [null_cached_id], "null_bound": 1.0,
+    })
+    rep_cached = json.loads(Path(service.check("chk_cached.json")["report_path"]).read_text(encoding="utf-8"))
+    assert "candidate:reused_result_not_independent" in rep_cached["issues"]
+    assert f"null:{null_cached_id}:reused_result_not_independent" in rep_cached["issues"]
+
+    write(proj / "chk_cand_null.json", {
+        "schema_version": 2, "target": "leakage_audit", "candidate_run_id": null_id,
+        "null_run_ids": [null_cached_id], "null_bound": 1.0,
+    })
+    rep_cn = json.loads(Path(service.check("chk_cand_null.json")["report_path"]).read_text(encoding="utf-8"))
+    assert "candidate:null_control_enabled" in rep_cn["issues"]
+
+
+def test_r2_comparison_replay_kind_null_control_and_replay_staging_sha256(tmp_path):
+    proj = _make_project(tmp_path)
+    root, state, spec = proj
+    service = EvidenceService(str(root))
+    (root / "train.csv").write_text("x,y\n1,0\n2,1\n", encoding="utf-8")
+
+    # (a) paired_replay_screening rejects kind="fresh" runs even with fabricated matching source_run_id.
+    proto = protocol_for(proj)
+    proto["pairs"] = [{"pair_id": "p-1", "task_id": "task", "seed": 1}]
+    proto["evaluation_mode"] = "paired_replay_screening"
+    write(root / "protocol.json", proto)
+    b_fresh = bound_run(
+        proj, 1, "baseline", "fresh-b",
+        change=lambda s: s.update(result_origin={"kind": "fresh", "source_run_id": "fake_src_123"}),
+    )
+    bound_run(
+        proj, 1, "experiment", "fresh-c", b_fresh,
+        change=lambda s: s.update(result_origin={"kind": "fresh", "source_run_id": "fake_src_123"}),
+    )
+    res_fake, rep_fake = check_comparison(proj)
+    assert res_fake["status"] == "failed"
+    assert all("replay_screening_requires_replayed_origin" in a["issues"] for a in rep_fake["attempts"])
+
+    # (b) null_control.enabled is rejected in protocol_issues (preflight) and compare().
+    proto_conf = {**proto, "protocol_id": "paired_conf", "evaluation_mode": "confirmatory"}
+    write(root / "protocol.json", proto_conf)
+    with pytest.raises(EvidenceError) as exc:
+        bound_run(
+            proj, 1, "baseline", "null-in-comp",
+            change=lambda s: s.update(
+                null_control={"enabled": True, "train_csv_path": "train.csv", "target_column": "y", "control_seed": 1}
+            ),
+        )
+    assert exc.value.kind == "invalid_comparison"
+
+    b_ok = bound_run(proj, 1, "baseline", "conf-b")
+    bound_run(proj, 1, "experiment", "conf-c", b_ok)
+    tampered_b = state.read_run(b_ok)
+    tampered_b["spec"]["null_control"] = {
+        "enabled": True, "train_csv_path": "train.csv", "target_column": "y", "control_seed": 1,
+    }
+    state.write(f"runs/{b_ok}/run.json", tampered_b)
+    res_nc, rep_nc = check_comparison(proj)
+    assert res_nc["status"] == "failed"
+    b_row = next(a for a in rep_nc["attempts"] if a["run_id"] == b_ok)
+    assert "null_control_not_allowed_in_comparison" in b_row["issues"]
+
+    # (c) Replay staging verifies upstream source artifact sha256 and fails on post-completion tampering.
+    up_id = start(proj, key="upstream-src")
+    up_rec = finish(state, up_id)
+    assert up_rec["status"] == "completed"
+    replay_spec = {
+        **spec,
+        "schema_version": 2,
+        "result_origin": {"kind": "replayed", "source_run_id": up_id},
+    }
+    write(root / "replay_ok.json", replay_spec)
+    r_ok_id = service.run("replay_ok.json", "replay-valid")["run_id"]
+    r_ok = finish(state, r_ok_id)
+    assert r_ok["status"] == "completed"
+    assert r_ok["replay_source"]["artifact_hashes"]["metrics.json"] == up_rec["artifacts"][0]["sha256"]
+
+    # Tamper upstream metrics.json on disk keeping same value structure or changing bytes.
+    state.path(f"runs/{up_id}/metrics.json").write_text('{"score": 0.75, "tampered": true}', encoding="utf-8")
+    write(root / "replay_bad.json", replay_spec)
+    r_bad_id = service.run("replay_bad.json", "replay-tampered")["run_id"]
+    r_bad = finish(state, r_bad_id)
+    assert r_bad["status"] == "failed"
+    assert r_bad["evidence_status"] == "invalid"
+    assert r_bad["error_type"] == "artifact_hash_mismatch"
+    assert not state.path(f"runs/{r_bad_id}/replay_source").exists()
+
+
+def test_r2_corrupt_unrelated_run_or_import_does_not_brick_writes(tmp_path):
+    proj = _make_project(tmp_path)
+    root, state, _ = proj
+    service = EvidenceService(str(root))
+
+    corrupt_run = state.path("runs/r_corrupt_unrelated/run.json")
+    corrupt_run.parent.mkdir(parents=True)
+    corrupt_run.write_text("{truncated-json", encoding="utf-8")
+    rid = start(proj, key="new-run-after-corrupt")
+    assert finish(state, rid)["status"] == "completed"
+
+    bad_imp1 = state.path("artifacts/imports/i_corrupt_json/record.json")
+    bad_imp1.parent.mkdir(parents=True)
+    bad_imp1.write_text("{broken", encoding="utf-8")
+    bad_imp2 = state.path("artifacts/imports/i_corrupt_shape/record.json")
+    bad_imp2.parent.mkdir(parents=True)
+    bad_imp2.write_text(json.dumps({"manifest": None, "environment": 123}), encoding="utf-8")
+
+    write(root / "ext.json", {"score": 0.88})
+    write(root / "imp.json", {
+        "schema_version": 1,
+        "origin": {"type": "external_run", "source": "lab", "run_id": "ext-r2"},
+        "environment_path": "environment.json", "method_id": "ext", "seed": 1,
+        "metrics_path": "ext.json", "artifacts": [{"path": "ext.json"}],
+    })
+    imported = service.import_evidence("imp.json")
+    assert imported["ok"] is True and imported["metric"] == 0.88
+
+
+def test_r2_promotion_zero_fresh_gain_missing_gate_and_parameter_validation():
+    zero_fresh = evaluate_promotion(
+        [{"score": 12.0, "code_digest": "c1"}, {"score": 10.0, "code_digest": "c1"}],
+        [{"score": 10.0, "code_digest": "inc"}, {"score": 10.0, "code_digest": "inc"}],
+        pooled_sd=0.2,
+        require_confirmation=True,
+        fresh_obs=[{"score": 10.0, "code_digest": "c1"}],
+    )
+    assert zero_fresh["status"] == "reject"
+    assert "fresh_confirmation_below_incumbent" in zero_fresh["reasons"]
+
+    missing_fresh_gate = evaluate_promotion(
+        [{"score": 12.0, "code_digest": "c1", "gates": {"safety": 0.95}}],
+        [
+            {"score": 10.0, "code_digest": "inc", "gates": {"safety": 0.92}},
+            {"score": 10.1, "code_digest": "inc", "gates": {"safety": 0.93}},
+        ],
+        pooled_sd=0.2,
+        require_confirmation=True,
+        fresh_obs=[{"score": 12.0, "code_digest": "c1", "gates": {"safety": None}}],
+        must_not_regress_gates={"safety": {"direction": "maximize", "threshold": 0.90}},
+    )
+    assert missing_fresh_gate["status"] == "reject"
+    assert missing_fresh_gate["regressed_gates"] == ["safety"]
+
+    partial_inc_gate = evaluate_promotion(
+        [{"score": 12.0, "code_digest": "c2", "gates": {"safety": 0.50}}],
+        [
+            {"score": 10.0, "code_digest": "inc", "gates": {"safety": 0.95}},
+            {"score": 10.1, "code_digest": "inc"},
+        ],
+        pooled_sd=0.2,
+        require_confirmation=False,
+        must_not_regress_gates={"safety": {"direction": "maximize", "threshold": 0.90}},
+    )
+    assert partial_inc_gate["reliable_gates"] == []
+    assert partial_inc_gate["regressed_gates"] == []
+
+    for bad_kwargs in (
+        {"pooled_sd": -0.1},
+        {"pooled_sd": float("nan")},
+        {"pooled_sd": True},
+        {"prior_spread": -0.5},
+        {"prior_spread": float("nan")},
+        {"se_floor": -1e-6},
+        {"se_floor": float("inf")},
+        {"min_se_multiple": -5.0},
+        {"min_se_multiple": float("nan")},
+        {"min_se_multiple": False},
+    ):
+        with pytest.raises(ValueError):
+            evaluate_promotion(
+                [{"score": 2.0}],
+                [{"score": 1.0}],
+                paired_deltas=[1.0, 1.1],
+                require_confirmation=False,
+                **bad_kwargs,
+            )
+
+    zero_params = evaluate_promotion(
+        [{"score": 2.0}],
+        [{"score": 1.0}],
+        pooled_sd=0.0,
+        prior_spread=0.0,
+        se_floor=0.0,
+        min_se_multiple=0.0,
+        require_confirmation=False,
+    )
+    assert zero_params["status"] == "promote"
+    json.dumps(zero_params, allow_nan=False)
+
+
+def test_r2_claim_map_embedded_receipts_zero_claim_ponder_and_cycle_rounds(tmp_path):
+    proj = _make_project(tmp_path)
+    root, state, _ = proj
+    service = EvidenceService(str(root))
+    valid_run_id = start(proj, key="cm-valid-run")
+    finish(state, valid_run_id)
+
+    ev_file = root / "evidence.txt"
+    ev_file.write_text("observed_value=42\n", encoding="utf-8")
+    ev_sha = hashlib.sha256(ev_file.read_bytes()).hexdigest()
+
+    # Embedded receipt stubs and bad file hashes are rejected; padded run_id and valid file_hash pass.
+    write(root / "cm-stubs.json", {
+        "schema_version": 1,
+        "claims": [{"claim_id": "C1", "run_ids": [valid_run_id]}],
+        "embedded_receipts": [
+            {"verdict_id": "   "},
+            {"verdict_id": True},
+            {"sha256": "not-hex"},
+            {"kind": "file_hash", "path": "evidence.txt", "sha256": "0" * 64},
+            {"kind": "file_hash", "path": "missing.txt", "sha256": ev_sha},
+            {"path": "evidence.txt", "sha256": "0" * 64},
+        ],
+    })
+    bad_stubs = service.verify_claim_map_file("cm-stubs.json")
+    assert bad_stubs["ok"] is False
+    for idx in range(6):
+        assert any(i.startswith(f"embedded_receipts[{idx}]:") for i in bad_stubs["issues"]), (idx, bad_stubs)
+
+    write(root / "cm-good-receipts.json", {
+        "schema_version": 1,
+        "claims": [{"claim_id": "C1", "run_ids": [valid_run_id]}],
+        "embedded_receipts": [
+            {"run_id": f"  {valid_run_id}  "},
+            {"kind": "verdict", "verdict_id": "pf_v_1"},
+            {"kind": "file_hash", "path": "evidence.txt", "sha256": ev_sha},
+        ],
+    })
+    assert service.verify_claim_map_file("cm-good-receipts.json") == {"checked": True, "ok": True, "issues": []}
+
+    # 0-claim completed Ponder claim-map passes ONLY with clean pass/inconclusive final verdict + valid receipts.
+    pdir = root / "ponder_zero"
+    pdir.mkdir()
+    final_md = pdir / "final.md"
+    final_md.write_text("# Answer\nSynthesis.\n", encoding="utf-8")
+    final_sha = hashlib.sha256(final_md.read_bytes()).hexdigest()
+    write(pdir / "cm-zero-pass.json", {
+        "schema_version": 1,
+        "run_id": "pf_z1",
+        "deliverable_path": "ponder_zero/final.md",
+        "deliverable_sha256": final_sha,
+        "claims": [],
+        "verification": {
+            "latest_final_verdict": {"verdict_id": "pf_v_pass", "verdict": "pass", "repair_kind": "none"},
+            "latest_confirmation": None,
+            "open_challenges": [],
+            "needs_research_repair": False,
+        },
+        "embedded_receipts": [{"kind": "verdict", "verdict_id": "pf_v_pass"}],
+    })
+    assert service.verify_claim_map_file("ponder_zero/cm-zero-pass.json") == {"checked": True, "ok": True, "issues": []}
+
+    for bad_name, verif in (
+        ("no_verdict", {"latest_final_verdict": None, "open_challenges": [], "needs_research_repair": False}),
+        ("revise", {"latest_final_verdict": {"verdict_id": "v1", "verdict": "revise", "repair_kind": "none"}, "open_challenges": [], "needs_research_repair": False}),
+        ("blank_vid", {"latest_final_verdict": {"verdict_id": "   ", "verdict": "pass", "repair_kind": "none"}, "open_challenges": [], "needs_research_repair": False}),
+        ("needs_repair", {"latest_final_verdict": {"verdict_id": "v1", "verdict": "pass", "repair_kind": "none"}, "open_challenges": [], "needs_research_repair": True}),
+        ("open_ch", {"latest_final_verdict": {"verdict_id": "v1", "verdict": "pass", "repair_kind": "none"}, "open_challenges": [{"id": "ch1"}], "needs_research_repair": False}),
+        ("needs_corr", {
+            "latest_final_verdict": {"verdict_id": "v1", "verdict": "pass", "repair_kind": "none"},
+            "latest_confirmation": {"confirmation_status": "needs_correction"},
+            "open_challenges": [],
+            "needs_research_repair": False,
+        }),
+    ):
+        write(pdir / f"cm-zero-{bad_name}.json", {
+            "schema_version": 1,
+            "run_id": "pf_z1",
+            "deliverable_path": "ponder_zero/final.md",
+            "deliverable_sha256": final_sha,
+            "claims": [],
+            "verification": verif,
+        })
+        res_bad = service.verify_claim_map_file(f"ponder_zero/cm-zero-{bad_name}.json")
+        assert res_bad == {"checked": True, "ok": False, "issues": ["invalid_claim_map"]}, (bad_name, res_bad)
+
+    # Cycle non-experiment / refuted / inconclusive round claims bound to existing cycle result/artifact pass.
+    cdir = root / "Kvasir-agent" / "research" / "cycles" / "c_0123456789abcdef"
+    (cdir / "rounds" / "0001").mkdir(parents=True)
+    (cdir / "rounds" / "0001" / "result.md").write_text("# Round 1 analysis\n", encoding="utf-8")
+    cyc_rep = cdir / "report.md"
+    cyc_rep.write_text("# Cycle Report\nInconclusive.\n", encoding="utf-8")
+    cyc_sha = hashlib.sha256(cyc_rep.read_bytes()).hexdigest()
+    rel_cyc_rep = cyc_rep.relative_to(root).as_posix()
+    write(cdir / "claim-map.json", {
+        "schema_version": 1,
+        "cycle_id": "c_0123456789abcdef",
+        "report_path": rel_cyc_rep,
+        "report_sha256": cyc_sha,
+        "incumbent": None,
+        "claims": [
+            {"claim_id": "R1", "outcome": "inconclusive", "run_ids": [], "result": "rounds/0001/result.md"},
+            {"claim_id": "FINAL", "outcome": "inconclusive", "run_ids": [], "result": rel_cyc_rep},
+        ],
+        "embedded_run_receipts": [],
+        "attempt_receipts": [{"run_id": "r_failed_attempt", "status": "failed"}],
+    })
+    assert service.verify_claim_map_file(str((cdir / "claim-map.json").relative_to(root).as_posix())) == {
+        "checked": True, "ok": True, "issues": [],
+    }
+
+    # Bare passed or unbacked established cycle claims still fail even with existing result file.
+    write(cdir / "claim-map-bad.json", {
+        "schema_version": 1,
+        "cycle_id": "c_0123456789abcdef",
+        "incumbent": {"summary": "Unbacked win"},
+        "claims": [
+            {"claim_id": "R1", "outcome": "established", "run_ids": [], "result": "rounds/0001/result.md"},
+            {"claim_id": "R2", "status": "passed", "run_ids": [], "result": "rounds/0001/result.md"},
+            {"claim_id": "FINAL", "outcome": "completed", "run_ids": [], "result": rel_cyc_rep},
+        ],
+    })
+    bad_cyc = service.verify_claim_map_file(str((cdir / "claim-map-bad.json").relative_to(root).as_posix()))
+    assert bad_cyc["ok"] is False
+    assert set(bad_cyc["issues"]) == {
+        "R1:bare_passed_label_without_evidence",
+        "R2:bare_passed_label_without_evidence",
+        "FINAL:bare_passed_label_without_evidence",
+    }
+
+
+def test_r2_effort_null_events_flat_dict_strictness_and_relay_async_output():
+    ns = 1_000_000_000
+    workers = [
+        {"agent_id": "w1", "ordinal": 1, "status": "ended", "started_ns": 10 * ns, "ended_ns": 20 * ns, "tasks_completed": None, "collected_publication": "pub_1"},
+        {"agent_id": "w2", "ordinal": 2, "status": "ended", "started_ns": 10 * ns, "ended_ns": 20 * ns, "tasks_completed": 0},
+        {"agent_id": "w3", "ordinal": 3, "status": "ended", "started_ns": 10 * ns, "ended_ns": 20 * ns, "tasks_completed": 0, "metadata_json": json.dumps({"stop_reason": "completed", "non_baseline_eval_count": 2})},
+        {"agent_id": "w4", "ordinal": 4, "status": "ended", "started_ns": 10 * ns, "ended_ns": 20 * ns, "tasks_completed": 0, "retired_reason": "plateau_reset"},
+    ]
+    events = [
+        {"sequence": None, "actor": "w1", "kind": "merge_needs_rebase", "created_ns": None},
+        {"sequence": 1, "actor": "w1", "kind": "code_merged", "created_ns": True},
+        {"sequence": 2, "actor": "w2", "kind": "relay_incumbent", "created_ns": 15 * ns, "payload_json": "{}"},
+        {"sequence": 3, "actor": "w3", "kind": "relay_leg_completed", "created_ns": 20 * ns, "payload_json": json.dumps({"stop_reason": "completed", "improved_global": False})},
+    ]
+    eff = summarize_gestalt_effort(workers, events, run_created_ns=10 * ns, run_end_ns=20 * ns, worker_count=True)
+    assert eff["worker_count"] == 4
+    assert eff["empty_or_reset_generations"] == 1
+    assert eff["rework_share"] == pytest.approx(0.25)
+    assert eff["net_work_share"] == pytest.approx(0.75)
+
+    assert normalize_test_outcomes({"t1": True, " t1 ": True}) == {"t1": True}
+    for bad_payload in (
+        {"t1": True, "t2": "FAIL"},
+        {"t1": True, "t2": None},
+        {"t1": True, "t2": 0},
+        {"": True},
+        {"   ": True},
+        {123: True},
+        {"t1": False, " t1 ": True},
+    ):
+        with pytest.raises(ValueError):
+            normalize_test_outcomes(bad_payload)
+
+
+def test_r2_migration_plan_validation_and_locked_toctou_check(tmp_path, monkeypatch):
+    state = legacy(tmp_path)
+    migration = Migration(state)
+    valid_plan = migration.plan()
+
+    for bad_plan in (
+        {"project": str(state.project)},
+        {**valid_plan, "sources": "not-a-list"},
+        {**valid_plan, "path_map": None},
+        {**valid_plan, "runs": "bad"},
+        {**valid_plan, "conflicts": None},
+        {**valid_plan, "runs": [{"source": valid_plan["runs"][0]["source"], "run_id": "r1", "destination": "runs/r1/run.json"}]},
+    ):
+        with pytest.raises(EvidenceError) as exc:
+            migration.apply(bad_plan)
+        assert exc.value.kind == "invalid_plan"
+
+    # Simulate TOCTOU race: concurrent legacy write lands after pre-check, right when lock is acquired.
+    original_locked = state.locked
+    raced_once = False
+
+    @contextmanager
+    def racing_locked(*, create=False):
+        nonlocal raced_once
+        with original_locked(create=create):
+            if not raced_once:
+                raced_once = True
+                state.path("quests/A/raced.txt").write_text("concurrent write\n", encoding="utf-8")
+            yield
+
+    monkeypatch.setattr(state, "locked", racing_locked)
+    with pytest.raises(EvidenceError) as exc:
+        migration.apply(valid_plan)
+    assert exc.value.kind == "stale_plan"
+    assert not state.path("migrations/pending.json").exists()
+
+
+def test_r2_apparatus_reflects_clean_overlay_base_ref_and_ignores_dirty_tree(tmp_path):
+    proj = tmp_path / "overlay_app"
+    proj.mkdir()
+    (proj / "eval.py").write_text("WEIGHT = 0.5\n", encoding="utf-8")
+    (proj / "candidate.py").write_text("BIAS = 0.0\n", encoding="utf-8")
+    (proj / "data.txt").write_text("d\n", encoding="utf-8")
+    c1 = _git_init_commit(proj, ["eval.py", "candidate.py", "data.txt"])
+
+    (proj / "eval.py").write_text("WEIGHT = 0.9\n", encoding="utf-8")
+    env_git = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        env_git.pop(key, None)
+    subprocess.run(["git", "-C", str(proj), "add", "eval.py"], check=True, env=env_git)
+    subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "v2"], check=True, env=env_git)
+    c2 = subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True, env=env_git).strip()
+
+    # Leave an uncommitted dirty edit to eval.py in live working tree.
+    (proj / "eval.py").write_text("WEIGHT = 999.0\n", encoding="utf-8")
+
+    ResearchState(str(proj)).initialize()
+    write(proj / "env.json", {
+        "schema_version": 1, "env_id": "e1", "baseline": {"repo_path": "."},
+        "protected_files": [{"path": "eval.py", "version": "v1"}],
+        "datasets": [{"path": "data.txt", "version": "v1"}],
+        "primary_metric": {"name": "score", "direction": "maximize", "parser": "json_path", "path": "score"},
+    })
+    service = EvidenceService(str(proj))
+    cmd = [
+        sys.executable, "-c",
+        "import json, os, pathlib, sys; sys.path.insert(0, str(pathlib.Path.cwd())); import eval as ev; "
+        "(pathlib.Path(os.environ['KVASIR_RUN_DIR']) / 'metrics.json').write_text(json.dumps({'score': ev.WEIGHT}))",
+    ]
+    base_spec = {
+        "schema_version": 2, "purpose": "baseline", "command": cmd, "cwd": ".",
+        "environment_path": "env.json", "method_id": "m1", "seed": 1,
+        "resources": {"timeout_seconds": 20, "max_log_bytes": 65536},
+        "metrics_path": "metrics.json", "outputs": ["metrics.json"],
+    }
+    write(proj / "r1.json", {**base_spec, "clean_overlay": {"enabled": True, "keep_files": ["candidate.py"], "base_ref": c1}})
+    write(proj / "r2.json", {**base_spec, "clean_overlay": {"enabled": True, "keep_files": ["candidate.py"], "base_ref": c2}})
+    r1 = finish(service.state, service.run("r1.json", "app-c1")["run_id"])
+    r2 = finish(service.state, service.run("r2.json", "app-c2")["run_id"])
+
+    assert r1["metric"] == 0.5 and r2["metric"] == 0.9
+    assert r1["apparatus"]["digest"] != r2["apparatus"]["digest"]
+    assert r1["apparatus"]["digest"] == r1["apparatus_at_finish"]["digest"]
+    assert r2["apparatus"]["digest"] == r2["apparatus_at_finish"]["digest"]
+    assert "apparatus_drifted_mid_run" not in service.status(r1["run_id"])
+    assert "apparatus_drifted_mid_run" not in service.status(r2["run_id"])
+    drift = summarize_apparatus_drift([r1, r2])
+    assert drift["apparatus_drifted"] is True
+    assert len(drift["digests_observed"]) == 2

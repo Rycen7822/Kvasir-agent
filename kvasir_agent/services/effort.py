@@ -36,6 +36,25 @@ def _pos_int(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
+def _int_or(value: Any, default: int = 0) -> int:
+    return value if type(value) is int else default
+
+
+def _worker_metadata(worker: dict[str, Any]) -> dict[str, Any]:
+    raw = worker.get("metadata_json")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            return {}
+    meta = worker.get("metadata")
+    return meta if isinstance(meta, dict) else {}
+
+
 def summarize_gestalt_effort(
     workers: list[dict[str, Any]],
     events: list[dict[str, Any]],
@@ -77,12 +96,13 @@ def summarize_gestalt_effort(
 
     sorted_events = sorted(
         (ev for ev in events if isinstance(ev, dict)),
-        key=lambda ev: (int(ev.get("sequence", 0)), int(ev.get("created_ns", 0))),
+        key=lambda ev: (_int_or(ev.get("sequence"), 0), _int_or(ev.get("created_ns"), 0)),
     )
     pending_conflict_ns: dict[str, int] = {}
     conflict_fix_durations: list[float] = []
     rework_sec_by_agent: dict[str, float] = {}
     merged_by_agent: dict[str, int] = {}
+    productive_agents: set[str] = set()
     merge_conflicts = 0
     merge_successes = 0
     verify_failed_count = 0
@@ -94,19 +114,29 @@ def summarize_gestalt_effort(
         ts = ev.get("created_ns")
         if kind == "merge_needs_rebase":
             merge_conflicts += 1
-            if actor and isinstance(ts, int) and actor not in pending_conflict_ns:
+            if actor and type(ts) is int and actor not in pending_conflict_ns:
                 pending_conflict_ns[actor] = ts
         elif kind == "code_merged":
             merge_successes += 1
             if actor:
                 merged_by_agent[actor] = merged_by_agent.get(actor, 0) + 1
                 start_conflict = pending_conflict_ns.pop(actor, None)
-                if start_conflict is not None and isinstance(ts, int) and ts >= start_conflict:
+                if start_conflict is not None and type(ts) is int and ts >= start_conflict:
                     fix_sec = (ts - start_conflict) / _NS_PER_SEC
                     conflict_fix_durations.append(fix_sec)
                     rework_sec_by_agent[actor] = rework_sec_by_agent.get(actor, 0.0) + fix_sec
         elif kind == "verify_failed":
             verify_failed_count += 1
+        elif kind in {"relay_incumbent", "collected_publication"}:
+            if actor:
+                productive_agents.add(actor)
+        elif kind == "relay_leg_completed":
+            if actor and str(payload.get("stop_reason") or "") != "plateau_reset" and (
+                payload.get("improved_global") is True
+                or _int_or(payload.get("non_baseline_eval_count"), 0) > 0
+                or _int_or(payload.get("leg_eval_count"), 0) > 0
+            ):
+                productive_agents.add(actor)
 
     for actor, start_conflict in pending_conflict_ns.items():
         bound_end = worker_end_by_id.get(actor, end_ns)
@@ -122,7 +152,23 @@ def summarize_gestalt_effort(
             continue
         is_terminal = str(w.get("status") or "") in {"ended", "failed", "cancelled"}
         retired_reason = str(w.get("retired_reason") or "")
-        no_output = int(w.get("tasks_completed") or 0) == 0 and merged_by_agent.get(aid, 0) == 0
+        meta = _worker_metadata(w)
+        collected_pub = w.get("collected_publication")
+        has_collected = isinstance(collected_pub, str) and bool(collected_pub.strip())
+        has_relay_output = (aid in productive_agents) or (
+            str(meta.get("stop_reason") or "") != "plateau_reset"
+            and (
+                meta.get("improved_global") is True
+                or _int_or(meta.get("non_baseline_eval_count"), 0) > 0
+                or _int_or(meta.get("leg_eval_count"), 0) > 0
+            )
+        )
+        no_output = (
+            _int_or(w.get("tasks_completed"), 0) == 0
+            and merged_by_agent.get(aid, 0) == 0
+            and not has_collected
+            and not has_relay_output
+        )
         if (is_terminal and no_output) or retired_reason == "plateau_reset":
             empty_or_reset_generations += 1
             rework_sec_by_agent[aid] = max(rework_sec_by_agent.get(aid, 0.0), dur)
@@ -134,7 +180,7 @@ def summarize_gestalt_effort(
     rework_seconds = min(working_seconds, rework_seconds)
     net_retired_seconds = max(0.0, working_seconds - rework_seconds)
 
-    eff_slots = worker_count if isinstance(worker_count, int) and worker_count > 0 else max(1, len({w.get("ordinal") for w in workers if w.get("ordinal") is not None}))
+    eff_slots = worker_count if type(worker_count) is int and worker_count > 0 else max(1, len({w.get("ordinal") for w in workers if w.get("ordinal") is not None}))
     slot_capacity_seconds = max(working_seconds, wall_seconds * eff_slots)
     parked_idle_seconds = max(0.0, slot_capacity_seconds - working_seconds)
 
@@ -208,8 +254,14 @@ def normalize_test_outcomes(raw: Any) -> dict[str, bool]:
         return out
     out = {}
     for tid, val in raw.items():
-        if isinstance(tid, str) and tid.strip() and isinstance(val, bool):
-            out[tid.strip()] = val
+        if not isinstance(tid, str) or not tid.strip():
+            raise ValueError("Test outcome IDs must be non-empty strings.")
+        if not isinstance(val, bool):
+            raise ValueError(f"Test outcome for {tid.strip()!r} must be a boolean.")
+        clean_id = tid.strip()
+        if clean_id in out and out[clean_id] != val:
+            raise ValueError(f"Conflicting duplicate test outcome for {clean_id!r}.")
+        out[clean_id] = val
     if not out:
         raise ValueError("Test outcomes payload contains no valid boolean test entries.")
     return out

@@ -11,8 +11,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from .apparatus import compute_apparatus_digest
-from .clean_overlay import verify_regular_keep_files
+from .apparatus import _sha256_file, compute_apparatus_digest
+from .clean_overlay import EXCLUDED_NAMES, verify_regular_keep_files
 from .evidence_contracts import EvidenceError, read_json, validate_document
 from .leakage import audit_leakage_runs
 from .metric import extract_metric_value, validate_metric_result
@@ -21,6 +21,7 @@ from .comparison import compare, environment_settings, file_reference, protocol_
 from .observations import observations, timestamp
 
 TERMINAL = {"completed", "failed", "cancelled", "timed_out", "interrupted", "imported"}
+_SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 
 
 class EvidenceService:
@@ -139,7 +140,10 @@ class EvidenceService:
         with state.locked():
             self.ready()
             for path in state.path("runs").glob("*/run.json"):
-                previous = state.read_run(path.parent.name)
+                try:
+                    previous = state.read_run(path.parent.name)
+                except EvidenceError:
+                    continue
                 if previous.get("idempotency_key") == idempotency_key:
                     if previous.get("spec") != spec:
                         raise EvidenceError("idempotency_conflict", "Key already belongs to a different request.")
@@ -172,6 +176,8 @@ class EvidenceService:
                 repo = within(state.project, env["baseline"]["repo_path"], exists=True)
                 if not cwd.is_relative_to(repo):
                     raise EvidenceError("invalid_overlay_cwd", "Run cwd must reside inside baseline.repo_path when clean_overlay is enabled.")
+                if any(part in EXCLUDED_NAMES for part in cwd.relative_to(repo).parts):
+                    raise EvidenceError("invalid_overlay_cwd", "Run cwd must not traverse excluded namespaces when clean_overlay is enabled.")
                 try:
                     verify_regular_keep_files(repo, overlay["keep_files"])
                 except ValueError as exc:
@@ -430,16 +436,44 @@ class EvidenceService:
             if verification and isinstance(verification.get("latest_confirmation"), dict)
             else None
         )
-        honest_inconclusive_verdict_id = (
+        open_challenges = verification.get("open_challenges") if verification else None
+        has_open_challenges = (
+            bool(open_challenges)
+            if isinstance(open_challenges, list)
+            else (open_challenges is not None)
+        )
+        latest_verdict_id = (
             latest_verdict["verdict_id"].strip()
             if latest_verdict
-            and latest_verdict.get("verdict") == "inconclusive"
-            and latest_verdict.get("repair_kind") in {None, "none"}
-            and not verification.get("needs_research_repair")
-            and not (latest_confirmation and latest_confirmation.get("confirmation_status") == "needs_correction")
             and isinstance(latest_verdict.get("verdict_id"), str)
             and latest_verdict["verdict_id"].strip()
             else None
+        )
+        latest_verdict_val = (
+            latest_verdict.get("verdict").strip().lower()
+            if latest_verdict and isinstance(latest_verdict.get("verdict"), str)
+            else None
+        )
+        confirmation_needs_correction = bool(
+            latest_confirmation
+            and latest_confirmation.get("confirmation_status") == "needs_correction"
+        )
+        has_clean_verdict = bool(
+            verification is not None
+            and latest_verdict is not None
+            and latest_verdict_id
+            and latest_verdict.get("repair_kind") in {None, "none"}
+            and not verification.get("needs_research_repair")
+            and not confirmation_needs_correction
+            and not has_open_challenges
+        )
+        honest_inconclusive_verdict_id = (
+            latest_verdict_id
+            if has_clean_verdict and latest_verdict_val == "inconclusive"
+            else None
+        )
+        has_verified_final_verdict = bool(
+            has_clean_verdict and latest_verdict_val in {"pass", "inconclusive"}
         )
         final_md_text = None
         for candidate_path in (doc.get("deliverable_path"), doc.get("report_path")):
@@ -475,17 +509,20 @@ class EvidenceService:
                 )
             )
         )
-        if not doc["claims"] and not is_partial_claim_map:
+        is_verified_empty_claim_map = not _has_pass_label(doc) and has_verified_final_verdict
+        if not doc["claims"] and not is_partial_claim_map and not is_verified_empty_claim_map:
             return ["invalid_claim_map"], []
         for path_key, sha_key in (("deliverable_path", "deliverable_sha256"), ("report_path", "report_sha256")):
             if path_key in doc or sha_key in doc:
                 rel, expected = doc.get(path_key), doc.get(sha_key)
-                if not isinstance(rel, str) or not isinstance(expected, str) or len(expected) != 64:
+                if not isinstance(rel, str) or not rel.strip() or not isinstance(expected, str) or not _SHA256_RE.fullmatch(expected):
                     issues.append("deliverable_receipt_invalid")
                 else:
                     try:
-                        target = within(self.state.project, rel, exists=True)
-                        if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                        target = within(self.state.project, rel.strip(), exists=True)
+                        if not target.is_file():
+                            issues.append("deliverable_missing")
+                        elif _sha256_file(target)[0] != expected.lower():
                             issues.append("deliverable_hash_mismatch")
                     except (EvidenceError, OSError):
                         issues.append("deliverable_missing")
@@ -523,6 +560,21 @@ class EvidenceService:
             verified_report_ids = set()
         records_svc = ResearchRecords(str(self.state.project))
         run_cache: dict[str, list[str]] = {}
+
+        doc_cycle_id = doc["cycle_id"].strip() if isinstance(doc.get("cycle_id"), str) and doc["cycle_id"].strip() else None
+
+        def _resolve_cycle_evidence_path(raw_path) -> str | None:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return None
+            rel = raw_path.strip()
+            for base in (claim_map_file.parent, self.state.project):
+                try:
+                    target = within(base, rel, exists=True)
+                    if target.is_file() and target.resolve().is_relative_to(self.state.project):
+                        return target.resolve().relative_to(self.state.project).as_posix()
+                except (EvidenceError, OSError, RuntimeError):
+                    continue
+            return None
 
         def check_run(rid: str) -> list[str]:
             if rid not in run_cache:
@@ -576,7 +628,19 @@ class EvidenceService:
                 )
                 else None
             )
-            if not (run_ids or record_ids or verdict_id or verdict_ids or verified_report_id or inconclusive_verdict):
+            claim_outcome = claim.get("outcome").strip().lower() if isinstance(claim.get("outcome"), str) else ""
+            cycle_evidence_path = (
+                (_resolve_cycle_evidence_path(claim.get("result")) or _resolve_cycle_evidence_path(claim.get("artifact")))
+                if (
+                    doc_cycle_id
+                    and not claim_has_pass_label
+                    and claim_outcome != "established"
+                    and trust in {None, "unverified", "unregistered_report_bound"}
+                    and not (cid == "FINAL" and isinstance(doc.get("incumbent"), dict))
+                )
+                else None
+            )
+            if not (run_ids or record_ids or verdict_id or verdict_ids or verified_report_id or inconclusive_verdict or cycle_evidence_path):
                 issues.append(f"{cid}:bare_passed_label_without_evidence")
                 evidence.append({"claim_id": cid, "issues": ["bare_passed_label_without_evidence"]})
                 continue
@@ -589,6 +653,8 @@ class EvidenceService:
                      "verdict_id": verdict_id or inconclusive_verdict, "issues": claim_issues}
             if verified_report_id:
                 entry["report_id"] = verified_report_id
+            if cycle_evidence_path:
+                entry["evidence_path"] = cycle_evidence_path
             evidence.append(entry)
         for key in ("embedded_receipts", "embedded_run_receipts"):
             raw_receipts = doc.get(key)
@@ -601,11 +667,41 @@ class EvidenceService:
                 if not isinstance(item, dict):
                     issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
                     continue
-                rid = item.get("run_id")
-                if isinstance(rid, str) and rid.strip():
+                kind = item.get("kind")
+                raw_rid = item.get("run_id")
+                rid = raw_rid.strip() if isinstance(raw_rid, str) and raw_rid.strip() else None
+                raw_vid = item.get("verdict_id")
+                has_valid_vid = isinstance(raw_vid, str) and bool(raw_vid.strip())
+                raw_sha = item.get("sha256")
+                has_valid_sha = isinstance(raw_sha, str) and bool(_SHA256_RE.fullmatch(raw_sha))
+                raw_path = item.get("path")
+                has_path = "path" in item and raw_path is not None
+                if kind == "file_hash" or (has_path and raw_sha is not None):
+                    if not isinstance(raw_path, str) or not raw_path.strip() or not has_valid_sha:
+                        issues.append(f"{key}[{idx}]:invalid_file_hash_receipt")
+                    else:
+                        try:
+                            target = within(self.state.project, raw_path.strip(), exists=True)
+                            if not target.is_file():
+                                issues.append(f"{key}[{idx}]:file_hash_unavailable")
+                            elif _sha256_file(target)[0] != raw_sha.lower():
+                                issues.append(f"{key}[{idx}]:file_hash_mismatch")
+                        except (EvidenceError, OSError):
+                            issues.append(f"{key}[{idx}]:file_hash_unavailable")
+                elif raw_sha is not None and not has_valid_sha:
+                    issues.append(f"{key}[{idx}]:invalid_receipt_sha256")
+                if rid is not None:
                     issues.extend(f"{key}[{idx}]:{rid}:{x}" for x in check_run(rid))
-                elif not item.get("verdict_id") and not item.get("sha256"):
+                elif kind == "managed_run":
                     issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
+                elif kind == "verdict":
+                    if not has_valid_vid:
+                        issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
+                elif kind != "file_hash":
+                    if raw_vid is not None and not has_valid_vid:
+                        issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
+                    elif not has_valid_vid and not has_valid_sha:
+                        issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
         return sorted(set(issues)), evidence
 
     def verify_claim_map_file(self, claim_map_path):
@@ -705,9 +801,13 @@ class EvidenceService:
             self.ready()
             record, final = None, None
             for path in sorted(self.state.path("artifacts/imports").glob("i_*/record.json")):
-                saved = read_json(path)
-                saved_request = {**saved["manifest"], "artifacts": [file_reference(item) for item in saved["manifest"]["artifacts"]]}
-                if saved_request == request and environment_settings(saved["environment"]) == environment_settings(env):
+                try:
+                    saved = read_json(path)
+                    saved_request = {**saved["manifest"], "artifacts": [file_reference(item) for item in saved["manifest"]["artifacts"]]}
+                    matched = saved_request == request and environment_settings(saved["environment"]) == environment_settings(env)
+                except (EvidenceError, KeyError, TypeError, AttributeError):
+                    continue
+                if matched:
                     record, final = saved, path.parent
                     issues = self.import_issues(final.name, record)
                     if issues:
