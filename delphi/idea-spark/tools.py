@@ -223,6 +223,15 @@ def _room(conn: sqlite3.Connection, room_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+def _open_room_or_err(conn: sqlite3.Connection, room_id: str) -> tuple[dict | None, str | None]:
+    room = _room(conn, room_id)
+    if not room:
+        return None, err("unknown room_id", room_id=room_id)
+    if room["status"] in TERMINAL_STATUSES:
+        return None, err("room is already closed; create a new room", room_id=room_id, room_status=room["status"])
+    return room, None
+
+
 def _require(args: dict, *names: str) -> str | None:
     for name in names:
         if args.get(name) in (None, ""):
@@ -367,15 +376,19 @@ def idea_spark_room_create(args: dict, **kwargs) -> str:
         base_url = _dashboard_base_url(args, require_loopback=check_dashboard)
     except ValueError as exc:
         return err(str(exc))
+    status = args["status"] if "status" in args else "open"
+    if status != "open":
+        return err("initial room status must be 'open'", status=status)
+    protocol = args["protocol"] if "protocol" in args else PROTOCOL
+    if not isinstance(protocol, str) or not protocol.strip():
+        return err("protocol must be a nonempty string")
     try:
         if "workflow_mode" in args:
             if "workflow_mode" in metadata and metadata["workflow_mode"] != args["workflow_mode"]:
                 return err("conflicting workflow_mode values")
             metadata["workflow_mode"] = args["workflow_mode"]
         mode = workflow_mode(metadata)
-        workflow_summary(metadata, args.get("status", "open"))
-        if mode != OPEN_DISCUSSION and args.get("status", "open") != "open":
-            return err(f"{mode} starts open; finish through workflow checkpoint")
+        workflow_summary(metadata, status)
         metadata["workflow_mode"] = mode
     except (ValueError, TypeError) as exc:
         return err(str(exc))
@@ -391,8 +404,8 @@ def idea_spark_room_create(args: dict, **kwargs) -> str:
                 room_id,
                 args.get("title"),
                 args.get("topic"),
-                args.get("protocol", PROTOCOL),
-                args.get("status", "open"),
+                protocol,
+                status,
                 args.get("created_by"),
                 now,
                 canonical_json(metadata),
@@ -406,8 +419,8 @@ def idea_spark_room_create(args: dict, **kwargs) -> str:
         return err("room already exists", room_id=room_id)
     response = {
         "room_id": room_id,
-        "status": args.get("status", "open"),
-        **workflow_summary(metadata, args.get("status", "open")),
+        "status": status,
+        **workflow_summary(metadata, status),
         "dashboard_url": f"{base_url}/",
         "room_url": _room_url(room_id, base_url),
         "dashboard_checked": False,
@@ -427,8 +440,9 @@ def idea_spark_room_join(args: dict, **kwargs) -> str:
     now = _now()
 
     def apply(conn: sqlite3.Connection) -> str:
-        if not _room(conn, args["room_id"]):
-            return err("unknown room_id", room_id=args["room_id"])
+        _, error = _open_room_or_err(conn, args["room_id"])
+        if error:
+            return error
         conn.execute(
             """
             insert into participants(room_id, agent_id, role, display_name, status, joined_at, last_seen_at, metadata_json)
@@ -464,8 +478,9 @@ def idea_spark_message_post(args: dict, **kwargs) -> str:
         return artifact_ids
 
     def apply(conn: sqlite3.Connection) -> str:
-        if not _room(conn, args["room_id"]):
-            return err("unknown room_id", room_id=args["room_id"])
+        _, error = _open_room_or_err(conn, args["room_id"])
+        if error:
+            return error
         cur = conn.execute(
             """
             insert into messages(room_id, round_id, phase, agent_id, role, content, artifact_ids_json, created_at)
@@ -849,24 +864,33 @@ def idea_spark_artifact_create(args: dict, **kwargs) -> str:
             return err("parent link missing source_artifact_id")
 
     def apply(conn: sqlite3.Connection) -> str:
-        if not _room(conn, args["room_id"]):
+        room = _room(conn, args["room_id"])
+        if not room:
             return err("unknown room_id", room_id=args["room_id"])
+        is_terminal = room["status"] in TERMINAL_STATUSES
+        if is_terminal and args["artifact_type"] != "PriorArtEvidence":
+            existing = _artifact_in_room(conn, args["room_id"], provided_id) if provided_id else None
+            if existing is None:
+                return err("room is already closed; create a new room", room_id=args["room_id"], room_status=room["status"])
         for link in parent_links:
             if not _artifact_in_room(conn, args["room_id"], link["source_artifact_id"]):
                 return err("unknown parent artifact", artifact_id=link["source_artifact_id"])
-        artifact_id, deduplicated = _insert_artifact(
-            conn,
-            room_id=args["room_id"],
-            artifact_type=args["artifact_type"],
-            producer_agent=args["producer_agent"],
-            title=args.get("title"),
-            content=args["content"],
-            status=status,
-            metadata=metadata,
-            artifact_id=provided_id,
-            file_path=file_path,
-        )
-        if file_path:
+        try:
+            artifact_id, deduplicated = _insert_artifact(
+                conn,
+                room_id=args["room_id"],
+                artifact_type=args["artifact_type"],
+                producer_agent=args["producer_agent"],
+                title=args.get("title"),
+                content=args["content"],
+                status=status,
+                metadata=metadata,
+                artifact_id=provided_id,
+                file_path=file_path,
+            )
+        except ValueError as exc:
+            return err(str(exc), artifact_id=provided_id)
+        if file_path and not (is_terminal and deduplicated):
             now = _now()
             conn.execute(
                 """insert into participants(room_id, agent_id, role, status, joined_at, last_seen_at)
@@ -964,8 +988,9 @@ def idea_spark_artifact_link(args: dict, **kwargs) -> str:
         return err("invalid relation", relation=args["relation"])
 
     def apply(conn: sqlite3.Connection) -> str:
-        if not _room(conn, args["room_id"]):
-            return err("unknown room_id", room_id=args["room_id"])
+        _, error = _open_room_or_err(conn, args["room_id"])
+        if error:
+            return error
         if not _artifact_in_room(conn, args["room_id"], args["source_artifact_id"]):
             return err("unknown source_artifact_id", artifact_id=args["source_artifact_id"])
         if not _artifact_in_room(conn, args["room_id"], args["target_artifact_id"]):
@@ -991,11 +1016,9 @@ def idea_spark_artifact_status_update(args: dict, **kwargs) -> str:
         return err("invalid artifact status", status=args["status"])
 
     def apply(conn: sqlite3.Connection) -> str:
-        room = _room(conn, args["room_id"])
-        if not room:
-            return err("unknown room_id", room_id=args["room_id"])
-        if room["status"] in TERMINAL_STATUSES:
-            return err("room is already closed; create a new room", room_id=args["room_id"], room_status=room["status"])
+        _, error = _open_room_or_err(conn, args["room_id"])
+        if error:
+            return error
         if not _artifact_in_room(conn, args["room_id"], args["artifact_id"]):
             return err("unknown artifact_id", artifact_id=args["artifact_id"])
         conn.execute(
@@ -1174,8 +1197,9 @@ def idea_spark_need_create(args: dict, **kwargs) -> str:
     def apply(conn: sqlite3.Connection) -> str:
         need_id = _new_id("need")
         now = _now()
-        if not _room(conn, args["room_id"]):
-            return err("unknown room_id", room_id=args["room_id"])
+        _, error = _open_room_or_err(conn, args["room_id"])
+        if error:
+            return error
         conn.execute(
             """
             insert into open_needs(
@@ -1216,8 +1240,9 @@ def idea_spark_need_update(args: dict, **kwargs) -> str:
         return metadata_patch
 
     def apply(conn: sqlite3.Connection) -> str:
-        if not _room(conn, args["room_id"]):
-            return err("unknown room_id", room_id=args["room_id"])
+        _, error = _open_room_or_err(conn, args["room_id"])
+        if error:
+            return error
         row = conn.execute(
             "select * from open_needs where room_id = ? and need_id = ?",
             (args["room_id"], args["need_id"]),

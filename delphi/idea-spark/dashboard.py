@@ -13,11 +13,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 try:
     from .store import IdeaSparkStore, default_db_path, delivery_file_path, with_retry
-    from .tools import _latest_gate, _open_need_summary, _room_cursors
+    from .tools import _latest_gate, _open_need_summary, _room_counts, _room_cursors
     from .workflow import OPEN_DISCUSSION, workflow_summary
 except ImportError:
     from store import IdeaSparkStore, default_db_path, delivery_file_path, with_retry
-    from tools import _latest_gate, _open_need_summary, _room_cursors
+    from tools import _latest_gate, _open_need_summary, _room_counts, _room_cursors
     from workflow import OPEN_DISCUSSION, workflow_summary
 
 
@@ -228,18 +228,7 @@ class DashboardReader:
 
     @staticmethod
     def _counts(conn: sqlite3.Connection, room_id: str) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for table in ("participants", "messages", "artifacts", "gates"):
-            counts[table] = conn.execute(f"select count(*) as n from {table} where room_id = ?", (room_id,)).fetchone()["n"]
-        counts["open_needs"] = conn.execute(
-            "select count(*) as n from open_needs where room_id = ? and status in ('open', 'claimed')",
-            (room_id,),
-        ).fetchone()["n"]
-        counts["total_needs"] = conn.execute(
-            "select count(*) as n from open_needs where room_id = ?",
-            (room_id,),
-        ).fetchone()["n"]
-        return counts
+        return _room_counts(conn, room_id)
 
     def _build_cursor(
         self,
@@ -2101,6 +2090,8 @@ def create_server(
                         return
                     if snapshot.get("success") or last_cursor is _UNSET:
                         last_cursor = snapshot.get("cursor")
+                    elif cursor is None and snapshot.get("error") in {"unknown room_id", "database not found"}:
+                        last_cursor = None
                     last_write = time.monotonic()
                     if once:
                         self.close_connection = True

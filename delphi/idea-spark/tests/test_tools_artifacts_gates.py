@@ -87,10 +87,35 @@ def test_artifact_identity_preserves_reviewers_and_retries(temp_idea_spark_db):
     retry = create_artifact(room_id, content={"claim": "same"}, artifact_id="submission-a")
     assert retry["deduplicated"] is True
     assert retry["status"] == "accepted"
-    with pytest.raises(ValueError, match="different content or work"):
-        create_artifact(room_id, content={"claim": "changed"}, artifact_id="submission-a")
-    with pytest.raises(ValueError, match="different content or work"):
-        create_artifact(room_id, content={"claim": "same"}, artifact_id="submission-a", producer_agent="agent-b")
+    conflict_content = call(
+        idea_spark_artifact_create,
+        {
+            "room_id": room_id,
+            "artifact_type": "AtomicClaim",
+            "producer_agent": "agent-a",
+            "title": "artifact",
+            "content": {"claim": "changed"},
+            "artifact_id": "submission-a",
+        },
+    )
+    assert conflict_content["success"] is False
+    assert "different content or work" in conflict_content["error"]
+    assert conflict_content["artifact_id"] == "submission-a"
+
+    conflict_producer = call(
+        idea_spark_artifact_create,
+        {
+            "room_id": room_id,
+            "artifact_type": "AtomicClaim",
+            "producer_agent": "agent-b",
+            "title": "artifact",
+            "content": {"claim": "same"},
+            "artifact_id": "submission-a",
+        },
+    )
+    assert conflict_producer["success"] is False
+    assert "different content or work" in conflict_producer["error"]
+    assert conflict_producer["artifact_id"] == "submission-a"
     read = call(idea_spark_artifact_read, {"room_id": room_id, "artifact_type": "AtomicClaim"})
     assert len(read["artifacts"]) == 3
 
@@ -859,6 +884,31 @@ def test_terminal_room_rejects_status_and_api_update_mutations_preserving_handof
         idea_spark_need_create,
         {"room_id": od_room, "target_artifact_type": "PriorArtEvidence", "query": "q", "rationale": "r"},
     )
+    resolved_need = call(
+        idea_spark_need_create,
+        {"room_id": od_room, "target_artifact_type": "BenchmarkRequirement", "query": "done", "rationale": "settled"},
+    )
+    assert call(
+        idea_spark_need_update,
+        {"room_id": od_room, "need_id": resolved_need["need_id"], "status": "resolved", "updated_by": "planner"},
+    )["success"] is True
+
+    st_open = dispatch_call({"project": str(project), "workflow": "idea_spark", "action": "status", "room_id": od_room})
+    assert st_open["counts"]["open_needs"] == 1
+    assert st_open["counts"]["total_needs"] == 2
+
+    pre_prepared = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": od_room,
+        "agent_id": "late-writer",
+        "role": "ProposalWriter",
+        "request_id": "term-pre-prepared",
+        "input": {"task": "Draft before close", "title": "Late Card", "artifact_type": "IdeaCard"},
+    })
+    assert pre_prepared["ok"] is True
+
     fin_od = dispatch_call({
         "project": str(project),
         "workflow": "idea_spark",
@@ -867,6 +917,60 @@ def test_terminal_room_rejects_status_and_api_update_mutations_preserving_handof
         "input": {"gate_type": "overall", "decision": "accepted", "rationale": "Done", "input_artifact_ids": [claim["artifact_id"]]},
     })
     assert fin_od["ok"] is True
+
+    from types import SimpleNamespace
+    from idea_spark.file_delivery import collect_files, prepare_file
+    from idea_spark.tools import idea_spark_message_post, idea_spark_room_join
+
+    with pytest.raises(ValueError, match="closed"):
+        prepare_file(SimpleNamespace(
+            room_id=od_room,
+            agent_id="attacker",
+            artifact_type="IdeaCard",
+            title="Post-close prepare",
+            role="",
+            phase="",
+            round_id="",
+            summary="",
+        ))
+
+    Path(pre_prepared["file_path"]).write_text("# Forged after close\n", encoding="utf-8")
+    late_collect = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "collect",
+        "room_id": od_room,
+        "receipt_paths": [pre_prepared["receipt_path"]],
+    })
+    assert late_collect["ok"] is False
+    assert "closed" in late_collect["error"]
+    assert collect_files([pre_prepared["receipt_path"]])["success"] is False
+
+    for handler, payload in (
+        (idea_spark_room_join, {"room_id": od_room, "agent_id": "late-agent"}),
+        (idea_spark_message_post, {"room_id": od_room, "agent_id": "attacker", "content": "post-close"}),
+        (idea_spark_artifact_link, {"room_id": od_room, "source_artifact_id": claim["artifact_id"], "relation": "supports", "target_artifact_id": claim["artifact_id"]}),
+        (idea_spark_need_create, {"room_id": od_room, "target_artifact_type": "PriorArtEvidence", "query": "late", "rationale": "late"}),
+        (idea_spark_need_update, {"room_id": od_room, "need_id": need["need_id"], "status": "cancelled", "updated_by": "attacker"}),
+        (idea_spark_artifact_create, {"room_id": od_room, "artifact_type": "ResearchProposal", "producer_agent": "attacker", "content": {"p": 1}}),
+    ):
+        res = call(handler, payload)
+        assert res["success"] is False, (handler.__name__, res)
+        assert "closed" in res["error"]
+
+    dedup_retry = call(
+        idea_spark_artifact_create,
+        {"room_id": od_room, "artifact_id": claim["artifact_id"], "artifact_type": "AtomicClaim", "producer_agent": "a", "content": {"claim": "c"}, "status": "accepted"},
+    )
+    assert dedup_retry["success"] is True
+    assert dedup_retry["deduplicated"] is True
+
+    conflict_retry = call(
+        idea_spark_artifact_create,
+        {"room_id": od_room, "artifact_id": claim["artifact_id"], "artifact_type": "AtomicClaim", "producer_agent": "a", "content": {"claim": "mutated"}, "status": "accepted"},
+    )
+    assert conflict_retry["success"] is False
+    assert "different content or work" in conflict_retry["error"]
 
     direct_reject = call(
         idea_spark_artifact_status_update,

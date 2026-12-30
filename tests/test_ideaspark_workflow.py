@@ -126,12 +126,15 @@ def test_open_discussion_origin_folding_r15_audit_fallback_and_hard_guard(tmp_pa
     seed_file.write_text("# Reversible Token Routing\n\nRoute tokens with zero extra parameters.\n", encoding="utf-8")
 
     calls: list[dict[str, Any]] = []
+    role_paths: dict[str, str] = {}
 
     async def mock_agent(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
         assert workspace == "inherit"
         assert isinstance(schema, dict)
         calls.append({"role": role, "model": model, "prompt": prompt})
         out_path = _extract_output_path(prompt)
+        if out_path is not None:
+            role_paths[role] = str(out_path)
 
         if role == "r1 PriorArtBreaker":
             if out_path is not None:
@@ -186,10 +189,18 @@ def test_open_discussion_origin_folding_r15_audit_fallback_and_hard_guard(tmp_pa
             assert "[shared-origin echo x3 -> weight 1]" in prompt
             assert "lone-alias-scoop-1999" in prompt
             assert prompt.index("lone-alias-scoop-1999") < prompt.index("[shared-origin echo x3 -> weight 1]")
+            assert role_paths["r1 PriorArtBreaker"] not in prompt
+            assert role_paths["ObjectionValidator"] not in prompt
+            assert role_paths["FeedbackAuditor"] not in prompt
+            assert role_paths["r1 FeasibilityBreaker"] in prompt
+            assert role_paths["r1 SkepticalAC"] in prompt
             if out_path is not None:
                 out_path.write_text("# AuthorAdvocate r2\n\nNon-bloating scope clarification.\n", encoding="utf-8")
             return {"summary": "Answered regime notes without adding modules."}
         if role.startswith("r3 "):
+            assert role_paths["r1 PriorArtBreaker"] in prompt
+            assert role_paths["ObjectionValidator"] in prompt
+            assert role_paths["FeedbackAuditor"] in prompt
             if out_path is not None:
                 out_path.write_text(f"# {role}\n\nRe-review complete, zero bloat.\n", encoding="utf-8")
             return {
@@ -1086,28 +1097,38 @@ def test_deep_stage1_withheld_objection_not_leaked_to_innovator_c2(tmp_path):
     project = tmp_path / "deep-s1-no-leak"
     opened = _open_room(project, "deep_exploration", "Do not leak withheld objections to polish pass", "req_s1_noleak")
     innovator_prompts: list[str] = []
+    reviewer_prompts: list[str] = []
+    withheld_paths: list[str] = []
     reviewer_calls = 0
 
     async def mock_agent(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
         nonlocal reviewer_calls
+        out_path = _extract_output_path(prompt)
         if role == "Innovator":
             innovator_prompts.append(prompt)
             return {"summary": "card", "body": "# Card\nConcise math-free mechanism. Hard case: fails baseline.\n"}
         if role == "Reviewer":
             reviewer_calls += 1
+            reviewer_prompts.append(prompt)
             if reviewer_calls == 2:
                 return {"recommendation": "survive", "has_blocking_objection": False, "summary": "survives", "body": "# C2 Rev\n"}
+            if out_path is not None:
+                withheld_paths.append(str(out_path))
             return {
                 "recommendation": "revise",
                 "has_blocking_objection": True,
                 "weakest_dimension": "clarity",
                 "strongest_objection": "WITHHELD_RAW_OBJECTION_SENTINEL_999",
                 "summary": "revise",
-                "body": "# C1 Rev\n",
+                "body": "# C1 Rev\nWITHHELD_RAW_OBJECTION_SENTINEL_999\n",
             }
         if role == "ObjectionValidator":
+            if out_path is not None:
+                withheld_paths.append(str(out_path))
             return {"route_rejection_supported": False, "feedback_candidates": [], "summary": "dropped", "body": "# Val\n"}
         if role == "FeedbackAuditor":
+            if out_path is not None:
+                withheld_paths.append(str(out_path))
             return {
                 "issue_review_assessment": "upheld",
                 "route_rejection_upheld": False,
@@ -1128,8 +1149,115 @@ def test_deep_stage1_withheld_objection_not_leaked_to_innovator_c2(tmp_path):
     assert res["stage"] == "stage1"
     assert res["revision_count"] == 1
     assert len(innovator_prompts) == 2
+    assert len(withheld_paths) == 3
     assert "WITHHELD_RAW_OBJECTION_SENTINEL_999" not in innovator_prompts[1]
     assert "Weakest dimension: clarity" in innovator_prompts[1]
+    for path in withheld_paths:
+        assert path not in innovator_prompts[1]
+        assert path in reviewer_prompts[1]
+
+
+def test_deep_stage2_guards_regen_audit_reset_and_mode_mismatch(tmp_path):
+    wf = _load_ideaspark_wf()
+    spawned = False
+
+    async def never_spawn(**_kw: Any) -> Any:
+        nonlocal spawned
+        spawned = True
+        return {}
+
+    proj_mismatch = tmp_path / "mode-mismatch"
+    opened_mismatch = _open_room(proj_mismatch, "deep_exploration", "Mode mismatch fail fast", "req_mm")
+    try:
+        asyncio.run(
+            wf.run_ideaspark_workflow(
+                {**opened_mismatch["workflow_args"], "mode": "breadth_exploration", "python": sys.executable},
+                agent=never_spawn,
+            )
+        )
+    except ValueError as exc:
+        assert "Mode mismatch" in str(exc)
+    else:
+        raise AssertionError("Expected ValueError on workflow mode mismatch")
+    assert spawned is False
+
+    proj_rej = tmp_path / "stage1-rejected"
+    opened_rej = _open_room(proj_rej, "deep_exploration", "Rejected stage1 cannot auto-promote to stage2", "req_rej")
+
+    async def agent_reject(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        if role == "Innovator":
+            return {"summary": "c1", "body": "# C1\nConcise idea. Hard case: fails baseline.\n"}
+        if role == "Reviewer":
+            return {"recommendation": "reject", "has_blocking_objection": True, "summary": "reject", "body": "# Rev\n"}
+        if role == "ObjectionValidator":
+            return {"route_rejection_supported": True, "feedback_candidates": [], "summary": "val", "body": "# Val\n"}
+        if role == "FeedbackAuditor":
+            return {"issue_review_assessment": "upheld", "route_rejection_upheld": True, "bundle_status": "released", "released_feedback_ids": [], "summary": "upheld", "body": "# Aud\n"}
+        raise AssertionError(role)
+
+    rej_res = asyncio.run(wf.run_ideaspark_workflow({**opened_rej["workflow_args"], "python": sys.executable, "stage": "stage1"}, agent=agent_reject))
+    assert rej_res["stage1_decision"] == "reject"
+    try:
+        asyncio.run(wf.run_ideaspark_workflow({**opened_rej["workflow_args"], "python": sys.executable, "stage": "stage2"}, agent=never_spawn))
+    except RuntimeError as exc:
+        assert "stage1_rejected" in str(exc)
+    else:
+        raise AssertionError("Expected RuntimeError promoting stage1_rejected to stage2")
+    assert spawned is False
+
+    proj_regen = tmp_path / "stage1-regen"
+    opened_regen = _open_room(proj_regen, "deep_exploration", "Regen clears stale audit_blocked_ids", "req_regen")
+
+    async def agent_audit_blocked(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        if role == "Innovator":
+            return {"summary": "c1", "body": "# C1\nConcise idea. Hard case: fails baseline.\n"}
+        if role == "Reviewer":
+            return {"recommendation": "reject", "has_blocking_objection": True, "summary": "reject", "body": "# Rev\n"}
+        if role == "ObjectionValidator":
+            return {"route_rejection_supported": False, "feedback_candidates": [], "summary": "val", "body": "# Val\n"}
+        if role == "FeedbackAuditor":
+            return {"issue_review_assessment": "disputed", "route_rejection_upheld": False, "bundle_status": "audit_blocked", "released_feedback_ids": [], "summary": "blk", "body": "# Aud\n"}
+        raise AssertionError(role)
+
+    blk_res = asyncio.run(wf.run_ideaspark_workflow({**opened_regen["workflow_args"], "python": sys.executable, "stage": "stage1"}, agent=agent_audit_blocked))
+    assert blk_res["stage1_decision"] == "audit_blocked"
+    assert len(blk_res["audit_blocked_artifact_ids"]) == 1
+    try:
+        asyncio.run(wf.run_ideaspark_workflow({**opened_regen["workflow_args"], "python": sys.executable, "stage": "stage2"}, agent=never_spawn))
+    except RuntimeError as exc:
+        assert "stage1_halted" in str(exc)
+    else:
+        raise AssertionError("Expected RuntimeError promoting stage1_halted to stage2")
+    assert spawned is False
+
+    async def agent_clean_pass(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        if role == "Innovator":
+            return {"summary": "c1-regen", "body": "# C1 Regen\nFresh clean card. Hard case: fails baseline.\n"}
+        if role == "Reviewer":
+            return {"recommendation": "survive", "has_blocking_objection": False, "summary": "survive", "body": "# Rev\n"}
+        if role == "ProposalWriter":
+            return {"summary": "p1", "body": "# Proposal P1\nFixed mechanism.\n"}
+        if role == "ProposalAuditor":
+            return {"recommended_action": "ready_for_human", "coverage_complete": True, "audit_blocked": False, "summary": "ready", "body": "# Audit\n"}
+        raise AssertionError(role)
+
+    regen_s1 = asyncio.run(wf.run_ideaspark_workflow({**opened_regen["workflow_args"], "python": sys.executable, "stage": "stage1"}, agent=agent_clean_pass))
+    assert regen_s1["audit_blocked_artifact_ids"] == []
+    locked_path = Path(regen_s1["locked_ideacard_file_path"])
+    saved_body = locked_path.read_text(encoding="utf-8")
+    locked_path.unlink()
+    try:
+        asyncio.run(wf.run_ideaspark_workflow({**opened_regen["workflow_args"], "python": sys.executable, "stage": "stage2"}, agent=never_spawn))
+    except RuntimeError as exc:
+        assert "no readable file_path" in str(exc)
+    else:
+        raise AssertionError("Expected RuntimeError when locked card file is missing")
+    assert spawned is False
+
+    locked_path.write_text(saved_body, encoding="utf-8")
+    regen_s2 = asyncio.run(wf.run_ideaspark_workflow({**opened_regen["workflow_args"], "python": sys.executable, "stage": "stage2"}, agent=agent_clean_pass))
+    assert regen_s2["status"] == "completed"
+    assert regen_s2["audit_blocked_artifact_ids"] == []
 
 
 def test_ideaspark_workflow_resolves_state_dir_arg_and_delphi_home(tmp_path, monkeypatch):

@@ -59,6 +59,16 @@ def test_room_rejects_unknown_or_conflicting_modes(temp_idea_spark_db):
     })
     assert conflict["success"] is False
 
+    for bad_status in ("gated", "completed", "stopped", "invalid", "", None, 123):
+        res = call(idea_spark_room_create, {"title": "BadStatus", "topic": "Test", "status": bad_status})
+        assert res["success"] is False, bad_status
+        assert "already exists" not in res["error"]
+
+    for bad_protocol in (None, "", "   ", 123):
+        res = call(idea_spark_room_create, {"title": "BadProtocol", "topic": "Test", "protocol": bad_protocol})
+        assert res["success"] is False, bad_protocol
+        assert "already exists" not in res["error"]
+
 
 def test_exploration_candidate_gate_cannot_close_workflow(temp_idea_spark_db):
     for mode in ("deep_exploration", "breadth_exploration"):

@@ -730,6 +730,40 @@ def test_dashboard_sse_head_no_hang_keepalive_and_disconnect_cleanup(temp_idea_s
         conn2.close()
         assert any(ln.startswith("event: snapshot") for ln in lines)
         assert seen_keepalive is True
+
+        conn3 = http.client.HTTPConnection(host, port, timeout=3)
+        conn3.request("GET", f"/api/rooms/{room_id}/events")
+        del_resp = conn3.getresponse()
+        assert del_resp.status == 200
+        initial_data = ""
+        for _ in range(10):
+            line = del_resp.fp.readline().decode("utf-8", errors="replace")
+            if line.startswith("data: "):
+                initial_data = line.removeprefix("data: ").strip()
+                break
+        assert json.loads(initial_data)["success"] is True
+
+        del_status, del_payload = request_json(f"http://{host}:{port}/api/rooms/{room_id}?confirm={room_id}", method="DELETE")
+        assert del_status == 200 and del_payload["success"] is True
+
+        error_snapshots = []
+        keepalives_after_delete = 0
+        for _ in range(25):
+            line = del_resp.fp.readline().decode("utf-8", errors="replace")
+            if not line:
+                break
+            if line.startswith("data: "):
+                payload = json.loads(line.removeprefix("data: ").strip())
+                if not payload.get("success"):
+                    error_snapshots.append(payload)
+            elif line == ": keepalive\n" and error_snapshots:
+                keepalives_after_delete += 1
+                if keepalives_after_delete >= 2:
+                    break
+        conn3.close()
+        assert len(error_snapshots) == 1
+        assert error_snapshots[0]["error"] == "unknown room_id"
+        assert keepalives_after_delete >= 2
     finally:
         server.shutdown()
         server.server_close()

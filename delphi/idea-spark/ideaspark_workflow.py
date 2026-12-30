@@ -756,13 +756,18 @@ class _IdeaSparkRunner:
             if approved_feedback
             else "## Approved Verbatim Feedback\n- No blocking allegations passed audit; address non-blocking regime/clarity notes without bloating the core mechanism."
         )
+        r2_review_files = (
+            [r["file_path"] for r in r1_records if not r["result"].get("has_blocking_objection")]
+            if audit_result is not None
+            else [r["file_path"] for r in r1_records]
+        )
         r2_rec = await self.deliver_one(
             "author-advocate-r2",
             "AuthorAdvocate",
             "Rebuttal",
             "r2 Author Rebuttal & Non-Bloating Revision Plan",
             f"Respond to validated r1 critiques for goal: {self.goal} without mechanism bloat or silent scope drift.",
-            inputs=[*seed_inputs, *[r["file_path"] for r in r1_records], *audit_files],
+            inputs=[*seed_inputs, *r2_review_files],
             phase_name="rebuttal",
             round_id="r2",
             schema=DELIVERY_TEXT_SCHEMA,
@@ -1219,13 +1224,14 @@ class _IdeaSparkRunner:
                 )
             else:
                 polish_guidance = f"Weakest dimension: {rev_res.get('weakest_dimension', 'clarity')}; objection: {rev_res.get('strongest_objection', '')}"
+            c2_inputs = [active_card_path, *gap_inputs] if audited else [active_card_path, *gap_inputs, *review_files]
             c2_rec = await self.deliver_one(
                 "innovator-c2",
                 "Innovator",
                 "IdeaCard",
                 "Stage-1 IdeaCard (C2 polished)",
                 f"Execute AT MOST 1 bounded subtractive / equivalent-swap polish pass on {active_card_id} preserving the core mechanism with zero net bloat (apply Component Removal Test and PRUNE).",
-                inputs=[active_card_path, *gap_inputs, *review_files],
+                inputs=c2_inputs,
                 phase_name="stage1_polish",
                 round_id="C2",
                 schema=DELIVERY_TEXT_SCHEMA,
@@ -1515,7 +1521,7 @@ class _IdeaSparkRunner:
                 }
 
         review_files: list[str] = []
-        audit_blocked_ids: list[str] = list(checkpoint.get("audit_blocked_artifact_ids") or [])
+        audit_blocked_ids: list[str] = list(checkpoint.get("audit_blocked_artifact_ids") or []) if stage == "stage2" else []
         revision_count = int(checkpoint.get("revision_count") or 0)
 
         if stage in {"stage1", "full"}:
@@ -1546,6 +1552,11 @@ class _IdeaSparkRunner:
                 ext_path = Path(explicit_card_path)
                 locked_card_id, locked_card_path = await self.register_external_card(ext_path, title=f"Locked IdeaCard ({ext_path.name})", phase_name="stage1_locked", round_id="C_locked")
             else:
+                ckpt_phase = str(checkpoint.get("phase") or "")
+                if ckpt_phase in {"stage1_rejected", "stage1_halted"}:
+                    raise RuntimeError(
+                        f"Cannot resume stage2 from checkpoint phase {ckpt_phase!r}; supply explicit locked_ideacard_artifact_id or locked_ideacard_path"
+                    )
                 ckpt_card_id = checkpoint.get("active_candidate_artifact_id")
                 card_row = _find_artifact(artifacts, artifact_id=str(ckpt_card_id) if ckpt_card_id else None, artifact_type="IdeaCard")
                 if card_row is None and ckpt_card_id:
@@ -1554,6 +1565,8 @@ class _IdeaSparkRunner:
                     locked_card_id, locked_card_path = str(card_row["artifact_id"]), str(card_row.get("file_path") or "") or None
         if not locked_card_id or not locked_card_path:
             raise RuntimeError("deep_exploration stage2 requires locked_ideacard_artifact_id (or locked_ideacard_path)")
+        if not Path(locked_card_path).is_file():
+            raise RuntimeError(f"IdeaCard {locked_card_id} has no readable file_path")
 
         return await self._deep_stage2(
             stage=stage,
@@ -1596,7 +1609,11 @@ async def run_ideaspark_workflow(
         if init_status.get("is_terminal"):
             return {"ok": True, "room_id": room_id, "mode": init_status.get("mode"), "status": init_status.get("status"), "already_terminal": True, "conversation_id": conversation_id, "step_index": step_index}
 
-        mode = str(args.get("mode") or init_status.get("mode") or "open_discussion")
+        requested_mode = str(args.get("mode") or "").strip()
+        room_mode = str(init_status.get("mode") or "").strip()
+        if requested_mode and room_mode and requested_mode != room_mode:
+            raise ValueError(f"Mode mismatch for room {room_id}: requested {requested_mode!r}, room has {room_mode!r}")
+        mode = requested_mode or room_mode or "open_discussion"
         room_meta = _read_room_meta(init_status.get("database_path"), room_id)
         goal = str(args.get("goal") or room_meta.get("topic") or room_meta.get("title") or "(goal unavailable)")
         runner = _IdeaSparkRunner(

@@ -9,6 +9,7 @@ import sqlite3
 from types import SimpleNamespace
 import uuid
 
+from delphi._workflow_base import atomic_write_text
 from delphi.api import check_fields, next_call, templates, text, worker_delivery, write_json
 from .file_delivery import canonicalize_source, collect_files, prepare_file, room_covered_sources, source_fingerprint
 from .schemas import ARTIFACT_TYPES
@@ -84,16 +85,6 @@ def _ro_connect() -> Iterator[sqlite3.Connection]:
         except FileNotFoundError as exc:
             raise ValueError("No Idea-Spark state; use action=open") from exc
         yield conn
-
-
-def _atomic_write_text(path: Path, body: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp.write_text(body, encoding="utf-8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 def _summarize_errors(items: list[dict], label: str) -> str:
@@ -205,8 +196,7 @@ def _status(args: dict) -> dict:
     def read_state() -> tuple[list[dict], dict[str, int], dict | None]:
         with _ro_connect() as conn:
             artifacts = _room_artifacts(args["room_id"], conn=conn)
-            counts = {name: conn.execute(f"select count(*) from {name} where room_id=?", (args["room_id"],)).fetchone()[0]
-                      for name in ("artifacts", "messages", "gates", "open_needs")}
+            counts = tools._room_counts(conn, args["room_id"])
             gate = conn.execute("select gate_id, gate_type, decision from gates where room_id=? order by rowid desc limit 1",
                                 (args["room_id"],)).fetchone()
             return artifacts, counts, dict(gate) if gate else None
@@ -249,7 +239,7 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         policy_text = _resolve_reference_links(
             (_REFERENCES / "modes" / MODE_REFERENCES[args["mode"]]).read_text(encoding="utf-8")
         ).replace("`idea_spark_gate_record`", "`ka_delphi(action=finish)`")
-        _atomic_write_text(
+        atomic_write_text(
             policy,
             policy_text
             + "\n\n# Pi tool operations\nUse ka_delphi with workflow=idea_spark. "
@@ -415,6 +405,6 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
         path = _directory(args["room_id"]) / "handoff.md"
         if not result.get("idempotent") or not path.exists():
             exported = _call(tools.idea_spark_room_export, {"room_id": args["room_id"]})
-            _atomic_write_text(path, exported["markdown"])
+            atomic_write_text(path, exported["markdown"])
         return {**result, "room_id": args["room_id"], "handoff_path": str(path), "next_call": next_call(args, "status")}
     raise ValueError("unsupported Idea-Spark action")

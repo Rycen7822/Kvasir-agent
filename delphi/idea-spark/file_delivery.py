@@ -12,10 +12,12 @@ try:
     from .schemas import ARTIFACT_TYPES
     from .store import IdeaSparkStore, canonical_json, delivery_file_path, validate_room_id
     from .tools import idea_spark_artifact_create
+    from .workflow import TERMINAL_STATUSES
 except ImportError:
     from schemas import ARTIFACT_TYPES
     from store import IdeaSparkStore, canonical_json, delivery_file_path, validate_room_id
     from tools import idea_spark_artifact_create
+    from workflow import TERMINAL_STATUSES
 
 
 def prepare_file(args, *, artifact_id: str | None = None) -> dict:
@@ -28,8 +30,11 @@ def prepare_file(args, *, artifact_id: str | None = None) -> dict:
     if args.artifact_type not in ARTIFACT_TYPES:
         raise ValueError("invalid artifact type")
     with store.connect() as conn:
-        if not conn.execute("select 1 from rooms where room_id = ?", (args.room_id,)).fetchone():
+        room = conn.execute("select status from rooms where room_id = ?", (args.room_id,)).fetchone()
+        if not room:
             raise ValueError("unknown room_id")
+        if room["status"] in TERMINAL_STATUSES:
+            raise ValueError("room is already closed; create a new room")
     artifact_id = artifact_id or "artifact_" + uuid.uuid4().hex
     try:
         validate_room_id(artifact_id)
