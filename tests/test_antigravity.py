@@ -1648,3 +1648,151 @@ def test_agy_r3_finish_sync_stop_promotion_self_confirm_symlink_pause_and_hook_t
         assert "non-os-failure" in str(exc)
     assert list(hook_dir.glob("*.tmp")) == []
     assert not target_json.exists()
+
+
+def test_agy_finish_and_begin_execution_preserve_prior_narrowed_scope(tmp_path):
+    import importlib.util
+
+    project, _ = _init_agy_cycle_caller(tmp_path)
+    spec = importlib.util.spec_from_file_location("_test_cycle_store_r4_scope", AGY_ROOT / "plugin" / "bin" / "cycle_store.py")
+    assert spec is not None and spec.loader is not None
+    cycle_store = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cycle_store)
+
+    started = cycle_store.call_research_cycle(
+        {"project": str(project), "action": "start", "goal": "Guard narrowed prior round on finish", "rounds": 4}
+    )
+    assert started["ok"] is True
+    cid = started["cycle_id"]
+    state_path = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
+
+    assert cycle_store.call_research_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})["ok"] is True
+    r1 = cycle_store.call_research_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "Subset diagnostic check only.",
+            "direction": "method-a",
+            "intent": "discriminate",
+            "scope_status": "narrowed_diagnostic",
+            "outcome": "exploratory",
+        }
+    )
+    assert r1["ok"] is True
+
+    blocked_finish = cycle_store.call_research_cycle(
+        {
+            "project": str(project),
+            "action": "finish",
+            "cycle_id": cid,
+            "summary": "Attempted promotion of narrowed round.",
+            "scope_status": "original",
+            "incumbent": {"summary": "Narrowed mirage", "metric": "slice=0.99"},
+        }
+    )
+    assert blocked_finish["ok"] is False and blocked_finish["error_type"] == "scope_narrowed_incumbent"
+    st = json.loads(state_path.read_text(encoding="utf-8"))
+    assert st["status"] == "active" and st.get("incumbent") is None and st["ledger"][0].get("incumbent") is None
+
+    assert cycle_store.call_research_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})["ok"] is True
+    blocked_bex = cycle_store.call_research_cycle(
+        {
+            "project": str(project),
+            "action": "begin_execution",
+            "cycle_id": cid,
+            "scope_status": "original",
+            "incumbent": {"summary": "Narrowed mirage via begin_execution", "metric": "slice=0.99"},
+        }
+    )
+    assert blocked_bex["ok"] is False and blocked_bex["error_type"] == "scope_narrowed_incumbent"
+    st = json.loads(state_path.read_text(encoding="utf-8"))
+    assert st["round"] == 1 and st["phase"] == "deciding" and st.get("incumbent") is None and st["ledger"][0].get("incumbent") is None
+
+    r2 = cycle_store.call_research_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "Secondary metric check only.",
+            "direction": "method-a",
+            "intent": "discriminate",
+            "scope_status": "secondary_only",
+            "outcome": "exploratory",
+        }
+    )
+    assert r2["ok"] is True
+
+    blocked_secondary = cycle_store.call_research_cycle(
+        {
+            "project": str(project),
+            "action": "finish",
+            "cycle_id": cid,
+            "summary": "Attempted promotion of secondary_only round.",
+            "scope_status": "original",
+            "incumbent": {"summary": "Secondary mirage", "metric": "aux=0.98"},
+        }
+    )
+    assert blocked_secondary["ok"] is False and blocked_secondary["error_type"] == "scope_narrowed_incumbent"
+    st = json.loads(state_path.read_text(encoding="utf-8"))
+    assert st["status"] == "active" and st.get("incumbent") is None and st["ledger"][1].get("incumbent") is None
+
+    honest_finish = cycle_store.call_research_cycle(
+        {
+            "project": str(project),
+            "action": "finish",
+            "cycle_id": cid,
+            "summary": "Recorded as diagnostic lead instead of incumbent.",
+            "scope_status": "original",
+            "diagnostic_lead": {"summary": "Secondary diagnostic", "scope": "aux-only"},
+        }
+    )
+    assert honest_finish["ok"] is True and honest_finish["status"] == "completed"
+    st = json.loads(state_path.read_text(encoding="utf-8"))
+    assert st.get("incumbent") is None and len(st["diagnosticLeads"]) == 1 and st["ledger"][1].get("incumbent") is None
+
+    orig_cid = cycle_store.call_research_cycle(
+        {"project": str(project), "action": "start", "goal": "Original scope finish check", "rounds": 2}
+    )["cycle_id"]
+    assert cycle_store.call_research_cycle({"project": str(project), "action": "prepare_round", "cycle_id": orig_cid})["ok"] is True
+    assert (
+        cycle_store.call_research_cycle(
+            {
+                "project": str(project),
+                "action": "record_round",
+                "cycle_id": orig_cid,
+                "summary": "Full original benchmark.",
+                "direction": "method-b",
+                "scope_status": "original",
+                "outcome": "exploratory",
+            }
+        )["ok"]
+        is True
+    )
+    blocked_narrow_flag = cycle_store.call_research_cycle(
+        {
+            "project": str(project),
+            "action": "finish",
+            "cycle_id": orig_cid,
+            "summary": "Marked narrowed on finish.",
+            "scope_status": "narrowed_diagnostic",
+            "incumbent": {"summary": "Should block"},
+        }
+    )
+    assert blocked_narrow_flag["ok"] is False and blocked_narrow_flag["error_type"] == "scope_narrowed_incumbent"
+
+    ok_orig_finish = cycle_store.call_research_cycle(
+        {
+            "project": str(project),
+            "action": "finish",
+            "cycle_id": orig_cid,
+            "summary": "Promoted original benchmark result.",
+            "scope_status": "original",
+            "incumbent": {"summary": "Original benchmark win", "metric": "score=0.91"},
+        }
+    )
+    assert ok_orig_finish["ok"] is True and ok_orig_finish["incumbent"]["summary"] == "Original benchmark win"
+    orig_st = json.loads(
+        (project / "Kvasir-agent" / "research" / "cycles" / orig_cid / "state.json").read_text(encoding="utf-8")
+    )
+    assert orig_st["ledger"][0]["incumbent"] is True

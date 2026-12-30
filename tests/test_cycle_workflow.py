@@ -1309,3 +1309,70 @@ def test_cycle_workflow_clean_reset_failure_does_not_burn_round_and_pause_persis
         (project_err / "Kvasir-agent" / "research" / "cycles" / cid_err / "state.json").read_text(encoding="utf-8")
     )
     assert "actor-quota-sentinel" in err_state.get("error", "")
+
+
+def test_cycle_workflow_finish_scope_original_demotes_narrowed_prior_round_incumbent(tmp_path):
+    cycle_wf = _load_module(CYCLE_WORKFLOW_PY, "_test_cycle_workflow_r4_scope_mod")
+    project = tmp_path / "wf-finish-narrowed-scope"
+    _init_project(project)
+    started = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project), "action": "start", "goal": "Block narrowed promotion on workflow finish", "rounds": 3},
+    )
+    cid = started["cycle_id"]
+    state_path = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
+
+    def narrowed_finish_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nRun diagnostic subset probe.\n"}
+            if role == "R1 Actor":
+                return {
+                    "action": "execute",
+                    "direction": "m1",
+                    "intent": "discriminate",
+                    "decision": "continue",
+                    "scope_status": "narrowed_diagnostic",
+                    "work_order": "Run narrowed subset probe.",
+                }
+            if role == "R1 Executor":
+                return {"summary": "Narrowed subset probe completed.", "outcome": "exploratory", "metric": "slice=0.99"}
+            if role == "R2 Critic":
+                return {"assessment_markdown": "## Assessment\nWrap up.\n"}
+            if role == "R2 Actor":
+                return {
+                    "action": "finish",
+                    "direction": "m1",
+                    "scope_status": "original",
+                    "incumbent": {"summary": "Narrowed subset win", "metric": "slice=0.99"},
+                    "summary": "Attempted finish promotion of narrowed round.",
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _run()
+
+    res = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**started["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=narrowed_finish_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-finish-narrowed-scope",
+            step_index=1,
+        )
+    )
+    assert res["ok"] is True and res["status"] == "completed"
+
+    final_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert final_state.get("incumbent") is None
+    assert final_state["ledger"][0]["scopeStatus"] == "narrowed_diagnostic"
+    assert final_state["ledger"][0].get("incumbent") is None
+    assert len(final_state["diagnosticLeads"]) == 1
+    assert final_state["diagnosticLeads"][0]["summary"] == "Narrowed subset win"
+
+    report = Path(res["report_path"]).read_text(encoding="utf-8")
+    assert "[guardrail:scope_narrowed_incumbent]" in report
+    assert "## Diagnostic Leads (Non-Incumbent)" in report
+    assert "## Final Incumbent" not in report

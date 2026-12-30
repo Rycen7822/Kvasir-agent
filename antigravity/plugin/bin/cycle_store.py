@@ -1304,7 +1304,8 @@ def _apply_prior_round_updates(
     defer_ledger_save: bool = False,
 ) -> tuple[bool, dict[str, Any] | None]:
     prev_entry = next((e for e in _ledger_entries(state) if e.get("round") == target_round), None) if target_round > 0 else None
-    effective_scope = scope_status or (prev_entry.get("scopeStatus") if prev_entry else None)
+    prev_scope = prev_entry.get("scopeStatus") if prev_entry else None
+    effective_scope = scope_status if scope_status in {"narrowed_diagnostic", "secondary_only"} else (prev_scope or scope_status)
     _validate_direction_gate(
         state,
         round_num=target_round,
