@@ -15,6 +15,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import stat
+import subprocess
 import sys
 from typing import Any
 import uuid
@@ -59,14 +62,110 @@ def load_sibling_module(origin_file: str | Path, module_key: str, filename: str)
     return load_module_from_path(Path(origin_file).resolve().parent / filename, module_key)
 
 
-def atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+def atomic_write_text(path: str | Path, content: str) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     try:
         tmp.write_text(content, encoding="utf-8")
-        tmp.replace(path)
+        tmp.replace(target)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def atomic_write_json(path: str | Path, payload: Any, *, indent: int | None = 2) -> None:
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=indent) + "\n")
+
+
+def force_rmtree(path: Path) -> None:
+    """Make read-only entries owner-writable and remove tree/file safely if it exists."""
+    target = Path(path)
+    if not target.exists() and not target.is_symlink():
+        return
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+        return
+    if not target.is_dir():
+        try:
+            os.chmod(target, stat.S_IMODE(target.stat().st_mode) | 0o200)
+        except OSError:
+            pass
+        target.unlink(missing_ok=True)
+        return
+
+    def _make_writable(p: Path, is_dir: bool) -> None:
+        try:
+            if p.is_symlink():
+                return
+            mode = stat.S_IMODE(p.lstat().st_mode)
+            needed = 0o700 if is_dir else 0o200
+            if (mode & needed) != needed:
+                os.chmod(p, mode | needed)
+        except OSError:
+            pass
+
+    _make_writable(target, True)
+    for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        _make_writable(dp, True)
+        for dname in dirnames:
+            _make_writable(dp / dname, True)
+        for fname in filenames:
+            _make_writable(dp / fname, False)
+
+    def _retry(func: Any, fpath: str, _exc: Any) -> None:
+        p = Path(fpath)
+        _make_writable(p.parent, True)
+        _make_writable(p, p.is_dir() and not p.is_symlink())
+        try:
+            func(fpath)
+        except FileNotFoundError:
+            pass
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(target, onexc=_retry)
+        else:
+            shutil.rmtree(target, onerror=_retry)
+    except FileNotFoundError:
+        pass
+
+
+def reap_process_group(proc: subprocess.Popen[bytes], *, grace_seconds: float = 2.0) -> tuple[bytes, bytes]:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        out, err = proc.communicate(timeout=grace_seconds)
+        return out or b"", err or b""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            out, err = proc.communicate(timeout=grace_seconds)
+            return out or b"", err or b""
+        except subprocess.TimeoutExpired as exc:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            return (
+                exc.output if isinstance(exc.output, bytes) else b"",
+                exc.stderr if isinstance(exc.stderr, bytes) else b"",
+            )
 
 
 def has_nonempty_file(path: str | Path | None) -> bool:

@@ -1,11 +1,11 @@
 """Prepare Frontier's whole-answer verification, local arbitration, and Stage-2 report checking."""
 from __future__ import annotations
 try:
-    from .claims import _is_verifier_report, partition_report_origins, sha256_text
+    from .claims import _report_verifier_mode, partition_report_origins, sha256_text
     from .planner import require_active_run
     from .delegation import prepare_delegations, report_content
 except ImportError:
-    from claims import _is_verifier_report, partition_report_origins, sha256_text
+    from claims import _report_verifier_mode, partition_report_origins, sha256_text
     from planner import require_active_run
     from delegation import prepare_delegations, report_content
 
@@ -80,8 +80,8 @@ def verify_run(store, run_id: str, args: dict, *, allocation_ids: list[str] | No
         if not first_report or first_report["run_id"] != run_id:
             raise ValueError("first_report_id must belong to this run")
         first_task = store.get_task(first_report["task_id"]) if first_report.get("task_id") else None
-        if not _is_verifier_report(first_report, {first_task["task_id"]: first_task} if first_task else None):
-            raise ValueError("first_report_id must reference a Stage-1 verifier report")
+        if _report_verifier_mode(first_report, {first_task["task_id"]: first_task} if first_task else None) != "final":
+            raise ValueError("first_report_id must reference a final Stage-1 verifier report")
         name = "report_checker"
         draft_sha = sha256_text(draft)
         first_body = report_content(first_report)
@@ -101,6 +101,12 @@ def verify_run(store, run_id: str, args: dict, *, allocation_ids: list[str] | No
         )
     else:
         raise ValueError("verification mode must be final, local, or check_report")
-    return prepare_delegations(store, run_id, {"tasks": [{"agent": name, "prompt": prompt,
-        "system_prompt": "", "task_ids": args.get("task_ids", []),
-        "frozen_inputs": frozen_inputs, "verifier_mode": mode}]}, allocation_ids=allocation_ids)
+    return prepare_delegations(
+        store,
+        run_id,
+        {"tasks": [{"agent": name, "prompt": prompt,
+                    "system_prompt": "", "task_ids": args.get("task_ids", []),
+                    "frozen_inputs": frozen_inputs, "verifier_mode": mode}]},
+        allocation_ids=allocation_ids,
+        expand_attachments=False,
+    )

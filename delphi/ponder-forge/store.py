@@ -49,6 +49,7 @@ class PonderForgeStore:
         self.state_dir = default_state_dir(self.home)
         self.runs_dir = default_runs_dir(self.home)
         self.db_path = default_db_path(self.home)
+        self._pending_jsonl: dict[int, list[tuple[str, JsonDict]]] = {}
 
     def initialize(self) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -64,6 +65,10 @@ class PonderForgeStore:
             self.initialize()
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn_key = id(conn)
+        pending: list[tuple[str, JsonDict]] = []
+        self._pending_jsonl[conn_key] = pending
+        committed = False
         try:
             conn.execute("PRAGMA busy_timeout = 30000")
             if raw:
@@ -72,11 +77,19 @@ class PonderForgeStore:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
+            committed = True
         except BaseException:
             conn.rollback()
             raise
         finally:
+            self._pending_jsonl.pop(conn_key, None)
             conn.close()
+        if committed and pending:
+            for run_id, record in pending:
+                try:
+                    self._append_jsonl(run_id, record)
+                except OSError:
+                    pass
 
     def run_dir(self, run_id: str) -> Path:
         return self.runs_dir / validate_safe_id(run_id, "run_id")
@@ -101,6 +114,11 @@ class PonderForgeStore:
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json_dumps(payload) + "\n")
 
+    def queue_event_jsonl(self, conn: sqlite3.Connection, run_id: str, record: JsonDict) -> None:
+        buf = self._pending_jsonl.get(id(conn))
+        if buf is not None:
+            buf.append((run_id, record))
+
     def append_event(
         self,
         run_id: str | None,
@@ -122,18 +140,16 @@ class PonderForgeStore:
             "payload_json": json_dumps(payload),
             "created_at": now_iso(),
         }
-        self._insert("events", event, conn=conn)
-        if run_id and conn is None:
-            self._append_jsonl(run_id, {**event, "payload": payload})
+        if conn is not None:
+            self._insert("events", event, conn=conn)
+            if run_id:
+                self.queue_event_jsonl(conn, run_id, {**event, "payload": payload})
+            return event
+        with self.connect(immediate=True) as owned:
+            self._insert("events", event, conn=owned)
+            if run_id:
+                self.queue_event_jsonl(owned, run_id, {**event, "payload": payload})
         return event
-
-    def append_event_jsonl(self, event: JsonDict) -> None:
-        run_id = event.get("run_id")
-        if run_id:
-            try:
-                self._append_jsonl(run_id, {**event, "payload": json.loads(event["payload_json"])})
-            except OSError:
-                pass
 
     def create_run(
         self,
@@ -161,8 +177,7 @@ class PonderForgeStore:
         }
         with self.connect(immediate=True) as conn:
             self._insert("runs", row, conn=conn)
-            event = self.append_event(row["run_id"], "run_created", {"goal": goal, "profile": profile}, conn=conn)
-        self.append_event_jsonl(event)
+            self.append_event(row["run_id"], "run_created", {"goal": goal, "profile": profile}, conn=conn)
         return row
 
     def get_run(self, run_id: str, *, conn: sqlite3.Connection | None = None) -> JsonDict | None:
@@ -215,8 +230,7 @@ class PonderForgeStore:
             return row
         with self.connect(immediate=True) as owned:
             self._insert("agent_tasks", row, conn=owned)
-            event = self.append_event(run_id, "task_created", {"role": role, "goal": goal}, task_id=row["task_id"], conn=owned)
-        self.append_event_jsonl(event)
+            self.append_event(run_id, "task_created", {"role": role, "goal": goal}, task_id=row["task_id"], conn=owned)
         return row
 
     def create_workflow_node(
@@ -433,8 +447,13 @@ class PonderForgeStore:
             "created_at": now_iso(),
             "raw_json": json_dumps(raw),
         }
-        self._insert("verification_verdicts", row, conn=conn)
-        self.append_event(run_id, "verdict_created", {"target_id": target_id, "verdict": verdict}, task_id=reviewer_task_id, conn=conn)
+        if conn is not None:
+            self._insert("verification_verdicts", row, conn=conn)
+            self.append_event(run_id, "verdict_created", {"target_id": target_id, "verdict": verdict}, task_id=reviewer_task_id, conn=conn)
+            return row
+        with self.connect(immediate=True) as owned:
+            self._insert("verification_verdicts", row, conn=owned)
+            self.append_event(run_id, "verdict_created", {"target_id": target_id, "verdict": verdict}, task_id=reviewer_task_id, conn=owned)
         return row
 
     def update_final_report(

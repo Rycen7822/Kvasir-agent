@@ -10,6 +10,7 @@ import re
 import sqlite3
 import uuid
 
+from delphi._workflow_base import atomic_write_text
 from delphi.api import check_fields, text, write_json
 
 OPERATIONS = {"batch_prepare", "followup", "record_delivery", "message", "record_message", "recover_delivery"}
@@ -526,13 +527,7 @@ def execute(args: dict, payload: dict, invoke) -> dict:
             if destination.exists() and not destination.is_file():
                 raise ValueError("Delivery destination must be a regular file")
             if not _has_nonempty_regular_file(destination):
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                temporary = destination.parent / (".reply_" + uuid.uuid4().hex + ".tmp")
-                try:
-                    temporary.write_text(body, encoding="utf-8")
-                    temporary.replace(destination)
-                finally:
-                    temporary.unlink(missing_ok=True)
+                atomic_write_text(destination, body)
             result = invoke(call_args(args, "collect", receipt_paths=[item["receipt_path"]], request_id="req_" + allocation["id"]))
         if result.get("success", result.get("ok", True)):
             journal.complete(args["request_id"], result)

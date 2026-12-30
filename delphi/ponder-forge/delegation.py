@@ -65,7 +65,14 @@ def _format_held_sources_manifest(held: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allocation_ids: list[str] | None = None) -> dict:
+def prepare_delegations(
+    store,
+    run_id: str,
+    payload: dict | None = None,
+    *,
+    allocation_ids: list[str] | None = None,
+    expand_attachments: bool = True,
+) -> dict:
     with store.connect(immediate=payload is not None) as conn:
         run = require_active_run(store, run_id, conn=conn)
         limit = json.loads(run.get("budget_json") or "{}").get("delegate_batch_size", 20)
@@ -96,7 +103,10 @@ def prepare_delegations(store, run_id: str, payload: dict | None = None, *, allo
                 ids = item.get("task_ids", [])
                 if not isinstance(ids, list) or any(not isinstance(x, str) or x not in board for x in ids):
                     raise ValueError("assignment task_ids must belong to this run's board")
-                prompt, frozen_attachments = _attach_reports(store, run_id, prompt, conn=conn)
+                if expand_attachments:
+                    prompt, frozen_attachments = _attach_reports(store, run_id, prompt, conn=conn)
+                else:
+                    frozen_attachments = []
                 frozen_inputs = item.get("frozen_inputs")
                 if frozen_inputs is not None and not isinstance(frozen_inputs, dict):
                     raise ValueError("frozen_inputs must be a JSON object")

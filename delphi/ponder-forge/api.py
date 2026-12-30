@@ -226,16 +226,22 @@ def _status(args: dict) -> dict:
 def _verify_claim_map(project: str, claim_map_path: str | None) -> dict:
     project_root = Path(project).resolve()
     if not (project_root / "Kvasir-agent" / "research.yaml").is_file():
-        return {"checked": False, "reason": "kvasir_not_initialized"}
+        return {"checked": False, "ok": False, "issues": [], "reason": "kvasir_not_initialized"}
     if not claim_map_path:
-        return {"checked": False, "reason": "claim_map_missing"}
+        return {"checked": False, "ok": False, "issues": [], "reason": "claim_map_missing"}
     resolved_map = Path(claim_map_path).resolve()
     try:
         resolved_map.relative_to(project_root)
     except ValueError:
-        return {"checked": False, "reason": "claim_map_outside_project"}
+        return {"checked": False, "ok": False, "issues": [], "reason": "claim_map_outside_project"}
     from kvasir_agent.services.evidence import EvidenceService
-    return EvidenceService(str(project_root)).verify_claim_map_file(str(resolved_map))
+    from kvasir_agent.services.redaction import redact_text
+    from kvasir_agent.services.research_state import EvidenceError
+
+    try:
+        return EvidenceService(str(project_root)).verify_claim_map_file(str(resolved_map))
+    except (EvidenceError, OSError, ValueError) as exc:
+        return {"checked": False, "ok": False, "issues": [redact_text(str(exc))[:200]]}
 
 
 def _collect(args: dict, payload: dict) -> dict:

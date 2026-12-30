@@ -1,8 +1,9 @@
 """Save the coordinator's complete answer, claim map, and honest partial outcomes."""
 from __future__ import annotations
+import importlib.util
 import json
 from pathlib import Path
-import uuid
+import sys
 try:
     from .claims import build_claim_map, evaluate_claim_trust, sha256_text
     from .gates import evaluate_gate
@@ -12,15 +13,20 @@ except ImportError:
     from gates import evaluate_gate
     from planner import require_active_run, task_board
 
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp.write_text(content, encoding="utf-8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+try:
+    from delphi._workflow_base import atomic_write_text
+except ImportError:
+    _wf_mod = sys.modules.get("_delphi_workflow_base")
+    if _wf_mod is None:
+        _wf_spec = importlib.util.spec_from_file_location(
+            "_delphi_workflow_base", Path(__file__).resolve().parents[1] / "_workflow_base.py"
+        )
+        if _wf_spec is None or _wf_spec.loader is None:
+            raise RuntimeError("Unable to load delphi/_workflow_base.py")
+        _wf_mod = importlib.util.module_from_spec(_wf_spec)
+        sys.modules["_delphi_workflow_base"] = _wf_mod
+        _wf_spec.loader.exec_module(_wf_mod)
+    atomic_write_text = _wf_mod.atomic_write_text
 
 
 def _format_partial_draft(draft: str, reason: str, pending_tasks: list[dict]) -> str:
@@ -136,7 +142,7 @@ def render_final_report(
         if trust["claims"]:
             artifacts["claims.json"] = json.dumps(trust["claims"], ensure_ascii=False, indent=2)
         store.update_final_report(run_id, draft, status="partial" if partial else "completed", conn=conn)
-        event = store.append_event(
+        store.append_event(
             run_id,
             "run_finalized",
             {
@@ -148,8 +154,7 @@ def render_final_report(
             conn=conn,
         )
         for name, content in artifacts.items():
-            _atomic_write_text(directory / name, content)
-    store.append_event_jsonl(event)
+            atomic_write_text(directory / name, content)
     return {"run_id": run_id, "status": "partial" if partial else "final", "final_report_md": draft,
             "claim_map_path": str(directory / "claim-map.json"),
             "artifact_paths": {name: str(directory / name) for name in artifacts}}

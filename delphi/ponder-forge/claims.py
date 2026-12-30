@@ -452,14 +452,26 @@ def _task_verifier_mode(task: dict[str, Any] | None) -> str | None:
     return None
 
 
-def _is_verifier_report(report: dict[str, Any], tasks_by_id: dict[str, dict[str, Any]] | None = None) -> bool:
+def _report_verifier_mode(report: dict[str, Any], tasks_by_id: dict[str, dict[str, Any]] | None = None) -> str | None:
     raw = json.loads(report.get("raw_json") or "{}")
-    if raw.get("verifier_mode") in _VERIFIER_MODES:
-        return True
+    mode = raw.get("verifier_mode")
+    if mode in _VERIFIER_MODES:
+        return mode
     task_id = report.get("task_id")
     if tasks_by_id is not None and task_id in tasks_by_id:
-        return _task_verifier_mode(tasks_by_id[task_id]) is not None
-    return _is_verifier_role(report.get("role"))
+        return _task_verifier_mode(tasks_by_id[task_id])
+    lower = (report.get("role") or "").lower()
+    if "report_checker" in lower:
+        return "check_report"
+    if "local_verifier" in lower:
+        return "local"
+    if "final_verifier" in lower:
+        return "final"
+    return None
+
+
+def _is_verifier_report(report: dict[str, Any], tasks_by_id: dict[str, dict[str, Any]] | None = None) -> bool:
+    return _report_verifier_mode(report, tasks_by_id) is not None
 
 
 def _is_substantive_research_report(
@@ -744,6 +756,8 @@ def retire_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]
         by_id = {c["claim_id"]: c for c in prior_trust["claims"]}
         if superseded_by is not None:
             rep_claim = by_id[superseded_by]
+            if not rep_claim.get("active", True) or rep_claim.get("retired"):
+                raise ValueError(f"superseded_by claim '{superseded_by}' is retired or inactive and cannot supersede")
             if rep_claim["current_trust"] in {"revoked", "suspended", "stale_dependency"}:
                 raise ValueError(f"superseded_by claim '{superseded_by}' is {rep_claim['current_trust']} and cannot supersede")
             if _depends_on_any(claims, superseded_by, set(claim_ids)):
@@ -784,12 +798,12 @@ def retire_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]
                 raw={"claim_id": cid, "superseded_by": superseded_by},
                 conn=conn,
             )
+            store.queue_event_jsonl(
+                conn,
+                run_id,
+                {"event_type": "claim_retired", "run_id": run_id, "claim_id": cid, "superseded_by": superseded_by, "reason": reason},
+            )
         trust = evaluate_claim_trust(store, run_id, conn=conn)
-    for cid in to_insert:
-        try:
-            store._append_jsonl(run_id, {"event_type": "claim_retired", "run_id": run_id, "claim_id": cid, "superseded_by": superseded_by, "reason": reason})
-        except OSError:
-            pass
     return {
         "run_id": run_id,
         "op": "retire_claims",
@@ -932,6 +946,13 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
                     or existing_verdict["verdict"] != verdict
                     or existing_raw.get("repair_kind") != repair_kind
                     or existing_verdict["rationale"] != rationale
+                    or (
+                        verifier_mode == "check_report"
+                        and (
+                            existing_raw.get("confirmation_of") != payload.get("confirmation_of")
+                            or existing_raw.get("confirmation_status") != payload.get("confirmation_status")
+                        )
+                    )
                 ):
                     raise ValueError("verdict_id already belongs to a different verdict")
                 trust = evaluate_claim_trust(store, run_id, conn=conn)
@@ -948,8 +969,15 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
             task = store.get_task(verifier_task_id, conn=conn)
             if not task or task["run_id"] != run_id:
                 raise ValueError("verifier_task_id does not belong to this run")
-            if _task_verifier_mode(task) is None:
+            task_mode = _task_verifier_mode(task)
+            if task_mode is None:
                 raise ValueError("verifier_task_id must refer to a verifier assignment")
+            if verifier_mode == "check_report" and isinstance(payload.get("confirmation_of"), str):
+                prior_for_task = next((row for row in verdicts if row["verdict_id"] == payload["confirmation_of"]), None)
+                if prior_for_task is not None and prior_for_task.get("reviewer_task_id") == verifier_task_id:
+                    raise ValueError("Stage-2 check_report must use a distinct independent verifier_task_id")
+            if task_mode != verifier_mode:
+                raise ValueError(f"verifier_task_id mode '{task_mode}' does not match verifier_mode '{verifier_mode}'")
             reviewer_role = task["role"]
             task_raw = json.loads(task.get("raw_json") or "{}")
             frozen_hash = (task_raw.get("frozen_inputs") or {}).get("draft_sha256")
@@ -1026,6 +1054,19 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
                 raise ValueError("confirmation_of must reference a Stage-1 final verdict in this run")
             if verifier_task_id and prior.get("reviewer_task_id") and verifier_task_id == prior["reviewer_task_id"]:
                 raise ValueError("Stage-2 check_report must use a distinct independent verifier_task_id")
+            existing_check = next(
+                (
+                    row for row in verdicts
+                    if row.get("verifier_mode") == "check_report"
+                    and json.loads(row.get("raw_json") or "{}").get("confirmation_of") == confirmation_of
+                ),
+                None,
+            )
+            if existing_check is not None:
+                raise ValueError(
+                    f"Stage-1 verdict '{confirmation_of}' already has a check_report verdict "
+                    f"('{existing_check['verdict_id']}'); run a new Stage-1 verification instead of overwriting"
+                )
             if confirmation_status not in {"confirmed", "needs_correction"}:
                 raise ValueError("check_report requires confirmation_status=confirmed or needs_correction")
             prior_raw = json.loads(prior.get("raw_json") or "{}")
@@ -1135,14 +1176,14 @@ def evaluate_claim_trust(store, run_id: str, *, conn=None) -> dict[str, Any]:
                 "created_at": row["created_at"],
             })
         elif mode == "check_report" and raw.get("confirmation_of"):
-            confirmations[raw["confirmation_of"]] = {
+            confirmations.setdefault(raw["confirmation_of"], {
                 "verdict_id": row["verdict_id"],
                 "verdict": row["verdict"],
                 "confirmation_status": raw.get("confirmation_status"),
                 "repair_kind": raw.get("repair_kind"),
                 "draft_sha256": raw.get("draft_sha256"),
                 "report_count_at_verdict": raw.get("report_count_at_verdict"),
-            }
+            })
 
     open_challenges = [c for cid, c in challenges.items() if cid not in resolutions]
     revoked_claim_ids: set[str] = set()
@@ -1278,6 +1319,7 @@ def evaluate_claim_trust(store, run_id: str, *, conn=None) -> dict[str, Any]:
             sup_by = retirements[cid].get("superseded_by")
             if not sup_by or (
                 sup_by in derived
+                and sup_by not in effective_retired
                 and derived[sup_by]["current_trust"] not in {"revoked", "suspended", "stale_dependency"}
                 and _supersession_quarantine_error(derived[cid]["evidence_kind"], derived[sup_by]["evidence_kind"]) is None
             ):
@@ -1288,7 +1330,7 @@ def evaluate_claim_trust(store, run_id: str, *, conn=None) -> dict[str, Any]:
 
     superseded_by_map: dict[str, list[str]] = {}
     for new_cid, new_entry in derived.items():
-        if new_entry["current_trust"] in {"revoked", "suspended", "stale_dependency"}:
+        if new_cid in effective_retired or new_entry["current_trust"] in {"revoked", "suspended", "stale_dependency"}:
             continue
         for old_cid in new_entry.get("supersedes") or []:
             if old_cid in derived and _supersession_quarantine_error(derived[old_cid]["evidence_kind"], new_entry["evidence_kind"]) is None:
@@ -1406,6 +1448,8 @@ def validate_embedded_receipts(
         if project is not None
         else (store.home.resolve() if getattr(store, "home", None) is not None else store.state_dir.resolve())
     )
+    kvasir_initialized = project is not None and (confinement_root / "Kvasir-agent" / "research.yaml").is_file()
+    evidence_service = None
     validated: list[dict[str, Any]] = []
     for index, item in enumerate(receipts):
         if not isinstance(item, dict):
@@ -1432,7 +1476,25 @@ def validate_embedded_receipts(
                 raise ValueError(f"embedded_receipts[{index}] lacks completed managed_run execution evidence")
             if not (item.get("stdout_sha256") or item.get("artifact_sha256") or item.get("metric") is not None):
                 raise ValueError(f"embedded_receipts[{index}] bare status without metric or hash receipt is rejected")
-            validated.append({**item, "run_id": rid.strip(), "evidence_status": ev_status.strip(), "verified": True})
+            rid_clean = rid.strip()
+            if kvasir_initialized:
+                from kvasir_agent.services.evidence import EvidenceService
+                from kvasir_agent.services.research_state import EvidenceError
+
+                if evidence_service is None:
+                    evidence_service = EvidenceService(str(confinement_root))
+                try:
+                    run_record = evidence_service.state.read_run(rid_clean)
+                    run_issues = evidence_service._verify_run_receipt(run_record)
+                except (EvidenceError, OSError, ValueError) as exc:
+                    raise ValueError(
+                        f"embedded_receipts[{index}] managed_run '{rid_clean}' failed Kvasir verification: {exc}"
+                    ) from exc
+                if run_issues:
+                    raise ValueError(
+                        f"embedded_receipts[{index}] managed_run '{rid_clean}' failed Kvasir verification: {', '.join(run_issues)}"
+                    )
+            validated.append({**item, "run_id": rid_clean, "evidence_status": ev_status.strip(), "verified": True})
         elif kind == "file_hash":
             path_str, expected_sha = item.get("path"), item.get("sha256")
             if not isinstance(path_str, str) or not isinstance(expected_sha, str) or not _HEX_64_RE.fullmatch(expected_sha):

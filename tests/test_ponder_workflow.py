@@ -4,11 +4,14 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any
 import uuid
 
@@ -593,7 +596,9 @@ def test_ponder_workflow_honest_inconclusive_high_effort_skips_stage2_and_planne
     assert result["status"] == "completed"
     assert result["effort"] == "high"
     assert result["enable_stage2_check_report"] is False
-    assert result["claim_map_verification"] == {"checked": False, "reason": "kvasir_not_initialized"}
+    assert result["claim_map_verification"] == {
+        "checked": False, "ok": False, "issues": [], "reason": "kvasir_not_initialized",
+    }
     assert "Wave 0 Planner" not in seen_roles
     assert not any("Report Checker" in r for r in seen_roles)
 
@@ -1387,3 +1392,128 @@ def test_r2_wf_stdout_model_tiers_local_verifier_case_and_collect_cancel(tmp_pat
     sym_tasks = [a for a in final_st["assignments"] if a["role"] == "w_symlink"]
     assert sym_tasks and sym_tasks[0]["status"] == "cancelled"
     assert final_st["claims_summary"]["claim_counts"].get("revoked") == 1
+
+
+def test_r3_workflow_base_helpers_cli_runtime_errors_safepath_and_quarantine(tmp_path, monkeypatch):
+    mod = _load_ponder_workflow()
+    wf_base = mod._base
+
+    # 1. Pure-stdlib helpers in delphi/_workflow_base.py: atomic_write_json, force_rmtree, reap_process_group.
+    jpath = tmp_path / "nested" / "payload.json"
+    wf_base.atomic_write_json(jpath, {"ok": True, "n": 3})
+    assert json.loads(jpath.read_text(encoding="utf-8")) == {"ok": True, "n": 3}
+
+    ro_dir = tmp_path / "ro_tree"
+    ro_sub = ro_dir / "inner"
+    ro_sub.mkdir(parents=True)
+    ro_file = ro_sub / "locked.txt"
+    ro_file.write_text("locked", encoding="utf-8")
+    outside_target = tmp_path / "outside.txt"
+    outside_target.write_text("keep me", encoding="utf-8")
+    (ro_dir / "ext_link").symlink_to(outside_target)
+    ro_file.chmod(0o444)
+    ro_sub.chmod(0o555)
+    wf_base.force_rmtree(ro_dir)
+    assert not ro_dir.exists()
+    assert outside_target.read_text(encoding="utf-8") == "keep me"
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); sys.stdout.write('partial-out'); sys.stdout.flush(); time.sleep(30)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    time.sleep(0.2)
+    out_b, _err_b = wf_base.reap_process_group(proc, grace_seconds=0.2)
+    assert proc.poll() is not None
+    assert b"partial-out" in out_b
+
+    # 2. delphi/api.py & delphi/cli.py catch RuntimeError and SubprocessError cleanly, and direct execution resists cwd hijack.
+    decoy_proj = tmp_path / "hijack_proj"
+    (decoy_proj / "delphi").mkdir(parents=True)
+    (decoy_proj / "delphi" / "api.py").write_text("print('{\"ok\": true, \"hijacked\": true}')\n", encoding="utf-8")
+    (decoy_proj / "delphi" / "coordination.py").write_text("raise AssertionError('hijacked coordination')\n", encoding="utf-8")
+    safe_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    safe_env["PYTHONSAFEPATH"] = "1"
+    safe_env["DELPHI_HOME"] = str(decoy_proj / ".kvasir" / "delphi")
+    direct = subprocess.run(
+        [sys.executable, str(ROOT / "delphi" / "api.py")],
+        input=json.dumps({
+            "project": str(decoy_proj), "workflow": "ponder_forge",
+            "action": "open", "goal": "Safe path check", "request_id": "safe-open",
+        }),
+        cwd=str(decoy_proj),
+        env=safe_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert direct.returncode == 0, direct.stderr
+    direct_json = json.loads(direct.stdout)
+    assert direct_json.get("ok") is True and "hijacked" not in direct_json and direct_json.get("run_id")
+
+    import delphi.api as delphi_api
+    import delphi.cli as delphi_cli
+
+    for exc_obj in (RuntimeError("baseline eval failed: boom"), subprocess.SubprocessError("git hung")):
+        monkeypatch.setattr(delphi_api, "dispatch_call", lambda _a, e=exc_obj: (_ for _ in ()).throw(e))
+        monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+        buf = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", buf)
+        delphi_api.main()
+        api_err = json.loads(buf.getvalue())
+        assert api_err["ok"] is False and str(exc_obj) in api_err["error"]
+
+        call_json = tmp_path / "call_req.json"
+        call_json.write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(delphi_api, "dispatch_checked", lambda _a, e=exc_obj: (_ for _ in ()).throw(e))
+        buf2 = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", buf2)
+        rc = delphi_cli.main(["--state-dir", str(tmp_path / "st"), "call", "--json-file", str(call_json)])
+        cli_err = json.loads(buf2.getvalue())
+        assert rc == 1 and cli_err["ok"] is False and str(exc_obj) in cli_err["error"]
+
+    # 3. _normalize_claims mirrors _supersession_quarantine_error across existing_claims and intra-batch.
+    existing = {"C_ana": {"claim_id": "C_ana", "evidence_kind": "analytical", "depends_on": [], "supersedes": [], "support_body_hash": "h1"}}
+    norm = mod._normalize_claims(
+        [
+            {"claim_id": "C_bad_meta", "statement": "Speculation.", "evidence_kind": "meta_speculation", "supersedes": ["C_ana"]},
+            {"claim_id": "C_bad_fmt", "statement": "Format.", "evidence_kind": "format_contract", "supersedes": ["C_ana"]},
+            {"claim_id": "C_bad_emp", "statement": "Empirical.", "evidence_kind": "empirical", "supersedes": ["C_ana"]},
+            {"claim_id": "C_batch_ana", "statement": "Batch theorem.", "evidence_kind": "analytical"},
+            {"claim_id": "C_batch_bad", "statement": "Batch empirical.", "evidence_kind": "empirical", "supersedes": ["C_batch_ana"]},
+            {"claim_id": "C_good_ana", "statement": "Valid fix.", "evidence_kind": "analytical", "supersedes": ["C_ana"]},
+        ],
+        default_report_id="rep_1",
+        default_board_task_id="b1",
+        default_origins=[],
+        valid_board_ids={"b1"},
+        valid_report_ids={"rep_1"},
+        valid_claim_ids={"C_ana"},
+        existing_claims=existing,
+    )
+    by_id = {c["claim_id"]: c for c in norm}
+    assert "supersedes" not in by_id["C_bad_meta"]
+    assert "supersedes" not in by_id["C_bad_fmt"]
+    assert "supersedes" not in by_id["C_bad_emp"]
+    assert "supersedes" not in by_id["C_batch_bad"]
+    assert by_id["C_good_ana"]["supersedes"] == ["C_ana"]
+
+    # 4. _filter_embedded_receipts drops unbacked managed_run in Kvasir-initialized projects, keeps valid & uninitialized.
+    kproj = tmp_path / "kvasir_filter_proj"
+    (kproj / "Kvasir-agent" / "runs" / "r_valid_1").mkdir(parents=True)
+    (kproj / "Kvasir-agent" / "research.yaml").write_text("schema_version: 3\n", encoding="utf-8")
+    (kproj / "Kvasir-agent" / "runs" / "r_valid_1" / "run.json").write_text(
+        json.dumps({"run_id": "r_valid_1", "status": "completed", "evidence_status": "recorded", "execution_receipt": {"exit_code": 0, "timed_out": False}}),
+        encoding="utf-8",
+    )
+    raw_receipts = [
+        {"kind": "managed_run", "run_id": "r_hallucinated_999", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": 0.99},
+        {"kind": "managed_run", "run_id": "r_valid_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": 0.5},
+    ]
+    kept_kvasir = mod._filter_embedded_receipts(raw_receipts, valid_verdict_ids=set(), project=kproj)
+    assert [r["run_id"] for r in kept_kvasir] == ["r_valid_1"]
+    uninit = tmp_path / "uninit_filter_proj"
+    uninit.mkdir()
+    kept_uninit = mod._filter_embedded_receipts(raw_receipts, valid_verdict_ids=set(), project=uninit)
+    assert [r["run_id"] for r in kept_uninit] == ["r_hallucinated_999", "r_valid_1"]

@@ -603,7 +603,9 @@ def test_parse_verifier_report_and_api_collect_finish_verification(tmp_path, mon
         })
 
     pure_delphi = run_flow(tmp_path / "pure_delphi", init_kvasir=False)
-    assert pure_delphi["claim_map_verification"] == {"checked": False, "reason": "kvasir_not_initialized"}
+    assert pure_delphi["claim_map_verification"] == {
+        "checked": False, "ok": False, "issues": [], "reason": "kvasir_not_initialized",
+    }
 
     kvasir_proj = run_flow(tmp_path / "kvasir_proj", init_kvasir=True)
     assert kvasir_proj["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
@@ -1004,7 +1006,9 @@ def test_update_idempotency_history_claims_claim_map_variants_and_coordination_f
         "project": str(project), "workflow": "ponder_forge", "action": "finish",
         "run_id": open_ext["run_id"], "file_path": str(draft),
     })
-    assert fin_ext["claim_map_verification"] == {"checked": False, "reason": "claim_map_outside_project"}
+    assert fin_ext["claim_map_verification"] == {
+        "checked": False, "ok": False, "issues": [], "reason": "claim_map_outside_project",
+    }
 
 
 def test_sqlite_wal_atomicity_and_cli_error_contract(state, run, tmp_path, monkeypatch, capsys):
@@ -1255,3 +1259,159 @@ def test_r2_security_quarantine_retire_cascade_toctou_and_finish_idempotency(sta
     assert dotted["index_path"].endswith("idea_spark_room.v1.json")
     with pytest.raises(ValueError, match="scope"):
         Handoffs({"workflow": "idea_spark", "room_id": "room..bad"}).status(None, 20)
+
+
+def test_r3_verifier_firewall_retired_superseder_double_check_managed_run_and_jsonl(state, run, tmp_path, monkeypatch):
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from delphi.api import dispatch_call
+    from kvasir_agent.services.research_state import ResearchState
+
+    rid = run["run_id"]
+    _resolve_board(state, rid)
+
+    # 1. Verifier <attach> expansion disabled: no crash on unknown tag and no raw-report firewall leak.
+    w_scout = prepare_delegations(state, rid, {"tasks": [{"agent": "scout_a", "prompt": "Gather raw data"}]})["assignments"][0]
+    ingest_report(state, {"run_id": rid, "task_id": w_scout["task_id"], "content": "RAW_SCOUT_SECRET_BODY"})
+    w_other = prepare_delegations(state, rid, {"tasks": [{"agent": "scout_b", "prompt": "Second view"}]})["assignments"][0]
+    rep_b = ingest_report(state, {"run_id": rid, "task_id": w_other["task_id"], "content": "Quotes literal <attach agent=\"foo\"/>"})
+    rep_a = state.list_rows("reports", rid)[0]
+
+    draft_with_tags = "# Draft\nLiteral <attach agent=\"foo\"/> and <attach agent=\"scout_a\"/>.\n"
+    fv_task = verify_run(state, rid, {"mode": "final", "draft": draft_with_tags})["assignments"][0]
+    assert "<attach agent=\"foo\"/>" in fv_task["prompt"]
+    assert "<attach agent=\"scout_a\"/>" in fv_task["prompt"]
+    assert "RAW_SCOUT_SECRET_BODY" not in fv_task["prompt"]
+    assert "frozen_attachments" not in fv_task
+    fv_rep = ingest_report(state, {"run_id": rid, "task_id": fv_task["task_id"], "content": "Final verdict draft check."})
+
+    lv_task = verify_run(state, rid, {"mode": "local", "conflict": "Compare <attach agent=\"foo\"/>", "report_ids": [rep_a["report_id"], rep_b["report_id"]]})["assignments"][0]
+    lv_rep = ingest_report(state, {"run_id": rid, "task_id": lv_task["task_id"], "content": "Local verdict."})
+    assert "<attach agent=\"foo\"/>" in lv_task["prompt"]
+
+    # 2. Mode mismatch & double check_report overwrite blocked.
+    with pytest.raises(ValueError, match="final Stage-1 verifier report"):
+        verify_run(state, rid, {"mode": "check_report", "draft": draft_with_tags, "first_report_id": lv_rep["report_id"]})
+    with pytest.raises(ValueError, match="does not match verifier_mode"):
+        record_verdict(state, rid, {
+            "verifier_mode": "final", "verifier_task_id": lv_task["task_id"],
+            "verdict": "pass", "repair_kind": "none", "rationale": "Wrong mode task.",
+        })
+
+    register_claims(state, rid, {"claims": [
+        {"claim_id": "C1", "statement": "Base analytical claim.", "evidence_kind": "analytical"},
+    ]})
+    v1 = record_verdict(state, rid, {
+        "verifier_mode": "final", "verifier_task_id": fv_task["task_id"],
+        "verdict": "revise", "repair_kind": "research", "rationale": "C1 fails.",
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "Counterexample"}],
+    })
+    chk1 = verify_run(state, rid, {"mode": "check_report", "draft": draft_with_tags, "first_report_id": fv_rep["report_id"]})["assignments"][0]
+    chk1_rep = ingest_report(state, {"run_id": rid, "task_id": chk1["task_id"], "content": "Confirmed."})
+    with pytest.raises(ValueError, match="final Stage-1 verifier report"):
+        verify_run(state, rid, {"mode": "check_report", "draft": draft_with_tags, "first_report_id": chk1_rep["report_id"]})
+    with pytest.raises(ValueError, match="does not match verifier_mode"):
+        record_verdict(state, rid, {
+            "verifier_mode": "check_report", "verifier_task_id": lv_task["task_id"],
+            "confirmation_of": v1["verdict_id"], "confirmation_status": "confirmed",
+            "verdict": "revise", "repair_kind": "research", "rationale": "Local task cannot check_report.",
+        })
+    v2 = record_verdict(state, rid, {
+        "verdict_id": "v_chk_first", "verifier_mode": "check_report", "verifier_task_id": chk1["task_id"],
+        "confirmation_of": v1["verdict_id"], "confirmation_status": "confirmed",
+        "verdict": "revise", "repair_kind": "research", "rationale": "Confirmed C1 failure.",
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "Counterexample"}],
+    })
+    v2_idem = record_verdict(state, rid, {
+        "verdict_id": "v_chk_first", "verifier_mode": "check_report", "verifier_task_id": chk1["task_id"],
+        "confirmation_of": v1["verdict_id"], "confirmation_status": "confirmed",
+        "verdict": "revise", "repair_kind": "research", "rationale": "Confirmed C1 failure.",
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "Counterexample"}],
+    })
+    assert v2_idem["idempotent"] is True and v2_idem["verdict_id"] == v2["verdict_id"]
+
+    chk2 = verify_run(state, rid, {"mode": "check_report", "draft": draft_with_tags, "first_report_id": fv_rep["report_id"]})["assignments"][0]
+    with pytest.raises(ValueError, match="already has a check_report verdict"):
+        record_verdict(state, rid, {
+            "verifier_mode": "check_report", "verifier_task_id": chk2["task_id"],
+            "confirmation_of": v1["verdict_id"], "confirmation_status": "needs_correction",
+            "verdict": "pass", "repair_kind": "none", "rationale": "Try to overwrite Stage-2 confirmation.",
+        })
+    assert evaluate_claim_trust(state, rid)["needs_research_repair"] is True
+
+    # 3. Retired superseder cannot erase a revoked claim or serve as superseded_by.
+    register_claims(state, rid, {"claims": [
+        {"claim_id": "C2", "statement": "Unverified replacement.", "evidence_kind": "analytical", "supersedes": ["C1"]},
+    ]})
+    retire_claims(state, rid, {"claim_ids": ["C2"], "reason": "Drop unverified C2"})
+    trust_after = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid)["claims"]}
+    assert trust_after["C2"]["retired"] is True and trust_after["C2"]["active"] is False
+    assert trust_after["C1"]["active"] is True and trust_after["C1"]["current_trust"] == "revoked"
+    assert trust_after["C1"]["superseded_by"] == []
+    assert any("blocked_claims:C1" in b for b in evaluate_gate(state, rid, draft=draft_with_tags)["blockers"])
+
+    with pytest.raises(ValueError, match="retired or inactive"):
+        retire_claims(state, rid, {"claim_ids": ["C1"], "reason": "Try retired superseder", "superseded_by": "C2"})
+
+    register_claims(state, rid, {"claims": [
+        {"claim_id": "C3", "statement": "Active replacement.", "evidence_kind": "analytical"},
+    ]})
+    retire_claims(state, rid, {"claim_ids": ["C1"], "reason": "Superseded by C3", "superseded_by": "C3"})
+    assert {c["claim_id"]: c for c in evaluate_claim_trust(state, rid)["claims"]}["C1"]["retired"] is True
+    retire_claims(state, rid, {"claim_ids": ["C3"], "reason": "Drop C3 too"})
+    restored = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid)["claims"]}
+    assert restored["C3"]["retired"] is True
+    assert restored["C1"]["retired"] is False and restored["C1"]["active"] is True
+
+    # 4. Transactional events.jsonl flushes on commit and discards on rollback.
+    events_lines = [json.loads(line) for line in state.events_path(rid).read_text(encoding="utf-8").splitlines()]
+    event_types = [e["event_type"] for e in events_lines]
+    assert "task_created" in event_types
+    assert "verdict_created" in event_types
+    assert "claim_retired" in event_types
+    before_count = len(events_lines)
+    with pytest.raises(ValueError, match="different assignment"):
+        prepare_delegations(
+            state, rid,
+            {"tasks": [{"agent": "ok_rollback", "prompt": "P1"}, {"agent": "bad_dup", "prompt": "P2"}]},
+            allocation_ids=["task_rb_1", w_scout["task_id"]],
+        )
+    after_lines = [json.loads(line) for line in state.events_path(rid).read_text(encoding="utf-8").splitlines()]
+    assert len(after_lines) == before_count
+
+    # 5. Kvasir-initialized project rejects hallucinated managed_run before closing run, and _verify_claim_map catches errors.
+    kproj = tmp_path / "kvasir_managed_check"
+    kproj.mkdir()
+    ResearchState(str(kproj)).initialize()
+    monkeypatch.setenv("DELPHI_HOME", str(kproj / ".kvasir" / "delphi"))
+    op = dispatch_call({
+        "project": str(kproj), "workflow": "ponder_forge", "action": "open",
+        "goal": "Check managed_run validation", "request_id": "op-mr",
+    })
+    mr_run = op["run_id"]
+    draft_file = kproj / "draft.md"
+    draft_file.write_text("# Answer\nResult.\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="failed Kvasir verification"):
+        dispatch_call({
+            "project": str(kproj), "workflow": "ponder_forge", "action": "finish",
+            "run_id": mr_run, "file_path": str(draft_file),
+            "input": {"embedded_receipts": [{
+                "kind": "managed_run", "run_id": "r_hallucinated_999",
+                "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": 0.99,
+            }]},
+        })
+    st_open = dispatch_call({"project": str(kproj), "workflow": "ponder_forge", "action": "status", "run_id": mr_run})
+    assert st_open["status"] not in {"completed", "partial"}
+
+    import importlib
+    pf_api = importlib.import_module("delphi.ponder-forge.api")
+    missing_res = pf_api._verify_claim_map(str(kproj), None)
+    assert missing_res == {"checked": False, "ok": False, "issues": [], "reason": "claim_map_missing"}
+    monkeypatch.setattr(
+        "kvasir_agent.services.evidence.EvidenceService.verify_claim_map_file",
+        lambda _self, _p: (_ for _ in ()).throw(OSError("simulated verify io failure")),
+    )
+    err_res = pf_api._verify_claim_map(str(kproj), str(draft_file))
+    assert err_res["checked"] is False and err_res["ok"] is False
+    assert err_res["issues"] == ["simulated verify io failure"]

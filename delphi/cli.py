@@ -5,8 +5,9 @@ import argparse
 import json
 import os
 from pathlib import Path
-import sys
 import sqlite3
+import subprocess
+import sys
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["DELPHI_HOME"] = str(state)
         try:
             result = dispatch_checked(json.loads(Path(request.json_file).read_text(encoding="utf-8")))
-        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
             result = {"ok": False, "error_type": "invalid_input", "error": str(exc)[:400]}
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result["ok"] and result.get("success", True) else 1

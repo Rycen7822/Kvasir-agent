@@ -359,6 +359,16 @@ def _normalize_board_updates(raw_items: Any, *, valid_board_ids: set[str] | None
     return cleaned
 
 
+def _supersession_quarantine_error(old_kind: str, new_kind: str) -> str | None:
+    if new_kind == "meta_speculation" and old_kind != "meta_speculation":
+        return "meta_speculation cannot supersede non-meta_speculation claim"
+    if new_kind == "format_contract" and old_kind in _SUBSTANTIVE_EVIDENCE_KINDS:
+        return "format_contract cannot supersede substantive claim"
+    if old_kind == "analytical" and new_kind == "empirical":
+        return "empirical cannot supersede analytical claim"
+    return None
+
+
 def _normalize_claims(
     raw_claims: Any,
     *,
@@ -434,6 +444,7 @@ def _normalize_claims(
 
     def _resolve_refs() -> None:
         batch_ids = {s["claim_id"] for s in staged}
+        batch_kinds = {s["claim_id"]: s["evidence_kind"] for s in staged}
         allowed_all = (known_ids | batch_ids) if (valid_claim_ids is not None or existing_claims is not None) else None
         for s in staged:
             cid = s["claim_id"]
@@ -445,8 +456,15 @@ def _normalize_claims(
             s["depends_on"] = deps
             sups: list[str] = []
             for raw_sup in s["raw_supersedes"]:
-                mapped = raw_sup if raw_sup in existing_map else (raw_to_final.get(raw_sup) or raw_sup)
+                mapped = (
+                    raw_sup
+                    if raw_sup in existing_map
+                    else (raw_to_final.get(raw_sup) or raw_to_final.get(_sanitize_claim_id(raw_sup, raw_sup)) or raw_sup)
+                )
                 if mapped != cid and (allowed_all is None or mapped in allowed_all) and mapped not in sups:
+                    old_kind = (existing_map.get(mapped) or {}).get("evidence_kind") or batch_kinds.get(mapped)
+                    if old_kind and _supersession_quarantine_error(str(old_kind), s["evidence_kind"]) is not None:
+                        continue
                     sups.append(mapped)
             s["supersedes"] = sups
 
@@ -806,9 +824,10 @@ def _filter_embedded_receipts(
                 warn(f"Dropped invalid verdict embedded_receipt[{idx}]: unknown verdict_id")
         elif kind == "managed_run":
             exit_code = item.get("exit_code")
+            raw_rid = item.get("run_id")
+            rid = raw_rid.strip() if isinstance(raw_rid, str) else ""
             if (
-                isinstance(item.get("run_id"), str)
-                and item["run_id"].strip()
+                rid
                 and isinstance(item.get("evidence_status"), str)
                 and item["evidence_status"].strip()
                 and item.get("status") == "completed"
@@ -816,7 +835,36 @@ def _filter_embedded_receipts(
                 and exit_code == 0
                 and (item.get("stdout_sha256") or item.get("artifact_sha256") or item.get("metric") is not None)
             ):
-                entry = dict(item)
+                if project_resolved is not None and (project_resolved / "Kvasir-agent" / "research.yaml").is_file():
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", rid):
+                        warn(f"Dropped invalid managed_run embedded_receipt[{idx}]: invalid run_id")
+                        continue
+                    run_json = project_resolved / "Kvasir-agent" / "runs" / rid / "run.json"
+                    try:
+                        if run_json.is_symlink() or not run_json.is_file():
+                            raise ValueError("missing run.json")
+                        run_rec = json.loads(run_json.read_text(encoding="utf-8"))
+                        rec_exec = run_rec.get("execution_receipt") if isinstance(run_rec, dict) else None
+                        rec_exit = (
+                            rec_exec.get("exit_code")
+                            if isinstance(rec_exec, dict)
+                            else (run_rec.get("exit_code") if isinstance(run_rec, dict) else None)
+                        )
+                        if (
+                            not isinstance(run_rec, dict)
+                            or run_rec.get("run_id") != rid
+                            or run_rec.get("status") != "completed"
+                            or run_rec.get("evidence_status") not in {"recorded", "verified"}
+                            or isinstance(rec_exit, bool)
+                            or rec_exit != 0
+                            or (isinstance(rec_exec, dict) and rec_exec.get("timed_out"))
+                        ):
+                            raise ValueError("unbacked managed_run")
+                        entry = dict(item)
+                    except (OSError, ValueError):
+                        warn(f"Dropped unbacked managed_run embedded_receipt[{idx}]: {rid}")
+                else:
+                    entry = dict(item)
             else:
                 warn(f"Dropped invalid managed_run embedded_receipt[{idx}]: incomplete execution receipt")
         elif kind == "file_hash":
@@ -1120,6 +1168,7 @@ class _PonderRunner:
                             cid = rec_item["claim_id"]
                             existing_claims_by_id[cid] = {
                                 "claim_id": cid,
+                                "evidence_kind": rec_item.get("evidence_kind", "analytical"),
                                 "depends_on": list(rec_item.get("depends_on") or []),
                                 "supersedes": list(rec_item.get("supersedes") or []),
                                 "support_body_hash": _support_body_hash(

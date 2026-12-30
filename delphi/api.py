@@ -8,8 +8,16 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import uuid
+
+if __package__ in (None, ""):
+    _repo_root = str(Path(__file__).resolve().parent.parent)
+    if not sys.path or sys.path[0] != _repo_root:
+        sys.path.insert(0, _repo_root)
+
+from delphi._workflow_base import atomic_write_json  # noqa: E402
 
 
 _MAX_INLINE_INPUT_BYTES = 256 * 1024
@@ -47,13 +55,7 @@ def text(value, label: str) -> str:
 
 
 def write_json(path: Path, value) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    atomic_write_json(path, value)
 
 
 def templates(directory: Path, examples: dict) -> dict:
@@ -181,7 +183,7 @@ def dispatch_checked(args: dict) -> dict:
 def main() -> None:
     try:
         print(json.dumps(dispatch_call(json.load(sys.stdin)), ensure_ascii=False))
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(json.dumps({"ok": False, "error_type": "invalid_input", "error": str(exc)[:400]}, ensure_ascii=False))
 
 
