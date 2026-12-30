@@ -498,7 +498,9 @@ def test_agy_cycle_contract_direction_guardrails_and_negative_recall(tmp_path):
 
 def test_agy_meta_review_notice_catches_refine_collapse_and_budget_midpoint(tmp_path):
     project, raw_call = _init_agy_cycle_caller(tmp_path)
-    call_cycle = lambda args: raw_call(args)["structuredContent"]
+
+    def call_cycle(args: dict) -> dict:
+        return raw_call(args)["structuredContent"]
 
     # 6-round cycle so rounds 1..2 stay below 50% round budget; refine streak must fire independently.
     started = call_cycle({"project": str(project), "action": "start", "goal": "Improve model", "rounds": 6, "minutes": 60, "launches": 8})
@@ -716,7 +718,9 @@ def test_agy_challenge_probe_inconclusive_and_finish_claim_map(tmp_path):
     import hashlib
 
     project, raw_call = _init_agy_cycle_caller(tmp_path)
-    call_cycle = lambda args: raw_call(args)["structuredContent"]
+
+    def call_cycle(args: dict) -> dict:
+        return raw_call(args)["structuredContent"]
 
     cid = call_cycle({
         "project": str(project), "action": "start", "goal": "Stress-test incumbent",
@@ -1093,3 +1097,267 @@ def test_agy_cycle_store_cross_host_paths_budget_terminals_and_smoke_redaction(t
     assert proc_err.returncode == 1
     err_doc = json.loads(proc_err.stdout)
     assert err_doc["ok"] is False and "sk-1234567890abcdef123456" not in err_doc["error"] and "[REDACTED]" in err_doc["error"]
+
+
+def test_kvasir_hook_stop_gestalt_modes_and_ponder_running(tmp_path):
+    import sqlite3
+
+    hook_script = AGY_ROOT / "plugin" / "bin" / "kvasir_hook.py"
+    plugin_root = tmp_path / "installed-plugin"
+    plugin_root.mkdir()
+    project = tmp_path / "proj?g#1%20x"
+    project.mkdir()
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    env = {**os.environ, "PLUGIN_ROOT": str(plugin_root), "KVASIR_SOURCE_ROOT": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def run_stop(conv_id: str, proj: Path = project) -> dict:
+        payload = {
+            "hookEventName": "Stop",
+            "cwd": str(proj),
+            "workspacePaths": [str(proj)],
+            "artifactDirectoryPath": str(artifacts),
+            "conversationId": conv_id,
+            "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False,
+        }
+        proc = subprocess.run(
+            [str(hook_script)],
+            input=json.dumps(payload),
+            cwd=str(AGY_ROOT / "plugin"),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    coord_db = project / ".kvasir" / "delphi" / "mcp" / "coordination.sqlite3"
+    coord_db.parent.mkdir(parents=True)
+    gestalt_db = project / ".kvasir" / "delphi" / "gestalt-work" / "state.sqlite3"
+    gestalt_db.parent.mkdir(parents=True)
+    note_file = project / ".kvasir" / "delphi" / "worker_note.md"
+    note_file.write_text("archival worker output\n", encoding="utf-8")
+
+    with sqlite3.connect(gestalt_db) as conn:
+        conn.execute("create table runs(run_id text primary key, mode text not null, status text not null)")
+        conn.executemany(
+            "insert into runs values(?,?,?)",
+            [
+                ("run_hard", "hard", "active"),
+                ("run_relay", "relay_climb", "active"),
+                ("run_async_done", "async_collaboration", "completed"),
+                ("run_async_live", "async_collaboration", "active"),
+            ],
+        )
+
+    with sqlite3.connect(coord_db) as conn:
+        conn.executescript(
+            "create table deliveries(workflow text, scope text, delivery_id text, data_json text);"
+            "create table handoff_events(sequence integer primary key autoincrement, workflow text, scope text, kind text, delivery_id text, data_json text);"
+        )
+        for scope_id, did in (("run_hard", "w1"), ("run_relay", "s0-g1"), ("run_async_done", "w_done")):
+            conn.execute(
+                "insert into deliveries values(?,?,?,?)",
+                ("gestalt_work", scope_id, did, json.dumps({"collected": False, "native_status": "ended", "file_path": str(note_file)})),
+            )
+
+    assert run_stop("conv-gestalt-skip") == {}
+
+    with sqlite3.connect(coord_db) as conn:
+        conn.execute(
+            "insert into deliveries values(?,?,?,?)",
+            ("gestalt_work", "run_async_live", "w_live", json.dumps({"collected": False, "native_status": "ended", "file_path": str(note_file)})),
+        )
+    async_res = run_stop("conv-gestalt-async")
+    assert async_res["decision"] == "continue" and "run_async_live/w_live" in async_res["reason"]
+
+    # Ponder-Forge workers stay native_status='running' until collected; trigger only when file_path is non-empty.
+    ponder_proj = tmp_path / "ponder-stop-proj"
+    ponder_proj.mkdir()
+    p_db = ponder_proj / ".kvasir" / "delphi" / "mcp" / "coordination.sqlite3"
+    p_db.parent.mkdir(parents=True)
+    p_result = ponder_proj / ".kvasir" / "delphi" / "ponder_result.md"
+    p_result.write_text("", encoding="utf-8")
+    with sqlite3.connect(p_db) as conn:
+        conn.executescript(
+            "create table deliveries(workflow text, scope text, delivery_id text, data_json text);"
+            "create table handoff_events(sequence integer primary key autoincrement, workflow text, scope text, kind text, delivery_id text, data_json text);"
+        )
+        conn.execute(
+            "insert into deliveries values(?,?,?,?)",
+            ("ponder_forge", "pf_1", "task_1", json.dumps({"collected": False, "native_status": "running", "file_path": str(p_result)})),
+        )
+    assert run_stop("conv-ponder-empty", ponder_proj) == {}
+
+    p_result.write_text("# Completed Ponder Worker Report\n", encoding="utf-8")
+    ponder_res = run_stop("conv-ponder-nonempty", ponder_proj)
+    assert ponder_res["decision"] == "continue" and "ponder_forge/pf_1/task_1" in ponder_res["reason"]
+
+
+def test_agy_cycle_store_stop_active_runs_status_symlink_nonfinite_and_claim_map_split(tmp_path):
+    import importlib.util
+    import time
+    from kvasir_agent.api import call_tool
+
+    project, raw_call = _init_agy_cycle_caller(tmp_path)
+
+    def call_cycle(args: dict) -> dict:
+        return raw_call(args)["structuredContent"]
+
+    (project / "dataset.txt").write_text("row\n", encoding="utf-8")
+    (project / "slow.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    (project / "fail.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+    (project / "pass.py").write_text(
+        "import json, os, pathlib\n"
+        "(pathlib.Path(os.environ['KVASIR_RUN_DIR']) / 'metrics.json').write_text(json.dumps({'score': 0.91}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (project / "env.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "env_id": "env_r2",
+                "baseline": {"repo_path": "."},
+                "protected_files": [{"path": "pass.py"}],
+                "datasets": [{"path": "dataset.txt"}],
+                "primary_metric": {"name": "score", "direction": "maximize", "parser": "json_path", "path": "score"},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    for name, script in (("slow_spec.json", "slow.py"), ("fail_spec.json", "fail.py"), ("pass_spec.json", "pass.py")):
+        (project / name).write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "purpose": "baseline",
+                    "command": [sys.executable, script],
+                    "cwd": ".",
+                    "environment_path": "env.json",
+                    "method_id": "m1",
+                    "seed": 1,
+                    "resources": {"timeout_seconds": 30, "max_log_bytes": 65536},
+                    "metrics_path": "metrics.json",
+                    "outputs": ["metrics.json"],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    # 1. stop() discovers and stops in-flight <cycle_id>-* runs even before record_round populates state['requests'].
+    c_stop = call_cycle({"project": str(project), "action": "start", "goal": "Stop live run test", "rounds": 2})["cycle_id"]
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c_stop})
+    call_cycle({"project": str(project), "action": "begin_execution", "cycle_id": c_stop})
+    live_key = f"{c_stop}-r0001-live"
+    live_run = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": "slow_spec.json", "idempotency_key": live_key})
+    assert live_run["ok"] is True, live_run
+    live_rid = live_run["run_id"]
+    for _ in range(40):
+        live_st = call_tool("ka_research_status", {"project": str(project), "run_id": live_rid})["status"]
+        if live_st == "running":
+            break
+        time.sleep(0.05)
+    assert live_st in {"starting", "running"}
+
+    stopped = call_cycle({"project": str(project), "action": "stop", "cycle_id": c_stop, "reason": "abort live"})
+    assert stopped["ok"] is True and stopped["status"] == "stopped"
+    assert any(r.get("run_id") == live_rid for r in stopped["stop_receipts"])
+    live_after = call_tool("ka_research_status", {"project": str(project), "run_id": live_rid})
+    assert live_after["status"] in {"cancelled", "interrupted", "failed", "completed", "timed_out"}
+    saved_stop = json.loads((project / "Kvasir-agent" / "research" / "cycles" / c_stop / "state.json").read_text(encoding="utf-8"))
+    assert any(req.get("key") == live_key and req.get("runId") == live_rid for req in saved_stop["requests"])
+
+    # 2. status list mode survives broken symlinks under cycles/.
+    cycles_dir = project / "Kvasir-agent" / "research" / "cycles"
+    (cycles_dir / "c_deadbeef01234567").symlink_to(tmp_path / "nonexistent-cycle-target")
+    (cycles_dir / "dangling-entry").symlink_to(tmp_path / "nonexistent-other")
+    listed = call_cycle({"project": str(project), "action": "status"})
+    assert listed["ok"] is True and any(item["cycle_id"] == c_stop for item in listed["cycles"])
+
+    # 3. _cycle_promotion_diagnostics & record_round tolerate non-finite metric values in run.json without raising ValueError.
+    spec = importlib.util.spec_from_file_location("_test_cycle_store_r2", AGY_ROOT / "plugin" / "bin" / "cycle_store.py")
+    assert spec is not None and spec.loader is not None
+    cycle_store = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cycle_store)
+
+    def _wait_terminal(rid: str) -> dict:
+        for _ in range(100):
+            st = call_tool("ka_research_status", {"project": str(project), "run_id": rid})
+            if st["status"] in {"completed", "failed", "cancelled", "interrupted", "timed_out"}:
+                return st
+            time.sleep(0.05)
+        raise AssertionError(f"Run {rid} did not reach terminal status")
+
+    c_fin = call_cycle({"project": str(project), "action": "start", "goal": "Claim map split and non-finite metric", "rounds": 4})["cycle_id"]
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c_fin})
+    fail_run = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": "fail_spec.json", "idempotency_key": f"{c_fin}-r0001-fail"})
+    assert fail_run["ok"] is True
+    assert _wait_terminal(fail_run["run_id"])["status"] == "failed"
+    r1 = call_cycle({
+        "project": str(project), "action": "record_round", "cycle_id": c_fin,
+        "summary": "Round 1 failed attempt.", "direction": "m1", "intent": "explore_new", "outcome": "failed",
+        "request_keys": [f"{c_fin}-r0001-fail", f"{c_fin}-r0001-unlaunched"], "run_ids": [fail_run["run_id"]],
+    })
+    assert r1["ok"] is True
+
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c_fin})
+    pass_run1 = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": "pass_spec.json", "idempotency_key": f"{c_fin}-r0002-pass1"})
+    pass_run2 = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": "pass_spec.json", "idempotency_key": f"{c_fin}-r0002-pass2"})
+    assert pass_run1["ok"] is True and pass_run2["ok"] is True
+    assert _wait_terminal(pass_run1["run_id"])["status"] == "completed"
+    assert _wait_terminal(pass_run2["run_id"])["status"] == "completed"
+
+    # Non-finite metric directly in _cycle_promotion_diagnostics returns None rather than raising ValueError.
+    nan_records = [
+        {"run_id": pass_run1["run_id"], "metric": float("nan")},
+        {"run_id": pass_run2["run_id"], "metric": float("inf")},
+    ]
+    assert cycle_store._cycle_promotion_diagnostics(
+        str(project), {"runId": pass_run1["run_id"]}, {"runId": pass_run2["run_id"]}, nan_records
+    ) is None
+
+    r2 = call_cycle({
+        "project": str(project), "action": "record_round", "cycle_id": c_fin,
+        "summary": "Round 2 valid pass.", "direction": "m1", "intent": "explore_new", "outcome": "established",
+        "request_keys": [f"{c_fin}-r0002-pass1"], "run_ids": [pass_run1["run_id"]],
+        "incumbent": {"summary": "Valid M1", "metric": "score=0.91", "run_id": pass_run1["run_id"]},
+    })
+    assert r2["ok"] is True
+
+    # Corrupt pass_run2 metric to NaN on disk and promote it via record_round: must not crash with ValueError.
+    p2_path = project / "Kvasir-agent" / "runs" / pass_run2["run_id"] / "run.json"
+    p2_orig = p2_path.read_text(encoding="utf-8")
+    p2_doc = json.loads(p2_orig)
+    p2_doc["metric"] = float("nan")
+    p2_path.write_text(json.dumps(p2_doc), encoding="utf-8")
+    try:
+        call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": c_fin})
+        r3 = call_cycle({
+            "project": str(project), "action": "record_round", "cycle_id": c_fin,
+            "summary": "Round 3 non-finite metric check.", "direction": "m1", "intent": "verify_robustness", "outcome": "completed",
+            "request_keys": [f"{c_fin}-r0002-pass2"], "run_ids": [pass_run2["run_id"]],
+            "incumbent": {"summary": "Valid M1", "metric": "score=0.91", "run_id": pass_run1["run_id"]},
+        })
+        assert r3["ok"] is True
+    finally:
+        p2_path.write_text(p2_orig, encoding="utf-8")
+
+    # 4. finish() separates failed denominator runs into attempt_receipts and moves unmatched request keys to editorial_gaps.
+    finished = call_cycle({"project": str(project), "action": "finish", "cycle_id": c_fin, "summary": "Completed with honest denominator."})
+    assert finished["ok"] is True
+    cm = json.loads(Path(finished["claim_map_path"]).read_text(encoding="utf-8"))
+    assert [r["run_id"] for r in cm["attempt_receipts"]] == [fail_run["run_id"]]
+    embedded_ids = [r["run_id"] for r in cm["embedded_run_receipts"]]
+    assert pass_run1["run_id"] in embedded_ids
+    assert fail_run["run_id"] not in embedded_ids
+    assert all(r.get("run_id") is not None for r in cm["embedded_run_receipts"])
+    assert f"unmatched_request_key:{c_fin}-r0001-unlaunched" in cm["editorial_gaps"]
+    by_claim = {c["claim_id"]: c for c in cm["claims"]}
+    assert by_claim["R1"]["run_ids"] == []
+    assert pass_run1["run_id"] in by_claim["R2"]["run_ids"]
+    assert fail_run["run_id"] not in by_claim["FINAL"]["run_ids"]
+    assert not any(issue.startswith("embedded_run_receipts") or issue.startswith("FINAL:") for issue in finished["claim_map_verification"]["issues"])

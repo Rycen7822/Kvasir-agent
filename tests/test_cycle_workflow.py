@@ -970,3 +970,231 @@ def test_cycle_workflow_resilience_multiround_claim_map_e2big_and_stop_before_fi
 
     race_res = asyncio.run(_run_prepare_race())
     assert race_res["ok"] is True and race_res["status"] == "stopped" and race_res["exit_reason"] == "stopped"
+
+
+def test_cycle_workflow_actor_pre_exec_promotion_clean_reset_narrow_probe_and_abort(tmp_path):
+    cycle_wf = _load_module(CYCLE_WORKFLOW_PY, "_test_cycle_workflow_r2_mod")
+
+    # 1. Actor promotes Round 2's original-scope V2 with prev_outcome BEFORE Round 3's clean_reset & narrow probe.
+    project = tmp_path / "wf-actor-promo"
+    _init_project(project)
+    _init_git(project, {"src/model.py": "VERSION = 'V1'\n"})
+    v1_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=project, text=True).strip()
+    spec_rel = _setup_managed_run_specs(project, sleep_seconds=0.05)
+
+    started = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project), "action": "start", "goal": "Promote V2 before clean reset and narrow probe", "rounds": 5},
+    )
+    assert started["ok"] is True, started
+    cid = started["cycle_id"]
+    state_path = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
+    observed: dict[str, Any] = {"r2_run_id": None, "v2_sha": None, "r3_clean_model": None, "r3_mid_state": None}
+
+    def promo_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nEstablish V1.\n"}
+            if role == "R1 Actor":
+                return {
+                    "action": "execute",
+                    "direction": "m1",
+                    "intent": "explore_new",
+                    "decision": "continue",
+                    "scope_status": "original",
+                    "work_order": "Run V1 baseline.",
+                }
+            if role == "R1 Executor":
+                rr = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": spec_rel, "idempotency_key": f"{cid}-r0001-v1"})
+                assert rr["ok"] is True, rr
+                return {
+                    "summary": "Baseline V1 completed.",
+                    "outcome": "established",
+                    "metric": "score=0.80",
+                    "incumbent": {"summary": "V1 Baseline", "metric": "score=0.80", "run_id": rr["run_id"], "candidate_path": "src/model.py", "git_ref": v1_sha},
+                }
+            if role == "R2 Critic":
+                return {"assessment_markdown": "## Assessment\nTry V2.\n"}
+            if role == "R2 Actor":
+                return {
+                    "action": "execute",
+                    "direction": "m2",
+                    "intent": "explore_new",
+                    "decision": "continue",
+                    "scope_status": "original",
+                    "work_order": "Implement and evaluate V2.",
+                }
+            if role == "R2 Executor":
+                (project / "src" / "model.py").write_text("VERSION = 'V2'\n", encoding="utf-8")
+                env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+                assert subprocess.run(["git", "add", "src/model.py"], cwd=project, env=env).returncode == 0
+                assert subprocess.run(["git", "commit", "-q", "-m", "v2"], cwd=project, env=env).returncode == 0
+                observed["v2_sha"] = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=project, text=True).strip()
+                rr = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": spec_rel, "idempotency_key": f"{cid}-r0002-v2"})
+                assert rr["ok"] is True, rr
+                observed["r2_run_id"] = rr["run_id"]
+                return {"summary": "Evaluated V2; defer promotion to Actor.", "outcome": "exploratory", "metric": "score=0.92"}
+            if role == "R3 Critic":
+                return {"assessment_markdown": "## Assessment\nPromote V2 and run narrowed clean-reset probe.\n"}
+            if role == "R3 Actor":
+                return {
+                    "action": "execute",
+                    "prev_outcome": "established",
+                    "incumbent": {
+                        "summary": "Actor-promoted V2",
+                        "metric": "score=0.92",
+                        "run_id": observed["r2_run_id"],
+                        "candidate_path": "src/model.py",
+                        "git_ref": observed["v2_sha"],
+                    },
+                    "direction": "m2",
+                    "intent": "challenge_probe",
+                    "decision": "continue",
+                    "scope_status": "narrowed_diagnostic",
+                    "clean_reset": True,
+                    "stretch_target": "score > 0.95",
+                    "work_order": "Run narrowed hard-slice probe from V2 clean workspace.",
+                }
+            if role == "R3 Executor":
+                clean_model = project / "Kvasir-agent" / "research" / "cycles" / cid / "rounds" / "0003" / "clean-work" / "src" / "model.py"
+                observed["r3_clean_model"] = clean_model.read_text(encoding="utf-8")
+                observed["r3_mid_state"] = json.loads(state_path.read_text(encoding="utf-8"))
+                return {"summary": "Narrow hard-slice probe completed.", "outcome": "inconclusive", "metric": "slice=0.70"}
+            if role == "R4 Critic":
+                return {"assessment_markdown": "## Assessment\nFinish with V2 incumbent.\n"}
+            if role == "R4 Actor":
+                return {"action": "finish", "prev_outcome": "refuted", "summary": "Completed with Actor-promoted V2 incumbent."}
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _run()
+
+    res = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**started["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=promo_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-actor-promo",
+            step_index=10,
+        )
+    )
+    assert res["ok"] is True and res["status"] == "completed"
+    assert observed["r3_clean_model"] == "VERSION = 'V2'\n"
+    assert observed["r3_mid_state"]["incumbent"]["summary"] == "Actor-promoted V2"
+    assert observed["r3_mid_state"]["incumbent"]["round"] == 2
+    assert observed["r3_mid_state"]["ledger"][1]["outcome"] == "established"
+    assert observed["r3_mid_state"]["ledger"][1]["incumbent"] is True
+
+    final_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert final_state["incumbent"]["summary"] == "Actor-promoted V2"
+    assert final_state["incumbent"]["round"] == 2
+    assert final_state["diagnosticLeads"] == []
+    assert final_state["ledger"][1]["outcome"] == "established"
+    assert final_state["ledger"][2]["outcome"] == "refuted"
+    cm = json.loads(Path(res["claim_map_path"]).read_text(encoding="utf-8"))
+    by_claim = {c["claim_id"]: c for c in cm["claims"]}
+    assert by_claim["R2"]["outcome"] == "established"
+    assert by_claim["R3"]["outcome"] == "refuted"
+    assert cm["incumbent"]["summary"] == "Actor-promoted V2"
+
+    # 2. Non-clean-reset Executor prompt shows refreshed Actor-promoted incumbent, and aborting Round 2 preserves promotion.
+    project_abort = tmp_path / "wf-actor-abort"
+    _init_project(project_abort)
+    spec_abort = _setup_managed_run_specs(project_abort, sleep_seconds=0.05)
+    st_abort = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_abort), "action": "start", "goal": "Verify prompt refresh and abort durability", "rounds": 3},
+    )
+    cid_abort = st_abort["cycle_id"]
+    abort_state_path = project_abort / "Kvasir-agent" / "research" / "cycles" / cid_abort / "state.json"
+    abort_obs: dict[str, Any] = {"r1_rid": None, "r2_prompt": ""}
+
+    def abort_agent(*, prompt, schema, role, type_name, workspace, model):
+        assert prompt and schema and type_name and workspace and model
+
+        async def _run():
+            if role == "R1 Critic":
+                return {"assessment_markdown": "## Assessment\nRun R1.\n"}
+            if role == "R1 Actor":
+                return {"action": "execute", "direction": "m1", "intent": "explore_new", "scope_status": "original", "work_order": "Run R1."}
+            if role == "R1 Executor":
+                rr = call_tool("ka_experiment", {"project": str(project_abort), "action": "run", "spec_path": spec_abort, "idempotency_key": f"{cid_abort}-r0001-e1"})
+                assert rr["ok"] is True
+                abort_obs["r1_rid"] = rr["run_id"]
+                return {"summary": "R1 done.", "outcome": "exploratory", "metric": "score=0.85"}
+            if role == "R2 Critic":
+                return {"assessment_markdown": "## Assessment\nPromote R1.\n"}
+            if role == "R2 Actor":
+                return {
+                    "action": "execute",
+                    "prev_outcome": "established",
+                    "incumbent": {"summary": "Promoted R1 Fresh", "metric": "score=0.85", "run_id": abort_obs["r1_rid"]},
+                    "direction": "m1",
+                    "intent": "verify_robustness",
+                    "scope_status": "original",
+                    "work_order": "Verify promoted incumbent.",
+                }
+            if role == "R2 Executor":
+                abort_obs["r2_prompt"] = prompt
+                stopped = _mcp_call("ka_research_cycle", {"project": str(project_abort), "action": "stop", "cycle_id": cid_abort, "reason": "abort mid-round"})
+                assert stopped["ok"] is True
+                return {"summary": "Aborted before record_round."}
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _run()
+
+    abort_res = asyncio.run(
+        cycle_wf.run_cycle_workflow(
+            {**st_abort["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+            agent=abort_agent,
+            phase=lambda _: None,
+            log=lambda _: None,
+            conversation_id="conv-actor-abort",
+            step_index=11,
+        )
+    )
+    assert abort_res["ok"] is True and abort_res["status"] == "stopped"
+    assert "Promoted R1 Fresh" in abort_obs["r2_prompt"]
+    persisted_abort = json.loads(abort_state_path.read_text(encoding="utf-8"))
+    assert persisted_abort["incumbent"]["summary"] == "Promoted R1 Fresh"
+    assert persisted_abort["incumbent"]["round"] == 1
+    assert persisted_abort["ledger"][0]["outcome"] == "established"
+    assert persisted_abort["ledger"][0]["incumbent"] is True
+
+
+def test_load_selected_evidence_skips_pdf_nul_and_caps_bytes(tmp_path):
+    cycle_wf = _load_module(CYCLE_WORKFLOW_PY, "_test_cycle_workflow_evidence_mod")
+    project = tmp_path / "evidence-guard"
+    project.mkdir()
+
+    (project / "paper.pdf").write_text("%PDF-1.4\nPDF_LOWER_SENTINEL\n", encoding="utf-8")
+    (project / "UPPER.PDF").write_text("%PDF-1.7\nPDF_UPPER_SENTINEL\n", encoding="utf-8")
+    (project / "weights.bin").write_bytes(b"BINARY_HEAD\x00BINARY_TAIL")
+    (project / "notes.md").write_text("VALID_NOTE_SENTINEL\n", encoding="utf-8")
+
+    cap = cycle_wf.SELECTED_EVIDENCE_MAX_FILE_BYTES
+    assert cap == 256 * 1024
+    filler = ("x" * 1023 + "\n") * 270
+    (project / "huge.log").write_text("HEAD_LOG_SENTINEL\n" + filler + "PAST_CAP_TAIL_SENTINEL\n", encoding="utf-8")
+
+    assessment = (
+        "## Selected Evidence\n"
+        "- `paper.pdf`\n"
+        "- `UPPER.PDF`\n"
+        "- `weights.bin`\n"
+        "- `huge.log:1-1`\n"
+        "- `huge.log:265-275`\n"
+        "- `notes.md`\n"
+    )
+    out = cycle_wf.load_selected_evidence(project, assessment, fallback_evidence="FALLBACK")
+    assert "PDF_LOWER_SENTINEL" not in out
+    assert "PDF_UPPER_SENTINEL" not in out
+    assert "BINARY_HEAD" not in out and "BINARY_TAIL" not in out
+    assert "PAST_CAP_TAIL_SENTINEL" not in out
+    assert "HEAD_LOG_SENTINEL" in out
+    assert "VALID_NOTE_SENTINEL" in out
+
+    only_blocked = "## Selected Evidence\n- `paper.pdf`\n- `weights.bin`\n"
+    assert cycle_wf.load_selected_evidence(project, only_blocked, fallback_evidence="FALLBACK_OK") == "FALLBACK_OK"

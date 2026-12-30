@@ -330,6 +330,36 @@ def handle_pre_mcp_tool(payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _gestalt_skip_runs(project_dir: Path) -> set[str]:
+    db_path = project_dir / ".kvasir" / "delphi" / "gestalt-work" / "state.sqlite3"
+    if not db_path.is_file():
+        return set()
+    import sqlite3
+
+    skip: set[str] = set()
+    conn: sqlite3.Connection | None = None
+    try:
+        db_uri = f"file:{quote(str(db_path.resolve()), safe='/')}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
+        cols = {row[1] for row in conn.execute("pragma table_info(runs)")}
+        if "run_id" not in cols or "status" not in cols:
+            return set()
+        query = (
+            "select run_id, mode, status from runs"
+            if "mode" in cols
+            else "select run_id, 'async_collaboration', status from runs"
+        )
+        for run_id, mode, status in conn.execute(query):
+            if str(mode or "") in {"hard", "relay_climb"} or str(status or "") != "active":
+                skip.add(str(run_id))
+    except (OSError, sqlite3.Error):
+        return set()
+    finally:
+        if conn is not None:
+            conn.close()
+    return skip
+
+
 def _scan_uncollected_delphi(project_dir: Path) -> list[tuple[str, str]]:
     db_path = project_dir / ".kvasir" / "delphi" / "mcp" / "coordination.sqlite3"
     if not db_path.is_file():
@@ -338,6 +368,7 @@ def _scan_uncollected_delphi(project_dir: Path) -> list[tuple[str, str]]:
 
     results: list[tuple[str, str]] = []
     conn: sqlite3.Connection | None = None
+    gestalt_skip: set[str] | None = None
     try:
         db_uri = f"file:{quote(str(db_path.resolve()), safe='/')}?mode=ro"
         conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
@@ -349,18 +380,37 @@ def _scan_uncollected_delphi(project_dir: Path) -> list[tuple[str, str]]:
         except sqlite3.Error:
             pass
         for wf, sc, delivery_id, raw in conn.execute("select workflow, scope, delivery_id, data_json from deliveries"):
-            if (str(wf), str(sc)) in finished_scopes:
+            wf_str, sc_str = str(wf), str(sc)
+            if (wf_str, sc_str) in finished_scopes:
                 continue
+            if wf_str == "gestalt_work":
+                if gestalt_skip is None:
+                    gestalt_skip = _gestalt_skip_runs(project_dir)
+                if sc_str in gestalt_skip:
+                    continue
             item = _parse_json_dict(raw)
-            if not item or item.get("collected") or item.get("native_status") not in {"ended", "prepared"}:
+            if not item or item.get("collected"):
+                continue
+            native_status = item.get("native_status")
+            allowed_statuses = {"ended", "prepared", "running"} if wf_str == "ponder_forge" else {"ended", "prepared"}
+            if native_status not in allowed_statuses:
                 continue
             file_path = item.get("file_path")
-            if isinstance(file_path, str) and file_path and Path(file_path).is_file():
-                results.append((
-                    f"delphi:{wf}:{sc}:{delivery_id}",
-                    f"Uncollected Delphi deliverable `{wf}/{sc}/{delivery_id}` exists on disk "
-                    f"(`{file_path}`); call `ka_delphi(action='collect')` before stopping.",
-                ))
+            if not isinstance(file_path, str) or not file_path:
+                continue
+            target = Path(file_path)
+            try:
+                if not target.is_file():
+                    continue
+                if wf_str == "ponder_forge" and native_status == "running" and target.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+            results.append((
+                f"delphi:{wf_str}:{sc_str}:{delivery_id}",
+                f"Uncollected Delphi deliverable `{wf_str}/{sc_str}/{delivery_id}` exists on disk "
+                f"(`{file_path}`); call `ka_delphi(action='collect')` before stopping.",
+            ))
     except sqlite3.Error:
         return []
     finally:

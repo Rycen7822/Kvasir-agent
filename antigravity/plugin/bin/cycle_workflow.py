@@ -44,6 +44,7 @@ _base = _load_workflow_base()
 
 DEFAULT_RUN_POLL_SECONDS = 5.0
 SELECTED_EVIDENCE_MAX_ITEMS = 8
+SELECTED_EVIDENCE_MAX_FILE_BYTES = 256 * 1024
 SELECTED_EVIDENCE_MAX_ITEM_CHARS = 4_000
 SELECTED_EVIDENCE_MAX_TOTAL_CHARS = 16_000
 
@@ -326,12 +327,16 @@ def load_selected_evidence(project: Path, assessment: str, fallback_evidence: st
         if len(curated) >= SELECTED_EVIDENCE_MAX_TOTAL_CHARS:
             break
         target = _safe_project_file(canonical, str(spec["rel_path"]))
-        if target is None:
+        if target is None or target.suffix.lower() == ".pdf":
             continue
         try:
-            text = target.read_text(encoding="utf-8", errors="replace")
+            with target.open("rb") as fh:
+                raw = fh.read(SELECTED_EVIDENCE_MAX_FILE_BYTES)
         except OSError:
             continue
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="replace")
         excerpt, label = text, str(spec["rel_path"])
         if spec.get("start") is not None:
             lines = text.splitlines()
@@ -692,8 +697,9 @@ class _CycleRunner:
                     payload["screening_lead"] = {k: v for k, v in demoted.items() if k != "confirmation_run_ids"}
             else:
                 payload.pop("decision", None)
-            base_summary = str(payload.get("summary") or ("Research cycle completed." if action == "finish" else "Completed round"))
-            payload["summary"] = _append_summary_note(base_summary, f"[guardrail:{err_type}] {err_msg}")
+            if action in {"record_round", "finish"}:
+                base_summary = str(payload.get("summary") or ("Research cycle completed." if action == "finish" else "Completed round"))
+                payload["summary"] = _append_summary_note(base_summary, f"[guardrail:{err_type}] {err_msg}")
         return res
 
     async def _record_round_resilient(self, record_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -709,6 +715,7 @@ class _CycleRunner:
             "summary": _clean_str(actor_decision.get("summary"), max_len=100_000) or "Research cycle completed.",
             "direction": _clean_str(actor_decision.get("direction"), max_len=80),
             "scope_status": _valid_choice(actor_decision.get("scope_status"), VALID_SCOPE_STATUSES),
+            "prev_outcome": _valid_choice(actor_decision.get("prev_outcome"), VALID_OUTCOMES),
             "incumbent": _sanitize_record(actor_decision.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids),
             "screening_lead": _sanitize_record(actor_decision.get("screening_lead"), valid_run_ids=valid_ids),
             "diagnostic_lead": _sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids),
@@ -758,22 +765,21 @@ class _CycleRunner:
         stretch_target = _clean_str(actor_decision.get("stretch_target"), max_len=160)
         clean_work_dir: str | None = None
         clean_brief_path: str | None = None
-        if clean_reset:
-            staged = await self.bridge.cycle("stage_clean_reset", stretch_target=stretch_target)
-            if not staged.get("ok"):
-                self.log(f"Round {round_num} stage_clean_reset failed; pausing cycle: {staged.get('error')}")
-                return await self._pause_on_error(prep, f"stage_clean_reset failed: {staged.get('error')}"), "clean_reset_error", False
-            clean_work_dir, clean_brief_path = staged.get("clean_work_dir"), staged.get("clean_brief_path")
-
-        work_order_text = (
-            _clean_str(actor_decision.get("work_order"))
-            or _clean_str(actor_decision.get("summary"))
-            or f"Execute bounded investigation for round {round_num}."
-        )
-        _base.atomic_write_text(work_order_path, work_order_text.rstrip() + "\n")
 
         pre_keys, pre_ids, _ = scan_round_runs(self.bridge.project, f"{self.bridge.cycle_id}-")
-        exec_started = await self.bridge.cycle("begin_execution")
+        _, pre_runs_by_id = _index_project_runs(self.bridge.project)
+        pre_valid_ids = set(pre_runs_by_id)
+        pre_exec_kwargs = {
+            k: v
+            for k, v in (
+                ("prev_outcome", _valid_choice(actor_decision.get("prev_outcome"), VALID_OUTCOMES)),
+                ("incumbent", _sanitize_record(actor_decision.get("incumbent"), allow_confirm_ids=True, valid_run_ids=pre_valid_ids)),
+                ("screening_lead", _sanitize_record(actor_decision.get("screening_lead"), valid_run_ids=pre_valid_ids)),
+                ("diagnostic_lead", _sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True, valid_run_ids=pre_valid_ids)),
+            )
+            if v is not None
+        }
+        exec_started = await self._call_with_guardrail_retry("begin_execution", pre_exec_kwargs)
         if not exec_started.get("ok"):
             st = await self.bridge.cycle("status")
             if st.get("ok") and st.get("status") != "active":
@@ -785,11 +791,28 @@ class _CycleRunner:
 
         in_executing = True
         try:
+            if clean_reset:
+                staged = await self.bridge.cycle("stage_clean_reset", stretch_target=stretch_target)
+                if not staged.get("ok"):
+                    err_msg = f"stage_clean_reset failed: {staged.get('error')}"
+                    self.log(f"Round {round_num} {err_msg}; interrupting cycle.")
+                    in_executing = False
+                    interrupted = await self.bridge.cycle("set_workflow_managed", workflow_managed=False, reason=err_msg)
+                    return (interrupted if interrupted.get("ok") else exec_started), "clean_reset_error", False
+                clean_work_dir, clean_brief_path = staged.get("clean_work_dir"), staged.get("clean_brief_path")
+
+            work_order_text = (
+                _clean_str(actor_decision.get("work_order"))
+                or _clean_str(actor_decision.get("summary"))
+                or f"Execute bounded investigation for round {round_num}."
+            )
+            _base.atomic_write_text(work_order_path, work_order_text.rstrip() + "\n")
+
             self.phase(f"round-{round_num:04d}-executor")
             exec_prompt = _build_executor_prompt(
                 policy_text=self.policies["executor"],
                 prep=prep,
-                status_view={**cur_status, "project": str(self.bridge.project)},
+                status_view={**cur_status, **exec_started, "project": str(self.bridge.project)},
                 actor_decision=actor_decision,
                 work_order_text=work_order_text,
                 work_order_path=str(work_order_path),
@@ -864,18 +887,9 @@ class _CycleRunner:
                 "artifact_path": str(artifact_path),
                 "request_keys": request_keys or None,
                 "run_ids": run_ids or None,
-                "incumbent": (
-                    _sanitize_record(exec_result.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids)
-                    or _sanitize_record(actor_decision.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids)
-                ),
-                "screening_lead": (
-                    _sanitize_record(exec_result.get("screening_lead"), valid_run_ids=valid_ids)
-                    or _sanitize_record(actor_decision.get("screening_lead"), valid_run_ids=valid_ids)
-                ),
-                "diagnostic_lead": (
-                    _sanitize_record(exec_result.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids)
-                    or _sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids)
-                ),
+                "incumbent": _sanitize_record(exec_result.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids),
+                "screening_lead": _sanitize_record(exec_result.get("screening_lead"), valid_run_ids=valid_ids),
+                "diagnostic_lead": _sanitize_record(exec_result.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids),
                 "clean_reset": True if clean_reset else None,
                 "stretch_target": stretch_target,
             }
