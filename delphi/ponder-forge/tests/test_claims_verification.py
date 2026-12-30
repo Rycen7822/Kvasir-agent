@@ -1788,3 +1788,162 @@ def test_r4_check_report_binding_prepare_firewall_managed_run_crosscheck_and_cha
     retire_claims(state, rid_r, {"claim_ids": ["B1"], "reason": "Clean bare retract B1"})
     trust_b3 = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_r)["claims"]}
     assert trust_b3["B1"]["retired"] is True and trust_b3["B1"]["active"] is False and trust_b3["B1"]["superseded_by"] == []
+
+
+def test_r5_supersession_cycles_deferred_frontier_and_superseded_staleness(state, run):
+    rid = run["run_id"]
+    _resolve_board(state, rid)
+
+    register_claims(state, rid, {"claims": [
+        {"claim_id": "Q0", "statement": "Revoked theorem Q0.", "evidence_kind": "analytical"},
+        {"claim_id": "Q1", "statement": "Analytical theorem Q1.", "evidence_kind": "analytical"},
+        {"claim_id": "Q2", "statement": "Retrieved bridge Q2.", "evidence_kind": "retrieved", "supersedes": ["Q0", "Q1"]},
+        {"claim_id": "Q3", "statement": "Empirical terminus Q3.", "evidence_kind": "empirical"},
+    ]})
+    fv_q = verify_run(state, rid, {"mode": "final", "draft": "# Q\nQ1 and Q3."})["assignments"][0]
+    record_verdict(state, rid, {
+        "verifier_mode": "final", "verifier_task_id": fv_q["task_id"],
+        "verdict": "revise", "repair_kind": "presentation", "rationale": "Q0 revoked.",
+        "confirmed_claim_ids": ["Q1", "Q3"],
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "Q0", "reason": "Q0 false"}],
+    })
+    retire_claims(state, rid, {"claim_ids": ["Q2"], "reason": "Replaced by Q3", "superseded_by": "Q3"})
+    with pytest.raises(ValueError, match="supersession cycle"):
+        retire_claims(state, rid, {"claim_ids": ["Q3"], "reason": "Close mixed cycle", "superseded_by": "Q1"})
+
+    register_claims(state, rid, {"claims": [
+        {"claim_id": "A", "statement": "Pure retire A.", "evidence_kind": "analytical"},
+        {"claim_id": "B", "statement": "Pure retire B.", "evidence_kind": "retrieved"},
+        {"claim_id": "C", "statement": "Pure retire C.", "evidence_kind": "empirical"},
+    ]})
+    retire_claims(state, rid, {"claim_ids": ["A"], "reason": "A->B", "superseded_by": "B"})
+    retire_claims(state, rid, {"claim_ids": ["B"], "reason": "B->C", "superseded_by": "C"})
+    with pytest.raises(ValueError, match="supersession cycle"):
+        retire_claims(state, rid, {"claim_ids": ["C"], "reason": "Close pure retire cycle", "superseded_by": "A"})
+
+    run_leg = state.create_run("Defensive legacy cycle guard", "general_research")
+    rid_leg = run_leg["run_id"]
+    _resolve_board(state, rid_leg)
+    register_claims(state, rid_leg, {"claims": [
+        {"claim_id": "LQ0", "statement": "Revoked LQ0.", "evidence_kind": "analytical"},
+        {"claim_id": "LQ1", "statement": "Analytical LQ1.", "evidence_kind": "analytical"},
+        {"claim_id": "LQ2", "statement": "Retrieved LQ2.", "evidence_kind": "retrieved", "supersedes": ["LQ0", "LQ1"]},
+        {"claim_id": "LQ3", "statement": "Empirical LQ3.", "evidence_kind": "empirical", "supersedes": ["LQ2"]},
+    ]})
+    fv_leg = verify_run(state, rid_leg, {"mode": "final", "draft": "# Legacy\nLQ1."})["assignments"][0]
+    record_verdict(state, rid_leg, {
+        "verifier_mode": "final", "verifier_task_id": fv_leg["task_id"],
+        "verdict": "pass", "repair_kind": "none", "rationale": "Pass.",
+        "confirmed_claim_ids": ["LQ1"],
+    })
+    with state.connect(immediate=True) as conn:
+        state.create_verdict(
+            run_id=rid_leg, profile=run_leg["profile"], target_type="claim_retirement",
+            target_id="LQ3", reviewer_role="coordinator", reviewer_task_id=None,
+            verifier_mode="claim_retirement", independent_from_task_id=None,
+            verdict="retired", rationale="Legacy cyclic row",
+            raw={"claim_id": "LQ3", "superseded_by": "LQ1"}, conn=conn,
+        )
+    trust_leg = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_leg)["claims"]}
+    assert trust_leg["LQ1"]["active"] is True
+    assert trust_leg["LQ2"]["active"] is True
+    assert evaluate_gate(state, rid_leg, draft="# Legacy\nLQ1.")["pass"] is False
+
+    run_f = state.create_run("Deferred drops frontier peel", "general_research")
+    rid_f = run_f["run_id"]
+    _resolve_board(state, rid_f)
+    register_claims(state, rid_f, {"claims": [
+        {"claim_id": "F0", "statement": "Revoked F0.", "evidence_kind": "analytical"},
+        {"claim_id": "F1", "statement": "Supported F1.", "evidence_kind": "analytical"},
+        {"claim_id": "F2", "statement": "Retrieved F2.", "evidence_kind": "retrieved"},
+        {"claim_id": "F3", "statement": "Empirical F3.", "evidence_kind": "empirical"},
+    ]})
+    fv_f = verify_run(state, rid_f, {"mode": "final", "draft": "# F\nF1 and F3."})["assignments"][0]
+    record_verdict(state, rid_f, {
+        "verifier_mode": "final", "verifier_task_id": fv_f["task_id"],
+        "verdict": "revise", "repair_kind": "presentation", "rationale": "F0 revoked.",
+        "confirmed_claim_ids": ["F1", "F3"],
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "F0", "reason": "F0 false"}],
+    })
+    retire_claims(state, rid_f, {"claim_ids": ["F0"], "reason": "F0->F1", "superseded_by": "F1"})
+    retire_claims(state, rid_f, {"claim_ids": ["F1"], "reason": "F1->F2", "superseded_by": "F2"})
+    retire_claims(state, rid_f, {"claim_ids": ["F2"], "reason": "F2->F3", "superseded_by": "F3"})
+    trust_f = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_f)["claims"]}
+    assert trust_f["F0"]["retired"] is True and trust_f["F0"]["active"] is False and trust_f["F0"]["superseded_by"] == ["F1"]
+    assert trust_f["F1"]["retired"] is False and trust_f["F1"]["active"] is True
+    assert trust_f["F2"]["retired"] is True and trust_f["F2"]["active"] is False
+    assert trust_f["F3"]["retired"] is False and trust_f["F3"]["active"] is True
+    fv_f2 = verify_run(state, rid_f, {"mode": "final", "draft": "# F\nF1 and F3 final."})["assignments"][0]
+    record_verdict(state, rid_f, {
+        "verifier_mode": "final", "verifier_task_id": fv_f2["task_id"],
+        "verdict": "pass", "repair_kind": "none", "rationale": "F1 and F3 confirmed.",
+        "confirmed_claim_ids": ["F1", "F3"],
+    })
+    assert evaluate_gate(state, rid_f, draft="# F\nF1 and F3 final.")["pass"] is True
+
+    record_verdict(state, rid_f, {
+        "verifier_mode": "local", "verdict": "revise", "repair_kind": "research",
+        "rationale": "F1 later refuted.",
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "F1", "reason": "F1 fails"}],
+    })
+    trust_f_rev = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_f)["claims"]}
+    assert trust_f_rev["F1"]["retired"] is False and trust_f_rev["F1"]["active"] is True
+    assert trust_f_rev["F0"]["retired"] is False and trust_f_rev["F0"]["active"] is True
+
+    run_s = state.create_run("Supersedes dependent staleness", "math")
+    rid_s = run_s["run_id"]
+    _resolve_board(state, rid_s)
+    register_claims(state, rid_s, {"claims": [
+        {"claim_id": "S1", "statement": "Base lemma S1.", "evidence_kind": "analytical"},
+        {"claim_id": "S2", "statement": "Corollary S2 from S1.", "evidence_kind": "analytical", "depends_on": ["S1"]},
+        {"claim_id": "S3", "statement": "Theorem S3 from S2.", "evidence_kind": "analytical", "depends_on": ["S2"]},
+    ]})
+    with pytest.raises(ValueError, match="cannot depend on a claim it supersedes"):
+        register_claims(state, rid_s, {"claims": [
+            {"claim_id": "S_self", "statement": "Self-eating.", "evidence_kind": "analytical", "depends_on": ["S1"], "supersedes": ["S1"]},
+        ]})
+    with pytest.raises(ValueError, match="cannot depend on a claim it supersedes"):
+        register_claims(state, rid_s, {"claims": [
+            {"claim_id": "S_trans", "statement": "Transitive-eating.", "evidence_kind": "analytical", "depends_on": ["S2"], "supersedes": ["S1"]},
+        ]})
+    register_claims(state, rid_s, {"claims": [
+        {"claim_id": "S1_v2", "statement": "Replacement S1_v2.", "evidence_kind": "analytical", "supersedes": ["S1"]},
+    ]})
+    fv_s = verify_run(state, rid_s, {"mode": "final", "draft": "# S\nS1_v2, S2, S3."})["assignments"][0]
+    record_verdict(state, rid_s, {
+        "verifier_mode": "final", "verifier_task_id": fv_s["task_id"],
+        "verdict": "pass", "repair_kind": "none", "rationale": "Verified.",
+        "confirmed_claim_ids": ["S1_v2", "S2", "S3"],
+    })
+    trust_s = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_s)["claims"]}
+    assert trust_s["S1"]["active"] is False and trust_s["S1"]["superseded_by"] == ["S1_v2"]
+    assert trust_s["S2"]["current_trust"] == "stale_dependency" and "superseded:S1" in trust_s["S2"]["blocked_by"]
+    assert trust_s["S3"]["current_trust"] == "stale_dependency" and "stale_dependency:S2" in trust_s["S3"]["blocked_by"]
+    gate_s = evaluate_gate(state, rid_s, draft="# S\nS1_v2, S2, S3.")
+    assert gate_s["pass"] is False and any("blocked_claims:" in b and "S2" in b for b in gate_s["blockers"])
+
+    retire_claims(state, rid_s, {"claim_ids": ["S1_v2"], "reason": "Drop replacement S1_v2"})
+    trust_s_after = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_s)["claims"]}
+    assert trust_s_after["S1"]["active"] is True
+    assert trust_s_after["S2"]["current_trust"] == "supported" and trust_s_after["S2"]["blocked_by"] == []
+    assert trust_s_after["S3"]["current_trust"] == "supported" and trust_s_after["S3"]["blocked_by"] == []
+
+    run_p = state.create_run("Mutual invalidation fixed-point guard", "math")
+    rid_p = run_p["run_id"]
+    _resolve_board(state, rid_p)
+    register_claims(state, rid_p, {"claims": [
+        {"claim_id": "PA", "statement": "Claim PA.", "evidence_kind": "analytical"},
+        {"claim_id": "PC", "statement": "Claim PC.", "evidence_kind": "analytical"},
+        {"claim_id": "PB", "statement": "Claim PB.", "evidence_kind": "analytical", "depends_on": ["PC"], "supersedes": ["PA"]},
+        {"claim_id": "PD", "statement": "Claim PD.", "evidence_kind": "analytical", "depends_on": ["PA"], "supersedes": ["PC"]},
+    ]})
+    fv_p = verify_run(state, rid_p, {"mode": "final", "draft": "# P\nPA PB PC PD."})["assignments"][0]
+    record_verdict(state, rid_p, {
+        "verifier_mode": "final", "verifier_task_id": fv_p["task_id"],
+        "verdict": "pass", "repair_kind": "none", "rationale": "All confirmed.",
+        "confirmed_claim_ids": ["PA", "PB", "PC", "PD"],
+    })
+    trust_p = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_p)["claims"]}
+    assert trust_p["PB"]["current_trust"] == "stale_dependency"
+    assert trust_p["PD"]["current_trust"] == "stale_dependency"
+    assert evaluate_gate(state, rid_p, draft="# P\nPA PB PC PD.")["pass"] is False

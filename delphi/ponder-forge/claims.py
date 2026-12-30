@@ -495,9 +495,11 @@ def _supersession_quarantine_error(old_kind: str, new_kind: str) -> str | None:
     return None
 
 
-def _depends_on_any(claims: dict[str, dict[str, Any]], start: str, targets: set[str]) -> bool:
+def _reaches_any(adj: dict[str, list[str]], start: str, targets: set[str]) -> bool:
+    if not targets:
+        return False
     visited: set[str] = set()
-    stack = list(claims.get(start, {}).get("depends_on") or [])
+    stack = list(adj.get(start) or [])
     while stack:
         node = stack.pop()
         if node in targets:
@@ -505,7 +507,7 @@ def _depends_on_any(claims: dict[str, dict[str, Any]], start: str, targets: set[
         if node in visited:
             continue
         visited.add(node)
-        stack.extend(claims.get(node, {}).get("depends_on") or [])
+        stack.extend(adj.get(node) or [])
     return False
 
 
@@ -675,6 +677,9 @@ def register_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, An
             sup_adj[item["claim_id"]] = list(item["supersedes"])
         _check_no_cycles(adj)
         _check_no_cycles(sup_adj)
+        for item in staged:
+            if item["supersedes"] and _reaches_any(adj, item["claim_id"], set(item["supersedes"])):
+                raise ValueError(f"claim {item['claim_id']} cannot depend on a claim it supersedes")
 
         for item in staged:
             store.create_assertion(
@@ -754,6 +759,12 @@ def retire_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]
         if blocked_open:
             raise ValueError(f"cannot retire claim with open challenge; resolve challenge first: {', '.join(blocked_open)}")
 
+        verdicts = store.list_rows("verification_verdicts", run_id, conn=conn)
+        already_retired = {
+            row["target_id"]: row
+            for row in verdicts
+            if row["target_type"] == "claim_retirement"
+        }
         by_id = {c["claim_id"]: c for c in prior_trust["claims"]}
         if superseded_by is not None:
             rep_claim = by_id[superseded_by]
@@ -761,19 +772,24 @@ def retire_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]
                 raise ValueError(f"superseded_by claim '{superseded_by}' is retired or inactive and cannot supersede")
             if rep_claim["current_trust"] in {"revoked", "suspended", "stale_dependency"}:
                 raise ValueError(f"superseded_by claim '{superseded_by}' is {rep_claim['current_trust']} and cannot supersede")
-            if _depends_on_any(claims, superseded_by, set(claim_ids)):
+            dep_adj = {cid: list(row["depends_on"]) for cid, row in claims.items()}
+            if _reaches_any(dep_adj, superseded_by, set(claim_ids)):
                 raise ValueError(f"superseded_by claim '{superseded_by}' depends on a claim being retired")
+            sup_graph: dict[str, list[str]] = {}
+            for new_cid, row in claims.items():
+                for old_cid in row.get("supersedes") or []:
+                    sup_graph.setdefault(old_cid, []).append(new_cid)
+            for old_cid, ret_row in already_retired.items():
+                ret_sup = json.loads(ret_row.get("raw_json") or "{}").get("superseded_by")
+                if isinstance(ret_sup, str) and ret_sup:
+                    sup_graph.setdefault(old_cid, []).append(ret_sup)
+            if _reaches_any(sup_graph, superseded_by, set(claim_ids)):
+                raise ValueError(f"superseded_by claim '{superseded_by}' creates a supersession cycle")
             rep_kind = claims[superseded_by]["evidence_kind"]
             for cid in claim_ids:
                 if q_err := _supersession_quarantine_error(claims[cid]["evidence_kind"], rep_kind):
                     raise ValueError(f"claim {superseded_by} cannot supersede {cid}: {q_err}")
 
-        verdicts = store.list_rows("verification_verdicts", run_id, conn=conn)
-        already_retired = {
-            row["target_id"]: row
-            for row in verdicts
-            if row["target_type"] == "claim_retirement"
-        }
         to_insert: list[str] = []
         for cid in claim_ids:
             existing_ret = already_retired.get(cid)
@@ -1361,35 +1377,53 @@ def evaluate_claim_trust(store, run_id: str, *, conn=None) -> dict[str, Any]:
             active_set |= added
 
     while True:
-        for cid, entry in derived.items():
-            entry["current_trust"] = base_trust[cid]
-            entry["blocked_by"] = []
-        changed = True
-        while changed:
-            changed = False
+        superseded_set: set[str] = set()
+        seen_superseded: set[frozenset[str]] = set()
+        while True:
             for cid, entry in derived.items():
-                if entry["current_trust"] in {"revoked", "suspended"}:
-                    continue
-                blockers: list[str] = []
-                for dep_id in entry["depends_on"]:
-                    dep = derived.get(dep_id)
-                    if dep is None:
-                        blockers.append(f"missing:{dep_id}")
-                    elif dep["current_trust"] in blocked_trust:
-                        blockers.append(f"{dep['current_trust']}:{dep_id}")
-                    elif dep_id in effective_retired:
-                        blockers.append(f"retired:{dep_id}")
-                    elif dep["evidence_kind"] == "meta_speculation" and entry["evidence_kind"] != "meta_speculation":
-                        blockers.append(f"meta_speculation_cannot_certify:{dep_id}")
-                    elif dep["evidence_kind"] == "format_contract" and entry["evidence_kind"] in SUBSTANTIVE_EVIDENCE_KINDS:
-                        blockers.append(f"format_contract_cannot_certify_substantive:{dep_id}")
-                    elif entry["evidence_kind"] == "analytical" and dep["evidence_kind"] == "empirical":
-                        blockers.append(f"empirical_cannot_certify_analytical:{dep_id}")
-                if blockers and (entry["current_trust"] != "stale_dependency" or entry["blocked_by"] != blockers):
-                    entry["current_trust"] = "stale_dependency"
-                    entry["blocked_by"] = blockers
-                    changed = True
-        active_termini = _active_termini(effective_retired)
+                entry["current_trust"] = base_trust[cid]
+                entry["blocked_by"] = []
+            changed = True
+            while changed:
+                changed = False
+                for cid, entry in derived.items():
+                    if entry["current_trust"] in {"revoked", "suspended"}:
+                        continue
+                    blockers: list[str] = []
+                    for dep_id in entry["depends_on"]:
+                        dep = derived.get(dep_id)
+                        if dep is None:
+                            blockers.append(f"missing:{dep_id}")
+                        elif dep["current_trust"] in blocked_trust:
+                            blockers.append(f"{dep['current_trust']}:{dep_id}")
+                        elif dep_id in effective_retired:
+                            blockers.append(f"retired:{dep_id}")
+                        elif dep_id in superseded_set:
+                            blockers.append(f"superseded:{dep_id}")
+                        elif dep["evidence_kind"] == "meta_speculation" and entry["evidence_kind"] != "meta_speculation":
+                            blockers.append(f"meta_speculation_cannot_certify:{dep_id}")
+                        elif dep["evidence_kind"] == "format_contract" and entry["evidence_kind"] in SUBSTANTIVE_EVIDENCE_KINDS:
+                            blockers.append(f"format_contract_cannot_certify_substantive:{dep_id}")
+                        elif entry["evidence_kind"] == "analytical" and dep["evidence_kind"] == "empirical":
+                            blockers.append(f"empirical_cannot_certify_analytical:{dep_id}")
+                    if blockers and (entry["current_trust"] != "stale_dependency" or entry["blocked_by"] != blockers):
+                        entry["current_trust"] = "stale_dependency"
+                        entry["blocked_by"] = blockers
+                        changed = True
+            active_termini = _active_termini(effective_retired)
+            next_superseded = {
+                old_cid
+                for old_cid, nexts in supersedes_rev.items()
+                if old_cid not in active_termini
+                and old_cid not in effective_retired
+                and any(_reaches_target(old_cid, nxt, effective_retired, active_termini) for nxt in nexts)
+            }
+            if next_superseded == superseded_set:
+                break
+            seen_superseded.add(frozenset(superseded_set))
+            if frozenset(next_superseded) in seen_superseded:
+                break
+            superseded_set = next_superseded
         next_effective: set[str] = set()
         deferred_drops: set[str] = set()
         for cid in effective_retired:
@@ -1400,14 +1434,23 @@ def evaluate_claim_trust(store, run_id: str, *, conn=None) -> dict[str, Any]:
                 deferred_drops.add(cid)
         if next_effective | deferred_drops != effective_retired:
             next_effective |= deferred_drops
+        elif deferred_drops:
+            frontier = {
+                cid for cid in deferred_drops
+                if retirements[cid].get("superseded_by") not in deferred_drops
+            }
+            if frontier:
+                next_effective |= deferred_drops - frontier
         if next_effective == effective_retired:
             break
         effective_retired = next_effective
 
-    final_active = _active_termini(effective_retired)
+    final_active = active_termini
     superseded_by_map: dict[str, list[str]] = {}
     for new_cid, new_entry in derived.items():
         for old_cid in new_entry.get("supersedes") or []:
+            if old_cid in final_active:
+                continue
             if _reaches_target(old_cid, new_cid, effective_retired, final_active):
                 superseded_by_map.setdefault(old_cid, []).append(new_cid)
     for cid in effective_retired:

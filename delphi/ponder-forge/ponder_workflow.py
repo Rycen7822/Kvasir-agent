@@ -491,7 +491,6 @@ def _normalize_claims(
 
     dep_adj: dict[str, list[str]] = {cid: list(c.get("depends_on") or []) for cid, c in existing_map.items()}
     sup_adj: dict[str, list[str]] = {cid: list(c.get("supersedes") or []) for cid, c in existing_map.items()}
-    out: list[dict[str, Any]] = []
     for s in staged:
         cid = s["claim_id"]
         acyclic_deps: list[str] = []
@@ -499,9 +498,14 @@ def _normalize_claims(
             if dep != cid and not _can_reach(dep_adj, dep, cid):
                 acyclic_deps.append(dep)
                 dep_adj.setdefault(cid, []).append(dep)
+        s["acyclic_deps"] = acyclic_deps
+    out: list[dict[str, Any]] = []
+    for s in staged:
+        cid = s["claim_id"]
+        acyclic_deps = s["acyclic_deps"]
         acyclic_sups: list[str] = []
         for sup in s["supersedes"]:
-            if sup != cid and not _can_reach(sup_adj, sup, cid):
+            if sup != cid and not _can_reach(sup_adj, sup, cid) and not _can_reach(dep_adj, cid, sup):
                 acyclic_sups.append(sup)
                 sup_adj.setdefault(cid, []).append(sup)
 
@@ -648,10 +652,28 @@ def _reconcile_verdict(
         repair_kind = "research" if blocking else "none"
     if mode == "check_report" and conf_status == "confirmed":
         if stage1_verdict is not None:
-            if verdict != stage1_verdict.get("verdict") or repair_kind != stage1_verdict.get("repair_kind"):
+            s1_v, s1_rk = stage1_verdict.get("verdict"), stage1_verdict.get("repair_kind")
+            if s1_v in _VERDICTS and s1_rk in _REPAIR_KINDS:
+                s1_vs, s2_vs = _VERDICT_STRICTNESS[s1_v], _VERDICT_STRICTNESS[verdict]
+                s1_rs, s2_rs = _REPAIR_STRICTNESS[s1_rk], _REPAIR_STRICTNESS[repair_kind]
+                if s2_vs > s1_vs or s2_rs > s1_rs or (s1_v == "pass" and blocking):
+                    if s1_vs > s2_vs:
+                        verdict = s1_v
+                    if s1_rs > s2_rs:
+                        repair_kind = s1_rk
+                    warnings.append(
+                        "fail_closed_confirmed_disagrees_with_stage1"
+                        if (s2_vs > s1_vs or s2_rs > s1_rs)
+                        else "fail_closed_confirmed_with_blocking_findings"
+                    )
+                    conf_status = "needs_correction"
+                elif s2_vs < s1_vs or s2_rs < s1_rs:
+                    warnings.append(f"fail_closed_confirmed_adopted_stage1:{verdict}/{repair_kind}->{s1_v}/{s1_rk}")
+                    verdict, repair_kind = s1_v, s1_rk
+            elif verdict != s1_v or repair_kind != s1_rk:
                 warnings.append("fail_closed_confirmed_disagrees_with_stage1")
                 conf_status = "needs_correction"
-            elif stage1_verdict.get("verdict") == "pass" and blocking:
+            elif s1_v == "pass" and blocking:
                 warnings.append("fail_closed_confirmed_with_blocking_findings")
                 conf_status = "needs_correction"
         elif initial_verdict == "pass" and blocking:

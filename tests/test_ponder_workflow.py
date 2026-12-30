@@ -1559,3 +1559,203 @@ def test_r3_workflow_base_helpers_cli_runtime_errors_safepath_and_quarantine(tmp
         {"kind": "managed_run", "run_id": "r_ok_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": 0.99},
         {"kind": "managed_run", "run_id": "r_ok_2", "status": "completed", "evidence_status": "verified", "exit_code": 0, "stdout_sha256": real_stdout_sha},
     ]
+
+
+def test_r5_check_report_reconcile_fail_closed_and_normalize_claims_dep_supersedes(tmp_path):
+    mod = _load_ponder_workflow()
+
+    weaker_pass, w1 = mod._reconcile_verdict(
+        {
+            "confirmation_status": "confirmed",
+            "verdict": "pass",
+            "repair_kind": "none",
+            "rationale": "Stage-1 rejection report passed audit.",
+            "findings": [],
+        },
+        None,
+        mode="check_report",
+        registered_claim_ids={"C1"},
+        stage1_verdict={"verdict": "revise", "repair_kind": "research"},
+    )
+    assert weaker_pass["confirmation_status"] == "confirmed"
+    assert weaker_pass["verdict"] == "revise"
+    assert weaker_pass["repair_kind"] == "research"
+    assert any("fail_closed_confirmed_adopted_stage1" in w for w in w1)
+
+    omitted_rk, w2 = mod._reconcile_verdict(
+        {
+            "confirmation_status": "confirmed",
+            "verdict": "revise",
+            "rationale": "Stage-1 rejection confirmed.",
+        },
+        None,
+        mode="check_report",
+        registered_claim_ids={"C1"},
+        stage1_verdict={"verdict": "revise", "repair_kind": "research"},
+    )
+    assert omitted_rk["confirmation_status"] == "confirmed"
+    assert omitted_rk["verdict"] == "revise"
+    assert omitted_rk["repair_kind"] == "research"
+    assert any("fail_closed_confirmed_adopted_stage1" in w for w in w2)
+
+    stricter_rk, w3 = mod._reconcile_verdict(
+        {
+            "confirmation_status": "confirmed",
+            "verdict": "revise",
+            "repair_kind": "research",
+            "rationale": "Needs deeper research.",
+        },
+        None,
+        mode="check_report",
+        registered_claim_ids={"C1"},
+        stage1_verdict={"verdict": "revise", "repair_kind": "presentation"},
+    )
+    assert stricter_rk["confirmation_status"] == "needs_correction"
+    assert stricter_rk["verdict"] == "revise"
+    assert stricter_rk["repair_kind"] == "research"
+    assert "fail_closed_confirmed_disagrees_with_stage1" in w3
+
+    mixed_a, wa = mod._reconcile_verdict(
+        {
+            "confirmation_status": "confirmed",
+            "verdict": "revise",
+            "repair_kind": "presentation",
+            "rationale": "Draft must be revised.",
+        },
+        None,
+        mode="check_report",
+        registered_claim_ids={"C1"},
+        stage1_verdict={"verdict": "inconclusive", "repair_kind": "research"},
+    )
+    assert mixed_a["confirmation_status"] == "needs_correction"
+    assert mixed_a["verdict"] == "revise"
+    assert mixed_a["repair_kind"] == "research"
+    assert "fail_closed_confirmed_disagrees_with_stage1" in wa
+
+    mixed_b, wb = mod._reconcile_verdict(
+        {
+            "confirmation_status": "confirmed",
+            "verdict": "inconclusive",
+            "repair_kind": "research",
+            "rationale": "Needs research.",
+        },
+        None,
+        mode="check_report",
+        registered_claim_ids={"C1"},
+        stage1_verdict={"verdict": "revise", "repair_kind": "presentation"},
+    )
+    assert mixed_b["confirmation_status"] == "needs_correction"
+    assert mixed_b["verdict"] == "revise"
+    assert mixed_b["repair_kind"] == "research"
+    assert "fail_closed_confirmed_disagrees_with_stage1" in wb
+
+    explicit_overturn, wo = mod._reconcile_verdict(
+        {
+            "confirmation_status": "needs_correction",
+            "verdict": "pass",
+            "repair_kind": "none",
+            "rationale": "Stage-1 objection was a false positive.",
+            "confirmed_claim_ids": ["C1"],
+        },
+        None,
+        mode="check_report",
+        registered_claim_ids={"C1"},
+        stage1_verdict={"verdict": "revise", "repair_kind": "research"},
+    )
+    assert explicit_overturn["confirmation_status"] == "needs_correction"
+    assert explicit_overturn["verdict"] == "pass"
+    assert explicit_overturn["repair_kind"] == "none"
+    assert not wo
+
+    norm = mod._normalize_claims(
+        [
+            {"claim_id": "N1", "statement": "Base N1.", "evidence_kind": "analytical"},
+            {"claim_id": "N2", "statement": "Depends N1.", "evidence_kind": "analytical", "depends_on": ["N1"]},
+            {"claim_id": "N3", "statement": "Bad direct sup.", "evidence_kind": "analytical", "depends_on": ["N1"], "supersedes": ["N1"]},
+            {"claim_id": "N4", "statement": "Bad trans sup.", "evidence_kind": "analytical", "depends_on": ["N2"], "supersedes": ["N1"]},
+        ],
+        default_report_id="rep1",
+        default_board_task_id="b1",
+        default_origins=[],
+        valid_board_ids={"b1"},
+        valid_report_ids={"rep1"},
+        valid_claim_ids=set(),
+        existing_claims={},
+    )
+    norm_by_id = {c["claim_id"]: c for c in norm}
+    assert "supersedes" not in norm_by_id["N3"]
+    assert "supersedes" not in norm_by_id["N4"]
+
+    project = tmp_path / "ponder-r5-stage2-failclosed"
+    state_dir, opened = _open_ponder_run(project, goal="Verify confirmed Stage-2 cannot fail open", effort="max")
+    run_id = opened["run_id"]
+    coord_step = 0
+
+    def mock_agent(*, prompt, schema, role, type_name, workspace, model):
+        nonlocal coord_step
+
+        async def _run():
+            nonlocal coord_step
+            if role == "Wave 0 Planner":
+                return {"tasks": [{"description": "Prove C1"}]}
+            if role.startswith("Coordinator"):
+                coord_step += 1
+                st = _delphi_call(project, state_dir, {"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id})
+                bid = st["task_board"][0]["id"]
+                if coord_step == 1:
+                    return {
+                        "action": "dispatch_wave",
+                        "tasks": [{"agent": "w1", "prompt": "Prove C1", "task_ids": [bid]}],
+                    }
+                if coord_step == 2:
+                    return {
+                        "action": "draft_and_verify",
+                        "board_updates": [{"id": bid, "resolution": "resolved"}],
+                    }
+                return {"action": "dispatch_wave", "tasks": [{"agent": "w2", "prompt": "Repair C1", "task_ids": [bid]}]}
+            if role == "W1 w1":
+                return {
+                    "summary": "Initial C1",
+                    "body": "# W1\nClaim C1.",
+                    "claims_extracted": [{"claim_id": "C1", "statement": "Base theorem C1.", "evidence_kind": "analytical"}],
+                }
+            if role.endswith("Synthesizer"):
+                return {"summary": "Draft", "draft_markdown": "# Draft\nClaims C1.\n"}
+            if role.endswith("Final Verifier"):
+                return {
+                    "verdict": "revise",
+                    "repair_kind": "research",
+                    "rationale": "C1 refuted by counterexample.",
+                    "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "Counterexample"}],
+                }
+            if role.endswith("Report Checker"):
+                return {
+                    "confirmation_status": "confirmed",
+                    "verdict": "pass",
+                    "repair_kind": "none",
+                    "rationale": "Stage-1 rejection report passed audit.",
+                    "findings": [],
+                }
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _MockHandle(_run(), f"r5-{role}")
+
+    res = asyncio.run(
+        mod.run_ponder_workflow(
+            {
+                **opened["workflow_args"],
+                "python": sys.executable,
+                "max_waves": 1,
+                "max_verify_rounds": 1,
+                "enable_stage2_check_report": True,
+            },
+            agent=mock_agent,
+            parallel=_mock_parallel,
+        )
+    )
+    assert res["ok"] is True
+    assert res["status"] == "partial"
+    assert res["reason"] == "budget_exhausted_during_research_repair"
+    st_end = _delphi_call(project, state_dir, {"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id})
+    assert st_end["claims_summary"]["needs_research_repair"] is True
+    assert st_end["claims_summary"]["claim_counts"].get("revoked") == 1
