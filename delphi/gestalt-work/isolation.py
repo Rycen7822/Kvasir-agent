@@ -1,9 +1,10 @@
 """Per-generation ephemeral home and OAuth-safe credential isolation for Gestalt-Work.
 
 Modeled on nanoclimb's isolated agent home staging: creates a disposable per-generation
-`TMPDIR` / `CLAUDE_CONFIG_DIR` / `NANOCODE_HOME`, copies only safe credential files as
-independent `0444` regular files (never symlinks), strips single-use OAuth refresh tokens
-when an access token is present, and excludes memory, session, history, and prompt files.
+`TMPDIR` / `CLAUDE_CONFIG_DIR` / `NANOCODE_HOME` (`0700`), copies only safe credential
+files as independent `0400` regular files (never symlinks), strips single-use OAuth
+refresh tokens when an access token is present, and excludes memory, session, history,
+and prompt files.
 """
 from dataclasses import dataclass
 import json
@@ -42,6 +43,16 @@ _ALLOWED_CREDENTIAL_MARKERS: tuple[str, ...] = (
     "login",
 )
 
+_STRIPPED_GIT_ENV: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_SUPER_PREFIX",
+)
+
 
 @dataclass(frozen=True)
 class IsolatedHome:
@@ -63,13 +74,30 @@ def is_safe_credential_entry(name: str) -> bool:
     return any(marker in lower for marker in _ALLOWED_CREDENTIAL_MARKERS)
 
 
-def sanitize_oauth_refresh_token(raw_bytes: bytes) -> tuple[bytes, bool]:
-    """Strip single-use OAuth refresh tokens when a non-empty access token is present.
+def _strip_refresh_tokens_recursive(node: object) -> bool:
+    changed = False
+    if isinstance(node, dict):
+        has_access = any(
+            isinstance(node.get(key), str) and node.get(key).strip()
+            for key in ("accessToken", "access_token")
+        )
+        if has_access:
+            for refresh_key in ("refreshToken", "refresh_token"):
+                if refresh_key in node:
+                    del node[refresh_key]
+                    changed = True
+        for val in node.values():
+            if _strip_refresh_tokens_recursive(val):
+                changed = True
+    elif isinstance(node, list):
+        for item in node:
+            if _strip_refresh_tokens_recursive(item):
+                changed = True
+    return changed
 
-    Strips:
-    - `claudeAiOauth.refreshToken` when `claudeAiOauth.accessToken` is a non-empty string.
-    - Top-level `refreshToken` and `refresh_token` when top-level `accessToken` or
-      `access_token` is a non-empty string.
+
+def sanitize_oauth_refresh_token(raw_bytes: bytes) -> tuple[bytes, bool]:
+    """Strip single-use OAuth refresh tokens recursively in any dict with a non-empty access token.
 
     Never fails on non-JSON or non-UTF-8 input; returns `(raw_bytes, False)` unchanged.
     """
@@ -79,31 +107,10 @@ def sanitize_oauth_refresh_token(raw_bytes: bytes) -> tuple[bytes, bool]:
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         return payload, False
 
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, (dict, list)):
         return payload, False
 
-    changed = False
-
-    oauth = parsed.get("claudeAiOauth")
-    if isinstance(oauth, dict):
-        nested_access = oauth.get("accessToken")
-        if isinstance(nested_access, str) and nested_access.strip():
-            if "refreshToken" in oauth:
-                del oauth["refreshToken"]
-                changed = True
-
-    top_access = parsed.get("accessToken")
-    if not isinstance(top_access, str) or not top_access.strip():
-        top_access = parsed.get("access_token")
-    if isinstance(top_access, str) and top_access.strip():
-        if "refreshToken" in parsed:
-            del parsed["refreshToken"]
-            changed = True
-        if "refresh_token" in parsed:
-            del parsed["refresh_token"]
-            changed = True
-
-    if not changed:
+    if not _strip_refresh_tokens_recursive(parsed):
         return payload, False
 
     pretty = json.dumps(parsed, indent=2, ensure_ascii=False).encode("utf-8")
@@ -118,11 +125,25 @@ def _nonempty_env_path(key: str) -> Path | None:
 
 
 def _stage_sanitized_credentials_copy(src: Path, dst: Path) -> bool:
-    """Copy `src` to `dst` as an independent `0444` regular file with refresh tokens stripped."""
+    """Copy `src` to `dst` as an independent `0400` regular file with refresh tokens stripped."""
     raw = src.read_bytes()
     out_bytes, stripped = sanitize_oauth_refresh_token(raw)
-    dst.write_bytes(out_bytes)
-    os.chmod(dst, 0o444)
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(out_bytes)
+            fh.flush()
+            os.fchmod(fh.fileno(), 0o400)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return stripped
 
 
@@ -200,10 +221,10 @@ def stage_isolated_agent_home(
     host_claude_dir: Path | None = None,
     host_nanocode_dir: Path | None = None,
 ) -> IsolatedHome:
-    """Create disposable per-gen dirs and stage sanitized read-only (`0444`) credential copies.
+    """Create disposable per-gen `0700` dirs and stage sanitized read-only (`0400`) credential copies.
 
     Only `<host_claude_dir>/.credentials.json` (if a regular file) and top-level safe
-    credential files inside `<host_nanocode_dir>` are copied as independent `0444` regular
+    credential files inside `<host_nanocode_dir>` are copied as independent `0400` regular
     files. Memory notes, `AGENTS.md`, `CLAUDE.md`, `gates.sqlite`, history, and session
     files are never copied.
     """
@@ -213,9 +234,11 @@ def stage_isolated_agent_home(
     nanocode_home = root / "nanocode_home"
     claude_config_dir = root / "claude_config"
     tmp_dir = root / "tmp"
-    nanocode_home.mkdir(parents=True, exist_ok=True)
-    claude_config_dir.mkdir(parents=True, exist_ok=True)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    for subdir in (nanocode_home, claude_config_dir, tmp_dir):
+        subdir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(subdir, 0o700)
 
     explicit_host_home = Path(host_home).expanduser() if host_home is not None else None
     resolved_home = (
@@ -249,10 +272,14 @@ def stage_isolated_agent_home(
         src_creds = resolved_claude / ".credentials.json"
         if src_creds.is_file():
             dst_creds = claude_config_dir / ".credentials.json"
-            stripped = _stage_sanitized_credentials_copy(src_creds, dst_creds)
-            copied_credentials.append(str(dst_creds))
-            if stripped:
-                stripped_refresh_tokens += 1
+            try:
+                stripped = _stage_sanitized_credentials_copy(src_creds, dst_creds)
+            except OSError:
+                stripped = None
+            if stripped is not None:
+                copied_credentials.append(str(dst_creds))
+                if stripped:
+                    stripped_refresh_tokens += 1
 
     if resolved_nanocode is not None and resolved_nanocode.is_dir():
         try:
@@ -298,5 +325,7 @@ def isolated_env(
     env["CLAUDE_CONFIG_DIR"] = str(home.claude_config_dir)
     env["NANOCODE_HOME"] = str(home.nanocode_home)
     if git_ceiling is not None:
+        for key in _STRIPPED_GIT_ENV:
+            env.pop(key, None)
         env["GIT_CEILING_DIRECTORIES"] = str(Path(git_ceiling).expanduser())
     return env

@@ -1,0 +1,638 @@
+"""Regression tests for Gestalt-Work backend storage, CLI, Git, isolation, and referee hardening."""
+from __future__ import annotations
+
+import importlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+import typing
+
+import pytest
+
+from kvasir_agent.api import call_tool
+
+_STORE_MOD = importlib.import_module("delphi.gestalt-work.store")
+_GIT_MOD = importlib.import_module("delphi.gestalt-work.git_integration")
+_ISO_MOD = importlib.import_module("delphi.gestalt-work.isolation")
+_REF_MOD = importlib.import_module("delphi.gestalt-work.referee")
+_RELAY_EVAL_MOD = importlib.import_module("delphi.gestalt-work.relay_eval")
+_DELPHI_CLI = Path(__file__).resolve().parents[1] / "delphi" / "cli.py"
+
+
+def _delphi(project: Path, action: str, **kwargs) -> dict:
+    return call_tool("ka_delphi", {"project": str(project), "workflow": "gestalt_work", "action": action, **kwargs})
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True, check=True)
+
+
+def _init_git_repo(path: Path, files: dict[str, str] | None = None) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q")
+    _git(path, "config", "user.email", "test@example.com")
+    _git(path, "config", "user.name", "Test")
+    (path / ".gitignore").write_text(".kvasir/\n.work/\nKvasir-agent/\n", encoding="utf-8")
+    for rel, content in (files or {"app.py": "X = 1\n"}).items():
+        fp = path / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(content, encoding="utf-8")
+    _git(path, "add", ".")
+    _git(path, "commit", "-q", "-m", "init")
+    return path
+
+
+def _run_gestalt_cli(project: Path, *argv: str) -> tuple[int, dict]:
+    state_dir = project / ".kvasir" / "delphi"
+    proc = subprocess.run(
+        [sys.executable, str(_DELPHI_CLI), "--state-dir", str(state_dir), "gestalt-work", *argv],
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def test_git_verify_pgid_reaping_on_timeout_and_no_redundant_lock_reverify(tmp_path):
+    project = _init_git_repo(tmp_path / "pgid-proj")
+    opened = _delphi(
+        project,
+        "open",
+        mode="hard",
+        goal="Verify pgid reaping",
+        request_id="open-pgid",
+        input={"worker_count": 2, "workspace_mode": "git"},
+    )
+    run_id = opened["run_id"]
+    wt = _GIT_MOD.create_worktree(project, run_id, "s1-g1")
+    repo = Path(wt["repo_dir"])
+
+    (repo / "app.py").write_text("X = 2\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-q", "-m", "change x")
+
+    # Background child holds stdout open; process-group reaping must return promptly on timeout.
+    t0 = time.monotonic()
+    res = _GIT_MOD.locked_merge(
+        project,
+        run_id,
+        "s1-g1",
+        repo,
+        verify_cmd="(sleep 30 & echo started; sleep 30)",
+        verify_timeout=1,
+    )
+    elapsed = time.monotonic() - t0
+    assert not res["ok"] and res.get("verify_failed") and res.get("timed_out")
+    assert res["returncode"] == 124
+    assert elapsed < 8.0, f"Timed-out verify_cmd hung waiting on background child: {elapsed:.2f}s"
+
+    # Verify runs exactly once on a clean fast-forward merge (never redundantly under lock).
+    counter = tmp_path / "verify_runs.txt"
+    ok_res = _GIT_MOD.locked_merge(
+        project,
+        run_id,
+        "s1-g1",
+        repo,
+        verify_cmd=f"echo run >> {counter}",
+        verify_timeout=10,
+    )
+    assert ok_res["ok"]
+    assert len(counter.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_isolation_permissions_0700_0400_nested_oauth_git_env_and_oserror_resilience(tmp_path):
+    host_home = tmp_path / "host_home"
+    host_claude = host_home / ".claude"
+    host_nano = host_home / ".nanocode"
+    host_claude.mkdir(parents=True)
+    host_nano.mkdir(parents=True)
+
+    (host_claude / ".credentials.json").write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "acc-claude",
+                    "refreshToken": "ref-camel",
+                    "refresh_token": "ref-snake",
+                },
+                "providers": {
+                    "anthropic": {"access_token": "acc-anth", "refresh_token": "ref-anth"},
+                    "list_entries": [{"accessToken": "acc-list", "refreshToken": "ref-list"}],
+                    "refresh_only": {"refresh_token": "keep-no-access"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (host_nano / "auth.json").write_text(
+        json.dumps({"openai": {"access_token": "acc-oa", "refresh_token": "ref-oa"}}),
+        encoding="utf-8",
+    )
+
+    home_root = tmp_path / "iso_home"
+    iso = _ISO_MOD.stage_isolated_agent_home(home_root, host_home=host_home)
+    for d in (iso.root, iso.tmp_dir, iso.claude_config_dir, iso.nanocode_home):
+        assert stat.S_IMODE(os.lstat(d).st_mode) == 0o700
+
+    staged_claude = iso.claude_config_dir / ".credentials.json"
+    staged_nano = iso.nanocode_home / "auth.json"
+    assert stat.S_IMODE(os.lstat(staged_claude).st_mode) == 0o400
+    assert stat.S_IMODE(os.lstat(staged_nano).st_mode) == 0o400
+
+    cdata = json.loads(staged_claude.read_text(encoding="utf-8"))
+    assert "refreshToken" not in cdata["claudeAiOauth"]
+    assert "refresh_token" not in cdata["claudeAiOauth"]
+    assert "refresh_token" not in cdata["providers"]["anthropic"]
+    assert "refreshToken" not in cdata["providers"]["list_entries"][0]
+    assert cdata["providers"]["refresh_only"]["refresh_token"] == "keep-no-access"
+
+    ndata = json.loads(staged_nano.read_text(encoding="utf-8"))
+    assert ndata["openai"] == {"access_token": "acc-oa"}
+
+    # isolated_env strips GIT_DIR/GIT_WORK_TREE etc. when git_ceiling is set.
+    env = _ISO_MOD.isolated_env(
+        iso,
+        git_ceiling=tmp_path,
+        base_env={
+            "PATH": "/usr/bin",
+            "GIT_DIR": "/tmp/evil.git",
+            "GIT_WORK_TREE": "/tmp/evil",
+            "GIT_INDEX_FILE": "/tmp/idx",
+            "GIT_COMMON_DIR": "/tmp/common",
+        },
+    )
+    assert env["GIT_CEILING_DIRECTORIES"] == str(tmp_path)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+        assert key not in env
+
+    # Unreadable .credentials.json must not crash generation startup.
+    if os.geteuid() != 0:
+        unreadable_claude = host_claude / ".credentials.json"
+        os.chmod(unreadable_claude, 0o000)
+        try:
+            iso2 = _ISO_MOD.stage_isolated_agent_home(tmp_path / "iso_home_2", host_home=host_home)
+            assert not (iso2.claude_config_dir / ".credentials.json").exists()
+            assert (iso2.nanocode_home / "auth.json").is_file()
+        finally:
+            os.chmod(unreadable_claude, 0o600)
+
+    _ISO_MOD.cleanup_isolated_home(home_root)
+    _ISO_MOD.cleanup_isolated_home(tmp_path / "iso_home_2")
+
+
+def test_cli_merge_enforces_stored_verify_cmd_against_override_bypass(tmp_path):
+    project = _init_git_repo(tmp_path / "cli-bypass")
+    stored_cmd = f"{sys.executable} -c 'import app; assert app.X == 1'"
+    opened = _delphi(
+        project,
+        "open",
+        mode="hard",
+        goal="Enforce verify_cmd",
+        request_id="open-verify",
+        input={"worker_count": 2, "workspace_mode": "git", "verify_cmd": stored_cmd},
+    )
+    run_id = opened["run_id"]
+    wt = _GIT_MOD.create_worktree(project, run_id, "s1-g1")
+    repo = Path(wt["repo_dir"])
+
+    (repo / "app.py").write_text("X = 999\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-q", "-m", "break invariant")
+
+    for bad_override in ("", "true", "   "):
+        rc, res = _run_gestalt_cli(
+            project,
+            "merge",
+            "--project",
+            str(project),
+            "--run-id",
+            run_id,
+            "--agent-id",
+            "s1-g1",
+            "--repo-dir",
+            str(repo),
+            "--verify-cmd",
+            bad_override,
+        )
+        assert rc == 1 and not res["ok"]
+        assert "verify_cmd" in res.get("error", "")
+
+    # Exact matching --verify-cmd runs the authoritative stored gate and blocks broken code.
+    rc_exact, res_exact = _run_gestalt_cli(
+        project,
+        "merge",
+        "--project",
+        str(project),
+        "--run-id",
+        run_id,
+        "--agent-id",
+        "s1-g1",
+        "--repo-dir",
+        str(repo),
+        "--verify-cmd",
+        stored_cmd,
+    )
+    assert rc_exact == 1 and res_exact.get("verify_failed") is True
+
+
+def test_git_rmtree_does_not_chmod_symlink_targets_and_handles_dangling_symlinks(tmp_path):
+    project = _init_git_repo(tmp_path / "symlink-proj")
+    opened = _delphi(
+        project,
+        "open",
+        mode="hard",
+        goal="Safe rmtree",
+        request_id="open-sym",
+        input={"worker_count": 2, "workspace_mode": "git"},
+    )
+    run_id = opened["run_id"]
+    wt = _GIT_MOD.create_worktree(project, run_id, "s1-g1")
+    repo = Path(wt["repo_dir"])
+
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    os.chmod(outside, 0o400)
+
+    ro_dir = repo / "ro_sub"
+    ro_dir.mkdir()
+    os.symlink(outside, ro_dir / "link_outside")
+    os.symlink(tmp_path / "does_not_exist", ro_dir / "dangling_link")
+    os.chmod(ro_dir, 0o500)
+
+    cleaned = _GIT_MOD.cleanup_worktree(project, run_id, "s1-g1")
+    assert cleaned["removed"] is True
+    assert not repo.exists()
+    assert stat.S_IMODE(os.lstat(outside).st_mode) == 0o400
+
+
+def test_git_merge_fast_fails_stale_before_verify_checks_head_toctou_and_probes_renames(tmp_path):
+    base_a = "line1\nline2\nline3\nline4\nVAL = 1\n"
+    project = _init_git_repo(tmp_path / "toctou-proj", {"a.py": base_a, "café.py": "C = 1\n"})
+    opened = _delphi(
+        project,
+        "open",
+        mode="hard",
+        goal="Merge TOCTOU and rename probe",
+        request_id="open-toctou-git",
+        input={"worker_count": 3, "workspace_mode": "git"},
+    )
+    run_id = opened["run_id"]
+    r1 = Path(_GIT_MOD.create_worktree(project, run_id, "s1-g1")["repo_dir"])
+    r2 = Path(_GIT_MOD.create_worktree(project, run_id, "s2-g1")["repo_dir"])
+    r3 = Path(_GIT_MOD.create_worktree(project, run_id, "s3-g1")["repo_dir"])
+
+    # s1-g1 renames a.py -> b.py with a conflicting edit and edits café.py, then merges.
+    _git(r1, "mv", "a.py", "b.py")
+    (r1 / "b.py").write_text("line1\nline2\nline3\nline4\nVAL = 2\n", encoding="utf-8")
+    (r1 / "café.py").write_text("C = 2\n", encoding="utf-8")
+    _git(r1, "add", "b.py", "café.py")
+    _git(r1, "commit", "-q", "-m", "rename a->b+edit and edit cafe")
+    assert _GIT_MOD.locked_merge(project, run_id, "s1-g1", r1)["ok"]
+
+    # s2-g1 edits only a.py first (rename/modify conflict alone must not short-circuit as diff_disjoint).
+    (r2 / "a.py").write_text("line1\nline2\nline3\nline4\nVAL = 99\n", encoding="utf-8")
+    _git(r2, "add", "a.py")
+    _git(r2, "commit", "-q", "-m", "edit a")
+    marker = tmp_path / "verify_ran_on_stale.txt"
+    m2 = _GIT_MOD.locked_merge(
+        project,
+        run_id,
+        "s2-g1",
+        r2,
+        verify_cmd=f"echo ran > {marker}",
+    )
+    assert not m2["ok"] and m2.get("needs_rebase") is True
+    assert not marker.exists(), "verify_cmd must not run when repo is already behind origin"
+    assert "a.py" in m2["overlapping_files"]
+    assert "b.py" in m2["conflicting_files"]
+
+    # Non-ASCII filename conflict must stay unquoted via core.quotePath=false.
+    (r2 / "café.py").write_text("C = 99\n", encoding="utf-8")
+    _git(r2, "add", "café.py")
+    _git(r2, "commit", "-q", "-m", "edit cafe")
+    m2_utf8 = _GIT_MOD.locked_merge(project, run_id, "s2-g1", r2)
+    assert not m2_utf8["ok"] and m2_utf8.get("needs_rebase") is True
+    assert "café.py" in m2_utf8["overlapping_files"]
+    assert "café.py" in m2_utf8["conflicting_files"]
+
+    # s3-g1 shifts HEAD during verify_cmd -> locked_merge must reject HEAD TOCTOU.
+    _git(r3, "fetch", "origin")
+    _git(r3, "rebase", f"origin/gestalt/{run_id}")
+    (r3 / "c.py").write_text("Z = 1\n", encoding="utf-8")
+    _git(r3, "add", "c.py")
+    _git(r3, "commit", "-q", "-m", "c1")
+    toctou_cmd = "echo 'Z = 2' > c.py && git add c.py && git commit -q -m sneaky"
+    m3 = _GIT_MOD.locked_merge(project, run_id, "s3-g1", r3, verify_cmd=toctou_cmd)
+    assert not m3["ok"] and "HEAD changed" in m3.get("error", "")
+
+    # _probe_rebase_contention degrades cleanly on SubprocessError instead of crashing.
+    orig_git = _GIT_MOD._git
+
+    def _boom(*_a, **_kw):
+        raise subprocess.TimeoutExpired(cmd="git", timeout=1)
+
+    _GIT_MOD._git = _boom
+    try:
+        fallback = _GIT_MOD._probe_rebase_contention(r2, "deadbeef", "cafebabe")
+        assert fallback == {"overlapping_files": [], "conflicting_files": [], "probe_mode": "unavailable"}
+    finally:
+        _GIT_MOD._git = orig_git
+
+
+def test_store_open_does_not_hold_sqlite_lock_during_on_create_and_cleans_up_on_failure(tmp_path):
+    project = tmp_path / "open-lock-proj"
+    project.mkdir()
+    store = _STORE_MOD.GestaltStore(str(project))
+    store.initialize()
+
+    entered = threading.Event()
+    release = threading.Event()
+    created_dir_holder: list[Path] = []
+    open_result: dict = {}
+
+    def slow_on_create(run_id: str) -> dict:
+        d = project / ".work" / "gestalt-work" / run_id / "relay"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "ro.txt").write_text("data", encoding="utf-8")
+        os.chmod(d / "ro.txt", 0o444)
+        created_dir_holder.append(d)
+        entered.set()
+        release.wait(timeout=10)
+        return {"relay_dir": str(d)}
+
+    t = threading.Thread(
+        target=lambda: open_result.update(
+            store.open("req-slow-open", "Slow open", 2, mode="hard", config={"workspace_mode": "files"}, on_create=slow_on_create)
+        )
+    )
+    t.start()
+    assert entered.wait(timeout=5)
+
+    # While slow_on_create is blocked, concurrent SQLite write transactions must NOT block or time out.
+    other = store.open("req-concurrent-fast", "Fast concurrent open", 2, mode="hard", config={"workspace_mode": "files"})
+    assert other["run_id"]
+    release.set()
+    t.join(timeout=10)
+    assert open_result["run_id"] != other["run_id"]
+
+    # Idempotent retry must return cached result without invoking on_create again.
+    called = []
+    retry = store.open(
+        "req-slow-open",
+        "Slow open",
+        2,
+        mode="hard",
+        config={"workspace_mode": "files"},
+        on_create=lambda rid: called.append(rid) or {},
+    )
+    assert retry["idempotent"] is True and retry["run_id"] == open_result["run_id"]
+    assert called == []
+
+    # Failed commit after on_create cleans up created read-only directories.
+    leaked_paths: list[Path] = []
+
+    def fail_on_create_race(run_id: str) -> dict:
+        d = project / ".work" / "gestalt-work" / run_id / "relay"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "locked.txt"
+        f.write_text("ro", encoding="utf-8")
+        os.chmod(f, 0o444)
+        leaked_paths.append(d.parent)
+        # Simulate another writer committing a conflicting receipt under the same request_id before mutate() runs.
+        with store.connect(write=True) as conn:
+            conn.execute(
+                "insert into receipts(scope,request_id,input_json,result_json) values(?,?,?,?)",
+                ("", "req-race-fail", "different-input", "{}"),
+            )
+        return {"relay_dir": str(d)}
+
+    with pytest.raises(ValueError, match="request_id already belongs"):
+        store.open("req-race-fail", "Will fail commit", 2, mode="hard", config={"workspace_mode": "files"}, on_create=fail_on_create_race)
+    assert leaked_paths and not leaked_paths[0].exists()
+
+
+def test_store_ro_queries_survive_pre_migration_schema(tmp_path):
+    project = tmp_path / "legacy-db-proj"
+    project.mkdir()
+    store = _STORE_MOD.GestaltStore(str(project))
+    store.root.mkdir(parents=True, exist_ok=True)
+
+    # Create a minimal pre-SMAT/pre-migration SQLite DB without newer columns or tables.
+    conn = sqlite3.connect(store.db_path)
+    conn.executescript(
+        """
+        create table runs (
+            run_id text primary key, project text not null, goal text not null,
+            worker_count integer not null, status text not null,
+            final_path text, reason text, created_ns integer not null,
+            mode text not null default 'hard', phase text not null default 'exploring',
+            config_json text not null default '{}'
+        );
+        create table workers (
+            run_id text not null, agent_id text not null, ordinal integer not null,
+            status text not null, host_agent_id text, file_path text not null,
+            receipt_path text not null, workspace text not null, scratch text not null,
+            collected_publication text, primary key(run_id, agent_id)
+        );
+        create table tasks (
+            task_id text primary key, run_id text not null, title text not null,
+            title_key text not null, description text not null, output_scope text not null,
+            state text not null, owner text, claim_version integer not null default 0,
+            publication_id text, created_ns integer not null
+        );
+        create table publications (
+            publication_id text primary key, run_id text not null, agent_id text not null,
+            kind text not null, task_id text, summary text not null, limitations text not null,
+            detail_path text, files_json text not null, sequence integer not null
+        );
+        create table events (
+            sequence integer primary key autoincrement, run_id text not null,
+            actor text not null, kind text not null, payload_json text not null,
+            created_ns integer not null
+        );
+        create table relay_evals (
+            eval_id text primary key, run_id text not null, agent_id text not null,
+            slot_idx integer not null, wave integer not null, score real not null,
+            keep_hash text not null, improved_leg integer not null,
+            improved_global integer not null, duration_ms integer not null,
+            candidate_dir text, created_ns integer not null
+        );
+        """
+    )
+    conn.execute(
+        "insert into runs values('run_leg', ?, 'Legacy goal', 2, 'active', NULL, NULL, 1, 'hard', 'exploring', '{\"baseline_hash\":\"h0\",\"baseline_score\":10.0}')",
+        (str(project.resolve()),),
+    )
+    conn.execute(
+        "insert into tasks values('t1', 'run_leg', 'Done task', 'done task', '', '[]', 'done', 'w1', 1, NULL, 1)"
+    )
+    conn.execute(
+        "insert into tasks values('t2', 'run_leg', 'Queued task', 'queued task', '', '[]', 'queued', NULL, 0, NULL, 2)"
+    )
+    conn.execute(
+        "insert into publications values('p1', 'run_leg', 'w1', 'FACT', NULL, 'legacy fact', '', NULL, '[]', 1)"
+    )
+    conn.execute(
+        "insert into relay_evals values('e1', 'run_leg', 's1-g1', 1, 1, 5.0, 'h1', 1, 0, 10, NULL, 1)"
+    )
+    conn.commit()
+    conn.close()
+
+    st = store.status("run_leg")
+    assert st["known_coverage"]["fact_count"] == 1
+    assert st["known_coverage"]["curated_inactive_count"] == 0
+    assert st["known_coverage"]["completed_tasks"][0]["merge_commit"] is None
+    assert st["generation_stats"]["ready_tasks"] == 1
+
+    found = store.search_publications("run_leg", query="legacy")
+    assert found["total_matches"] == 1
+
+    assert store.relay_pair_deterministic("run_leg", "h1", "exact-digest") is False
+
+
+def test_store_rejected_mirage_not_left_at_rank1_and_must_not_regress_rejected(tmp_path):
+    project = tmp_path / "mirage-proj"
+    project.mkdir()
+    (project / "solver.py").write_text("MODE = 'base'\n", encoding="utf-8")
+    counter_file = tmp_path / "counts.json"
+    counter_file.write_text("{}", encoding="utf-8")
+    (project / "eval.py").write_text(
+        "import json, pathlib, solver\n"
+        f"cf = pathlib.Path({str(counter_file)!r})\n"
+        "c = json.loads(cf.read_text())\n"
+        "m = solver.MODE\n"
+        "n = c.get(m, 0)\n"
+        "c[m] = n + 1\n"
+        "cf.write_text(json.dumps(c))\n"
+        "score = 100.0 if m == 'base' else [40.0, 115.0, 118.0][min(n, 2)]\n"
+        "print(f'kvasir_score={score}')\n",
+        encoding="utf-8",
+    )
+
+    # Unsupported must_not_regress_gates fails clearly instead of becoming a silent no-op.
+    with pytest.raises(ValueError, match="must_not_regress_gates"):
+        _STORE_MOD.normalize_promotion_gate(
+            {"confirm_runs": 2, "must_not_regress_gates": {"latency_ms": {"direction": "minimize", "threshold": 50.0}}}
+        )
+
+    # typing.get_type_hints works cleanly now that Any is imported.
+    hints = typing.get_type_hints(_STORE_MOD.normalize_promotion_gate)
+    assert "raw" in hints
+
+    opened = _delphi(
+        project,
+        "open",
+        mode="relay_climb",
+        goal="Reject noisy mirage from top_candidates",
+        request_id="open-mirage",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{sys.executable} eval.py",
+            "direction": "minimize",
+            "worker_count": 2,
+            "promotion_gate": {"confirm_runs": 2, "min_se_multiple": 1.0, "prior_spread": 5.0},
+        },
+    )
+    assert opened["ok"], opened
+    run_id = opened["run_id"]
+    base_hash = opened["config"]["baseline_hash"]
+    assert _delphi(project, "prepare", run_id=run_id, agent_id="s1-g1", request_id="p-m1")["ok"]
+    staged = _RELAY_EVAL_MOD.stage_relay_leg(project, run_id, "s1-g1")
+    (Path(staged["work_dir"]) / "solver.py").write_text("MODE = 'mirage'\n", encoding="utf-8")
+
+    res = _RELAY_EVAL_MOD.evaluate_relay_candidate(project, run_id, "s1-g1")
+    assert res["ok"] and not res["improved_global"]
+    assert res["promotion_decision"]["status"] == "reject"
+
+    summary = _STORE_MOD.GestaltStore(str(project)).relay_summary(run_id)
+    assert summary["top_candidates"][0]["keep_hash"] == base_hash
+    assert summary["top_candidates"][0]["score"] == pytest.approx(100.0)
+
+
+def test_store_contention_window_recruit_validation_slot_ordinal_and_ready_task_ids(tmp_path):
+    project = tmp_path / "store-misc-proj"
+    project.mkdir()
+    store = _STORE_MOD.GestaltStore(str(project))
+
+    run_a = store.open("open-a", "Run A", 3, mode="hard", config={"workspace_mode": "files"})["run_id"]
+    run_b = store.open("open-b", "Run B", 2, mode="hard", config={"workspace_mode": "files"})["run_id"]
+
+    # Hard mode _SLOT_GEN_RE: reserve slot s3-g1 waking before s2 keeps ordinal=3, and s1-g2 after not_started keeps ordinal=1 gen=2.
+    w1 = store.prepare(run_a, "p-s1g1", "s1-g1")
+    assert w1["ordinal"] == 1 and w1["generation"] == 1
+    store.record(run_a, "r-s1g1", "s1-g1", "not_started", None)
+    w1_retry = store.prepare(run_a, "p-s1g2", "s1-g2")
+    assert w1_retry["ordinal"] == 1 and w1_retry["generation"] == 2
+    store.record(run_a, "r-s1g2", "s1-g2", "started", "host-1")
+    w3 = store.prepare(run_a, "p-s3g1", "s3-g1")
+    assert w3["ordinal"] == 3 and w3["generation"] == 1
+    store.record(run_a, "r-s3g1", "s3-g1", "started", "host-3")
+
+    # Contention window must count per-run events, not global AUTOINCREMENT sequence numbers across concurrent runs.
+    with store.connect(write=True) as conn:
+        store._event(conn, run_a, "s1-g2", "merge_needs_rebase", {"agent_id": "s1-g2", "overlapping_files": ["hot.py"], "conflicting_files": ["hot.py"]})
+        for i in range(45):
+            store._event(conn, run_b, "parent", "noise", {"i": i})
+        store._event(conn, run_a, "s3-g1", "merge_needs_rebase", {"agent_id": "s3-g1", "overlapping_files": ["hot.py"], "conflicting_files": ["hot.py"]})
+    st_a = store.status(run_a)
+    assert len(st_a["contention_alerts"]) == 1
+    assert st_a["contention_alerts"][0]["path"] == "hot.py"
+    assert st_a["contention_alerts"][0]["colliding_peers"] == ["s1-g2", "s3-g1"]
+
+    # Recruit rejects claimed tasks and claim_recruit is gated on phase == 'exploring'.
+    t_claimed = store.task_action(run_a, "res-1", {"op": "reserve", "agent_id": "s1-g2", "title": "Claimed slice"})["task"]
+    with pytest.raises(ValueError, match="queued"):
+        store.request_recruit(run_a, "rec-bad", {"op": "recruit", "agent_id": "s1-g2", "task_id": t_claimed["task_id"], "handoff_note": "ghost"})
+
+    t_queued = store.task_action(run_a, "cr-q", {"op": "create", "agent_id": "s1-g2", "title": "Queued slice"})["task"]
+    rec_ok = store.request_recruit(run_a, "rec-ok", {"op": "recruit", "agent_id": "s1-g2", "task_id": t_queued["task_id"], "handoff_note": "take queued"})
+    assert rec_ok["state"] == "open"
+    store.set_phase(run_a, "ph-land", {"op": "set_phase", "agent_id": "parent", "phase": "landing", "reason": "wrapping up"})
+    with pytest.raises(ValueError, match="phase"):
+        store.claim_recruit(run_a, "cl-rec-land", {"op": "claim_recruit", "agent_id": "parent", "assigned_agent_id": "s2-g1"})
+
+    # _ready_task_ids filters readiness in SQL before LIMIT 50 (finds ready task #52 behind 51 blocked tasks).
+    items = [{"id": "root", "title": "Blocking root"}]
+    for i in range(52):
+        items.append({"id": f"blocked_{i}", "title": f"Blocked {i}", "depends_on": ["root"]})
+    items.append({"id": "late_ready", "title": "Late independent ready task"})
+    batch_res = store.task_action(run_b, "b-dag", {"op": "batch", "items": items})
+    store.prepare(run_b, "pb1", "s1-g1")
+    store.record(run_b, "rb1", "s1-g1", "started", "hb1")
+    # Claim root so root is no longer queued; all 52 blocked_* are queued-but-blocked; late_ready is queued & ready!
+    store.task_action(run_b, "cl-root", {"op": "claim", "agent_id": "s1-g1", "task_id": batch_res["task_ids"]["root"]})
+    alerts_b = store.alerts(run_b, "s1-g1")
+    assert batch_res["task_ids"]["late_ready"] in alerts_b["ready_task_ids"]
+
+
+def test_referee_budget_redaction_and_fail_closed_missing_score():
+    # Embedded USD and structured budget fields must not leak numbers in either snippet or diff.
+    cases = [
+        ("spent=$12.50 meta.cost_usd=12.50 cost_usd = 12.50", ["$12.50", "12.50", "cost_usd"]),
+        ('{"cost_usd": 12.50, "remaining_usd": "42.5"}', ["12.50", "42.5", "cost_usd", "remaining_usd"]),
+        ("remaining_usd: 42.5 and budget.reached: true keeps $PATH", ["42.5", "remaining_usd", "budget.reached"]),
+    ]
+    for raw, forbidden in cases:
+        snip = _REF_MOD.sanitize_snippet(raw)
+        diff = _REF_MOD.sanitize_diff_text(raw)
+        for token in forbidden:
+            assert token not in snip, f"{token!r} leaked in snippet: {snip!r}"
+            assert token not in diff, f"{token!r} leaked in diff: {diff!r}"
+    assert "$PATH" in _REF_MOD.sanitize_snippet("remaining_usd: 42.5 keeps $PATH")
+
+    # Missing plateau_score fails closed even when plateau_threshold <= 50.
+    v_missing = _REF_MOD.parse_referee_verdict({"decision": "RESET", "reason": "no score"}, threshold=0)
+    assert v_missing["decision"] == "CONTINUE"
+    assert v_missing["should_reset"] is False
+    assert "missing plateau_score" in v_missing["reason"]
+
+    # extract_json_object handles adversarial braces quickly without O(N^2) blowup.
+    t0 = time.monotonic()
+    assert _REF_MOD.extract_json_object("{x" * 2000 + "}" * 2000) is None
+    assert time.monotonic() - t0 < 1.0

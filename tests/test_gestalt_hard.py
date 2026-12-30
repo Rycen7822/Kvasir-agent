@@ -998,18 +998,20 @@ def test_isolation_strips_oauth_refresh_token_and_excludes_memory(tmp_path):
     assert iso.tmp_dir.is_dir()
     assert iso.claude_config_dir.is_dir()
     assert iso.nanocode_home.is_dir()
+    for d in (iso.root, iso.tmp_dir, iso.claude_config_dir, iso.nanocode_home):
+        assert stat.S_IMODE(os.lstat(d).st_mode) == 0o700
     assert iso.stripped_refresh_tokens == 2
 
     staged_claude_creds = iso.claude_config_dir / ".credentials.json"
     assert staged_claude_creds.is_file() and not staged_claude_creds.is_symlink()
-    assert stat.S_IMODE(os.lstat(staged_claude_creds).st_mode) == 0o444
+    assert stat.S_IMODE(os.lstat(staged_claude_creds).st_mode) == 0o400
     claude_data = json.loads(staged_claude_creds.read_text(encoding="utf-8"))
     assert claude_data["claudeAiOauth"]["accessToken"] == "acc-nested-123"
     assert "refreshToken" not in claude_data["claudeAiOauth"]
 
     staged_nano_auth = iso.nanocode_home / "auth.json"
     assert staged_nano_auth.is_file() and not staged_nano_auth.is_symlink()
-    assert stat.S_IMODE(os.lstat(staged_nano_auth).st_mode) == 0o444
+    assert stat.S_IMODE(os.lstat(staged_nano_auth).st_mode) == 0o400
     nano_data = json.loads(staged_nano_auth.read_text(encoding="utf-8"))
     assert nano_data["access_token"] == "acc-top-456"
     assert "refresh_token" not in nano_data
@@ -1017,7 +1019,7 @@ def test_isolation_strips_oauth_refresh_token_and_excludes_memory(tmp_path):
 
     staged_refresh_only = iso.nanocode_home / "refresh_only_token.json"
     assert staged_refresh_only.is_file() and not staged_refresh_only.is_symlink()
-    assert stat.S_IMODE(os.lstat(staged_refresh_only).st_mode) == 0o444
+    assert stat.S_IMODE(os.lstat(staged_refresh_only).st_mode) == 0o400
     assert json.loads(staged_refresh_only.read_text(encoding="utf-8"))["refresh_token"] == "keep-when-no-access"
 
     for name in ("CLAUDE.md", "memory", "history.jsonl"):

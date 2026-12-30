@@ -53,19 +53,22 @@ _BUDGET_TOKEN_PREFIXES: tuple[str, ...] = (
 _BUDGET_TOKEN_RE = re.compile(
     r"\b(?:"
     + "|".join(re.escape(prefix) for prefix in _BUDGET_TOKEN_PREFIXES)
-    + r")\S*(?:[ \t]*[:=][ \t]*\$?[0-9][0-9,_]*(?:\.[0-9]+)?)?",
+    + r")[A-Za-z0-9_.-]*[\"']?(?:[ \t]*[:=][ \t]*[\"']?(?:\$?[0-9][0-9,_]*(?:\.[0-9]+)?|true|false)[\"']?)?",
     re.IGNORECASE,
 )
 _USD_AMOUNT_RE = re.compile(r"\$[0-9][0-9,_]*(?:\.[0-9]+)?")
-_LEADING_WRAPPER_CHARS = "([{\"'`"
 _MAX_REASON_CHARS = 220
+
+
+def _redact_budget_and_usd(raw: str) -> str:
+    text = str(raw) if raw is not None else ""
+    out = _BUDGET_TOKEN_RE.sub("[REDACTED_BUDGET]", text)
+    return _USD_AMOUNT_RE.sub("[REDACTED_USD]", out)
 
 
 def sanitize_diff_text(raw: str, max_chars: int = 2000) -> str:
     """Redact USD amounts and budget tokens while preserving newlines and indentation."""
-    text = str(raw) if raw is not None else ""
-    out = _BUDGET_TOKEN_RE.sub("[REDACTED_BUDGET]", text)
-    out = _USD_AMOUNT_RE.sub("[REDACTED_USD]", out)
+    out = _redact_budget_and_usd(raw)
     limit = int(max_chars)
     if limit <= 0:
         return ""
@@ -79,20 +82,7 @@ def sanitize_diff_text(raw: str, max_chars: int = 2000) -> str:
 
 def sanitize_snippet(raw: str, max_chars: int = 280) -> str:
     """Collapse whitespace, redact USD/budget tokens, and truncate cleanly to `max_chars`."""
-    text = str(raw) if raw is not None else ""
-    tokens = text.split()
-    cleaned_tokens: list[str] = []
-    for token in tokens:
-        stripped = token.lstrip(_LEADING_WRAPPER_CHARS)
-        lower = stripped.lower()
-        if len(stripped) >= 2 and stripped[0] == "$" and stripped[1].isascii() and stripped[1].isdigit():
-            cleaned_tokens.append("[REDACTED_USD]")
-        elif any(lower.startswith(prefix) for prefix in _BUDGET_TOKEN_PREFIXES):
-            cleaned_tokens.append("[REDACTED_BUDGET]")
-        else:
-            cleaned_tokens.append(token)
-
-    cleaned = " ".join(cleaned_tokens)
+    cleaned = " ".join(_redact_budget_and_usd(raw).split())
     limit = int(max_chars)
     if limit <= 0:
         return ""
@@ -154,22 +144,7 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
         else:
             idx = start + 1
 
-    if outer_objects:
-        return outer_objects[-1]
-
-    starts = [pos for pos, ch in enumerate(text) if ch == "{"]
-    ends = [pos for pos, ch in enumerate(text) if ch == "}"]
-    for start in reversed(starts):
-        for end in reversed(ends):
-            if end <= start:
-                break
-            try:
-                parsed = json.loads(text[start : end + 1])
-            except ValueError:
-                continue
-            if isinstance(parsed, dict):
-                return parsed
-    return None
+    return outer_objects[-1] if outer_objects else None
 
 
 def _default_verdict(threshold: int, reason: str) -> dict[str, Any]:
@@ -205,7 +180,12 @@ def parse_referee_verdict(
             "referee response had unsupported type; defaulting to CONTINUE",
         )
 
-    raw_score = data.get("plateau_score", 50)
+    if "plateau_score" not in data:
+        return _default_verdict(
+            threshold_val,
+            "referee response missing plateau_score; defaulting to CONTINUE",
+        )
+    raw_score = data["plateau_score"]
     if isinstance(raw_score, bool):
         return _default_verdict(
             threshold_val,

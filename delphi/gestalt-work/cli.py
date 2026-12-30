@@ -164,9 +164,14 @@ def main(argv: list[str] | None = None) -> int:
         project = _require_abs_dir(args.project, "project")
         if args.command == "merge":
             repo_dir = _require_abs_dir(args.repo_dir, "repo_dir")
-            verify_cmd = args.verify_cmd
-            if verify_cmd is None:
-                verify_cmd = git_integration.read_run_verify_cmd(project, args.run_id)
+            stored_verify_cmd = git_integration.read_run_verify_cmd(project, args.run_id)
+            cli_verify_cmd = args.verify_cmd.strip() if isinstance(args.verify_cmd, str) else None
+            if stored_verify_cmd is not None:
+                if args.verify_cmd is not None and cli_verify_cmd != stored_verify_cmd:
+                    raise ValueError("Cannot override run's configured verify_cmd via --verify-cmd")
+                verify_cmd = stored_verify_cmd
+            else:
+                verify_cmd = cli_verify_cmd or None
             result = git_integration.locked_merge(
                 project,
                 args.run_id,

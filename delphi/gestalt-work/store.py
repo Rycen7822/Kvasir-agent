@@ -12,10 +12,11 @@ import re
 import shutil
 import sqlite3
 import time
+from typing import Any
 import uuid
 
 from delphi.api import write_json
-from kvasir_agent.services.clean_overlay import validate_relative_keep_path
+from kvasir_agent.services.clean_overlay import force_rmtree, validate_relative_keep_path
 from kvasir_agent.services.effort import summarize_gestalt_effort
 from kvasir_agent.services.promotion import deduplicate_observations, evaluate_promotion, pooled_within_sd
 from .relay_engine import MIN_ABSOLUTE_SCORE_DELTA as _RELAY_SCORE_EPS, is_better as _is_better_score
@@ -168,20 +169,7 @@ def normalize_promotion_gate(raw: Any) -> dict | None:
         out[key] = float(val)
     raw_gates = raw.get("must_not_regress_gates")
     if raw_gates is not None:
-        if not isinstance(raw_gates, dict) or len(raw_gates) > 20:
-            raise ValueError("promotion_gate.must_not_regress_gates must be an object with at most 20 gates")
-        norm_gates: dict[str, dict[str, Any]] = {}
-        for gname, gspec in raw_gates.items():
-            if not isinstance(gname, str) or not gname.strip() or not isinstance(gspec, dict):
-                raise ValueError("Each must_not_regress_gates entry must map a non-empty name to an object")
-            gdir = gspec.get("direction", "maximize")
-            if gdir not in {"maximize", "minimize"}:
-                raise ValueError(f"Gate {gname!r} direction must be maximize or minimize")
-            gthr = gspec.get("threshold")
-            if isinstance(gthr, bool) or not isinstance(gthr, (int, float)) or not math.isfinite(float(gthr)):
-                raise ValueError(f"Gate {gname!r} threshold must be a finite number")
-            norm_gates[gname.strip()] = {"direction": gdir, "threshold": float(gthr)}
-        out["must_not_regress_gates"] = norm_gates
+        raise ValueError("promotion_gate.must_not_regress_gates is not supported in relay_climb")
     return out
 
 
@@ -341,13 +329,15 @@ class GestaltStore:
         finally:
             conn.close()
 
-    def _table_exists(self, conn: sqlite3.Connection, name: str) -> bool:
+    @staticmethod
+    def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
         return conn.execute(
             "select 1 from sqlite_master where type='table' and name=?",
             (name,),
         ).fetchone() is not None
 
-    def _table_columns(self, conn: sqlite3.Connection, name: str) -> set[str]:
+    @staticmethod
+    def _table_columns(conn: sqlite3.Connection, name: str) -> set[str]:
         return {row[1] for row in conn.execute(f"pragma table_info({name})")}
 
     def directory(self, run_id: str) -> Path:
@@ -623,6 +613,33 @@ class GestaltStore:
             normalized["promotion_gate"] = promotion_gate
         return normalized
 
+    def _run_registered(self, run_id: str) -> bool:
+        try:
+            with self.connect() as conn:
+                return conn.execute("select 1 from runs where run_id=?", (run_id,)).fetchone() is not None
+        except sqlite3.Error:
+            return True
+
+    def _cleanup_uncommitted_run_dirs(self, run_id: str, extra: dict[str, Any]) -> None:
+        work_root = (self.project / ".work" / "gestalt-work").resolve()
+        state_root = self.root.resolve()
+        candidates: list[Path] = [work_root / run_id, self.directory(run_id)]
+        for key in ("relay_dir", "integration_repo"):
+            raw_path = extra.get(key)
+            if isinstance(raw_path, str) and raw_path.strip():
+                p = Path(raw_path).expanduser()
+                try:
+                    resolved = p.resolve()
+                except OSError:
+                    continue
+                if resolved.is_relative_to(work_root) or resolved.is_relative_to(state_root):
+                    candidates.append(p)
+        for target in candidates:
+            try:
+                force_rmtree(target)
+            except OSError:
+                pass
+
     def open(
         self,
         request_id: str,
@@ -662,72 +679,86 @@ class GestaltStore:
             }
 
         self.initialize()
+        signature = canonical(["open", sig_payload])
+        with self.connect() as conn:
+            cached = self._cached(conn, "", request_id, signature)
+        if cached is not None:
+            self.refresh_index(cached["run_id"])
+            return cached
 
-        def execute(conn):
-            run_id = identity("run")
-            stored_config = dict(input_config)
-            extra = {}
+        run_id = identity("run")
+        stored_config = dict(input_config)
+        extra: dict[str, Any] = {}
+        committed = False
+        try:
             if on_create is not None:
                 created = on_create(run_id)
                 if created:
                     stored_config.update(created)
                     extra.update(created)
-            now_ns = time.time_ns()
-            if mode == "relay_climb" and "baseline_score" in stored_config:
-                stored_config.setdefault("incumbent_score", stored_config["baseline_score"])
-                stored_config.setdefault("incumbent_hash", stored_config.get("baseline_hash"))
-                stored_config.setdefault("incumbent_agent_id", None)
-                stored_config.setdefault("pool_consecutive_stalls", 0)
-            conn.execute(
-                "insert into runs(run_id,project,goal,worker_count,status,final_path,reason,"
-                "created_ns,mode,phase,config_json) values(?,?,?,?,?,NULL,NULL,?,?,?,?)",
-                (
-                    run_id,
-                    str(self.project),
-                    goal,
-                    worker_count,
-                    "active",
-                    now_ns,
-                    mode,
-                    "exploring",
-                    canonical(stored_config),
-                ),
-            )
-            if mode == "relay_climb" and stored_config.get("baseline_hash") and stored_config.get("baseline_score") is not None:
-                relay_dir = stored_config.get("relay_dir")
-                snap_dir = (
-                    str(Path(relay_dir) / "candidates" / str(stored_config["baseline_hash"]))
-                    if relay_dir
-                    else str(stored_config.get("best_dir") or "")
-                )
+
+            def execute(conn):
+                now_ns = time.time_ns()
+                if mode == "relay_climb" and "baseline_score" in stored_config:
+                    stored_config.setdefault("incumbent_score", stored_config["baseline_score"])
+                    stored_config.setdefault("incumbent_hash", stored_config.get("baseline_hash"))
+                    stored_config.setdefault("incumbent_agent_id", None)
+                    stored_config.setdefault("pool_consecutive_stalls", 0)
                 conn.execute(
-                    "insert or replace into relay_candidates("
-                    "run_id,keep_hash,score,agent_id,slot_idx,wave,snapshot_dir,created_ns"
-                    ") values(?,?,?,?,?,?,?,?)",
+                    "insert into runs(run_id,project,goal,worker_count,status,final_path,reason,"
+                    "created_ns,mode,phase,config_json) values(?,?,?,?,?,NULL,NULL,?,?,?,?)",
                     (
                         run_id,
-                        str(stored_config["baseline_hash"]),
-                        float(stored_config["baseline_score"]),
-                        "baseline",
-                        0,
-                        0,
-                        snap_dir,
+                        str(self.project),
+                        goal,
+                        worker_count,
+                        "active",
                         now_ns,
+                        mode,
+                        "exploring",
+                        canonical(stored_config),
                     ),
                 )
-            self._event(conn, run_id, "parent", "run_opened", {"worker_count": worker_count, "mode": mode})
-            if mode in {"hard", "relay_climb"}:
-                return {
-                    "run_id": run_id,
-                    "worker_count": worker_count,
-                    "mode": mode,
-                    "phase": "exploring",
-                    "config": stored_config,
-                    **extra,
-                }
-            return {"run_id": run_id, "worker_count": worker_count}
+                if mode == "relay_climb" and stored_config.get("baseline_hash") and stored_config.get("baseline_score") is not None:
+                    relay_dir = stored_config.get("relay_dir")
+                    snap_dir = (
+                        str(Path(relay_dir) / "candidates" / str(stored_config["baseline_hash"]))
+                        if relay_dir
+                        else str(stored_config.get("best_dir") or "")
+                    )
+                    conn.execute(
+                        "insert or replace into relay_candidates("
+                        "run_id,keep_hash,score,agent_id,slot_idx,wave,snapshot_dir,created_ns"
+                        ") values(?,?,?,?,?,?,?,?)",
+                        (
+                            run_id,
+                            str(stored_config["baseline_hash"]),
+                            float(stored_config["baseline_score"]),
+                            "baseline",
+                            0,
+                            0,
+                            snap_dir,
+                            now_ns,
+                        ),
+                    )
+                self._event(conn, run_id, "parent", "run_opened", {"worker_count": worker_count, "mode": mode})
+                if mode in {"hard", "relay_climb"}:
+                    return {
+                        "run_id": run_id,
+                        "worker_count": worker_count,
+                        "mode": mode,
+                        "phase": "exploring",
+                        "config": stored_config,
+                        **extra,
+                    }
+                return {"run_id": run_id, "worker_count": worker_count}
 
-        return self.mutate("", request_id, "open", sig_payload, execute)
+            result = self.mutate("", request_id, "open", sig_payload, execute)
+            committed = result.get("run_id") == run_id
+            return result
+        finally:
+            if not committed and not self._run_registered(run_id):
+                self._cleanup_uncommitted_run_dirs(run_id, extra)
 
     def prepare(self, run_id: str, request_id: str, agent_id: str, followup_of: str | None = None,
                 *, definition: dict | None = None) -> dict:
@@ -756,7 +787,7 @@ class GestaltStore:
                     raise ValueError("Configured max_total_workers budget is exhausted")
                 if len(occupied) >= run["worker_count"]:
                     raise ValueError("All configured worker slots are occupied")
-                slot_match = _SLOT_GEN_RE.fullmatch(agent_id) if mode == "relay_climb" else None
+                slot_match = _SLOT_GEN_RE.fullmatch(agent_id) if mode in {"hard", "relay_climb"} else None
                 if previous is not None:
                     if previous["ordinal"] not in occupied:
                         ordinal = previous["ordinal"]
@@ -1230,8 +1261,11 @@ class GestaltStore:
         return None
 
     def _known_coverage(self, conn, run_id: str) -> dict:
+        task_cols = self._table_columns(conn, "tasks")
+        pub_cols = self._table_columns(conn, "publications")
+        merge_select = "merge_commit" if "merge_commit" in task_cols else "NULL as merge_commit"
         done_rows = conn.execute(
-            "select task_id, title, merge_commit from tasks where run_id=? and state='done' "
+            f"select task_id, title, {merge_select} from tasks where run_id=? and state='done' "
             "order by created_ns desc limit 15",
             (run_id,),
         ).fetchall()
@@ -1240,16 +1274,27 @@ class GestaltStore:
             "order by sequence desc limit 10",
             (run_id,),
         ).fetchall()
+        active_clauses: list[str] = []
+        inactive_clauses: list[str] = []
+        if "superseded_by" in pub_cols:
+            active_clauses.append("superseded_by is null")
+            inactive_clauses.append("superseded_by is not null")
+        if "retracted_by" in pub_cols:
+            active_clauses.append("retracted_by is null")
+            inactive_clauses.append("retracted_by is not null")
+        active_sql = (" and " + " and ".join(active_clauses)) if active_clauses else ""
         fact_count = conn.execute(
-            "select count(*) from publications where run_id=? and kind='FACT' "
-            "and superseded_by is null and retracted_by is null",
+            f"select count(*) from publications where run_id=? and kind='FACT'{active_sql}",
             (run_id,),
         ).fetchone()[0]
-        curated_inactive = conn.execute(
-            "select count(*) from publications where run_id=? "
-            "and (superseded_by is not null or retracted_by is not null)",
-            (run_id,),
-        ).fetchone()[0]
+        curated_inactive = (
+            conn.execute(
+                f"select count(*) from publications where run_id=? and ({' or '.join(inactive_clauses)})",
+                (run_id,),
+            ).fetchone()[0]
+            if inactive_clauses
+            else 0
+        )
         folded_echo_count = conn.execute(
             "select count(*) from events where run_id=? and kind='publication_echo_folded'",
             (run_id,),
@@ -1478,8 +1523,8 @@ class GestaltStore:
             task_id = payload.get("task_id")
             if task_id is not None:
                 task = self._task(conn, run_id, task_id)
-                if task["state"] == "done":
-                    raise ValueError("Cannot recruit for a task that is already done")
+                if task["state"] != "queued":
+                    raise ValueError(f"Cannot recruit for a task in state {task['state']!r}; task must be queued")
             priority = payload.get("priority", "normal")
             ticket_id = identity("recruit")
             now_ns = time.time_ns()
@@ -1515,7 +1560,9 @@ class GestaltStore:
     def claim_recruit(self, run_id: str, request_id: str, payload: dict) -> dict:
         """Atomically expire stale recruit tickets and assign the next valid open ticket to assigned_agent_id."""
         def execute(conn):
-            self._run(conn, run_id)
+            run = self._run(conn, run_id)
+            if run.get("phase", "exploring") != "exploring":
+                raise ValueError(f"Cannot claim recruit tickets while run phase is {run.get('phase')!r}")
             assigned_agent_id = payload["assigned_agent_id"]
             now_ns = time.time_ns()
             conn.execute(
@@ -1578,19 +1625,21 @@ class GestaltStore:
         tokens = [tok for tok in re.split(r"\s+", (query or "").strip().lower()) if tok]
         with self.connect() as conn:
             self._run(conn, run_id)
+            pub_cols = self._table_columns(conn, "publications")
             sql = "select * from publications where run_id=?"
             params: list[Any] = [run_id]
             if kind is not None:
                 sql += " and kind=?"
                 params.append(kind)
             if not include_inactive:
-                sql += (
-                    " and ("
-                    "kind in ('FAIL', 'DONE') "
-                    "or (kind='SUGGESTION' and resolved_by is null) "
-                    "or (kind in ('FACT', 'BLOCKED') and superseded_by is null and retracted_by is null)"
-                    ")"
-                )
+                sug_clause = "kind='SUGGESTION' and resolved_by is null" if "resolved_by" in pub_cols else "kind='SUGGESTION'"
+                cur_conds = ["kind in ('FACT', 'BLOCKED')"]
+                if "superseded_by" in pub_cols:
+                    cur_conds.append("superseded_by is null")
+                if "retracted_by" in pub_cols:
+                    cur_conds.append("retracted_by is null")
+                cur_clause = " and ".join(cur_conds)
+                sql += f" and (kind in ('FAIL', 'DONE') or ({sug_clause}) or ({cur_clause}))"
             sql += " order by sequence desc"
             rows = conn.execute(sql, params).fetchall()
 
@@ -1949,13 +1998,30 @@ class GestaltStore:
         return items
 
     def _ready_task_ids(self, conn, run_id: str, limit: int = 50) -> list[str]:
+        if not self._table_exists(conn, "task_dependencies"):
+            rows = conn.execute(
+                "select task_id from tasks where run_id=? and state='queued' order by created_ns limit ?",
+                (run_id, limit),
+            ).fetchall()
+            return [row[0] for row in rows]
         rows = conn.execute(
-            "select task_id from tasks where run_id=? and state='queued' order by created_ns limit ?",
+            "select t.task_id from tasks t where t.run_id=? and t.state='queued' "
+            "and not exists ("
+            "  select 1 from task_dependencies d "
+            "  join tasks p on p.task_id=d.prerequisite_id "
+            "  where d.task_id=t.task_id and p.state!='done'"
+            ") order by t.created_ns limit ?",
             (run_id, limit),
         ).fetchall()
-        return [row[0] for row in rows if self._readiness(conn, row[0])["ready"]]
+        return [row[0] for row in rows]
 
     def _ready_task_count(self, conn, run_id: str) -> int:
+        if not self._table_exists(conn, "task_dependencies"):
+            row = conn.execute(
+                "select count(*) from tasks where run_id=? and state='queued'",
+                (run_id,),
+            ).fetchone()
+            return int(row[0]) if row else 0
         row = conn.execute(
             "select count(*) from tasks t where t.run_id=? and t.state='queued' "
             "and not exists ("
@@ -1988,17 +2054,13 @@ class GestaltStore:
         window_events: int = _CONTENTION_WINDOW_EVENTS,
         min_colliding_peers: int = _CONTENTION_MIN_PEERS,
     ) -> list[dict]:
-        max_seq = conn.execute(
-            "select coalesce(max(sequence), 0) from events where run_id=?",
-            (run_id,),
-        ).fetchone()[0]
-        if not max_seq:
-            return []
-        min_seq = max(1, max_seq - max(1, int(window_events)) + 1)
+        limit_n = max(1, int(window_events))
         rows = conn.execute(
-            "select sequence, actor, payload_json from events "
-            "where run_id=? and kind='merge_needs_rebase' and sequence>=? order by sequence asc",
-            (run_id, min_seq),
+            "select sequence, actor, payload_json from ("
+            "  select sequence, actor, payload_json, kind from events "
+            "  where run_id=? order by sequence desc limit ?"
+            ") where kind='merge_needs_rebase' order by sequence asc",
+            (run_id, limit_n),
         ).fetchall()
         by_path: dict[str, dict[str, Any]] = {}
         for row in rows:
@@ -2405,27 +2467,29 @@ class GestaltStore:
                 ),
             )
 
-            existing_cand = conn.execute(
-                "select score from relay_candidates where run_id=? and keep_hash=?",
-                (run_id, keep_hash_s),
-            ).fetchone()
-            updated_cand = existing_cand is None or _is_better_score(score_f, float(existing_cand[0]), eff_dir)
-            if updated_cand:
-                conn.execute(
-                    "insert or replace into relay_candidates("
-                    "run_id,keep_hash,score,agent_id,slot_idx,wave,snapshot_dir,created_ns"
-                    ") values(?,?,?,?,?,?,?,?)",
-                    (
-                        run_id,
-                        keep_hash_s,
-                        score_f,
-                        agent_id,
-                        int(slot_idx),
-                        int(wave),
-                        str(snapshot_dir),
-                        now_ns,
-                    ),
-                )
+            updated_cand = False
+            if not (beats_incumbent and defer_promotion):
+                existing_cand = conn.execute(
+                    "select score from relay_candidates where run_id=? and keep_hash=?",
+                    (run_id, keep_hash_s),
+                ).fetchone()
+                updated_cand = existing_cand is None or _is_better_score(score_f, float(existing_cand[0]), eff_dir)
+                if updated_cand:
+                    conn.execute(
+                        "insert or replace into relay_candidates("
+                        "run_id,keep_hash,score,agent_id,slot_idx,wave,snapshot_dir,created_ns"
+                        ") values(?,?,?,?,?,?,?,?)",
+                        (
+                            run_id,
+                            keep_hash_s,
+                            score_f,
+                            agent_id,
+                            int(slot_idx),
+                            int(wave),
+                            str(snapshot_dir),
+                            now_ns,
+                        ),
+                    )
 
             if improved_global:
                 config["incumbent_score"] = score_f
@@ -2521,10 +2585,15 @@ class GestaltStore:
         keep_hash: str,
         exact_keep_digest: str | None,
     ) -> tuple[list[Any], list[dict[str, Any]], list[dict[str, Any]]]:
-        rows = conn.execute(
-            "select score, keep_hash, exact_keep_digest from relay_evals where run_id=?",
-            (run_id,),
-        ).fetchall()
+        if not GestaltStore._table_exists(conn, "relay_evals"):
+            rows: list[Any] = []
+        else:
+            eval_cols = GestaltStore._table_columns(conn, "relay_evals")
+            digest_col = "exact_keep_digest" if "exact_keep_digest" in eval_cols else "NULL as exact_keep_digest"
+            rows = conn.execute(
+                f"select score, keep_hash, {digest_col} from relay_evals where run_id=?",
+                (run_id,),
+            ).fetchall()
         cand_obs = [
             {"score": float(r[0]), "code_digest": str(r[2] or r[1])}
             for r in rows
@@ -2624,7 +2693,6 @@ class GestaltStore:
                 min_se_multiple=float(gate_cfg.get("min_se_multiple", 1.0)),
                 require_confirmation=True,
                 fresh_obs=fresh_obs if fresh_obs else None,
-                must_not_regress_gates=gate_cfg.get("must_not_regress_gates"),
             )
             promoted = decision["status"] == "promote"
             config.pop("screening_lead", None)
@@ -2665,6 +2733,19 @@ class GestaltStore:
                     },
                 )
             else:
+                if keep_hash_s != config.get("incumbent_hash"):
+                    rejected_mean = float(decision["candidate_mean"])
+                    inc_raw = config.get("incumbent_score", config.get("baseline_score"))
+                    if inc_raw is not None and _is_better_score(rejected_mean, float(inc_raw), eff_dir):
+                        conn.execute(
+                            "delete from relay_candidates where run_id=? and keep_hash=?",
+                            (run_id, keep_hash_s),
+                        )
+                    else:
+                        conn.execute(
+                            "update relay_candidates set score=? where run_id=? and keep_hash=?",
+                            (rejected_mean, run_id, keep_hash_s),
+                        )
                 self._event(
                     conn,
                     run_id,

@@ -165,21 +165,19 @@ def test_p0_2_pre_rebase_contention_probe_and_verify_failed_logging(tmp_path):
         wt = _GW_GIT.create_worktree(project, run_id, aid)
         worktrees[aid] = Path(wt["repo_dir"])
 
-    # s1-g1 modifies media.py and merges cleanly.
+    # s1-g1 fails verify_cmd first while fast-forwardable -> verify_failed event logged, then merges cleanly.
     (worktrees["s1-g1"] / "media.py").write_text("CODECS = ['pcm', 'aac']\n", encoding="utf-8")
     _git(worktrees["s1-g1"], "add", "media.py")
     _git(worktrees["s1-g1"], "commit", "-q", "-m", "add aac")
+    vf = _GW_GIT.locked_merge(project, run_id, "s1-g1", worktrees["s1-g1"], verify_cmd="exit 2")
+    assert not vf["ok"] and vf.get("verify_failed")
     m1 = _GW_GIT.locked_merge(project, run_id, "s1-g1", worktrees["s1-g1"])
     assert m1["ok"]
 
-    # s2-g1 fails verify_cmd first -> verify_failed event logged!
+    # s2-g1 and s3-g1 both collide on media.py (pre-rebase content conflict).
     (worktrees["s2-g1"] / "media.py").write_text("CODECS = ['pcm', 'opus']\n", encoding="utf-8")
     _git(worktrees["s2-g1"], "add", "media.py")
     _git(worktrees["s2-g1"], "commit", "-q", "-m", "add opus")
-    vf = _GW_GIT.locked_merge(project, run_id, "s2-g1", worktrees["s2-g1"], verify_cmd="exit 2")
-    assert not vf["ok"] and vf.get("verify_failed")
-
-    # s2-g1 and s3-g1 both collide on media.py (pre-rebase content conflict).
     m2 = _GW_GIT.locked_merge(project, run_id, "s2-g1", worktrees["s2-g1"])
     assert not m2["ok"] and m2["needs_rebase"]
     assert "media.py" in m2["overlapping_files"] and "media.py" in m2["conflicting_files"]

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -28,6 +29,7 @@ _STRIPPED_GIT_ENV = (
 )
 _BASE_REF = "refs/gestalt/base"
 _VERIFY_OUTPUT_TAIL_CHARS = 4000
+_VERIFY_KILL_GRACE_SECONDS = 2.0
 _RECENT_COMMIT_LIMIT = 20
 _UNTRACKED_AGENT_NOISE = (".claude", ".agents", ".nanocode", ".nanoclimb")
 
@@ -234,10 +236,10 @@ def init_integration_repo(project: str | Path, run_id: str) -> dict:
         _git(["symbolic-ref", "HEAD", branch_ref], cwd=integration_repo)
         _git(["update-ref", _BASE_REF, head_commit], cwd=integration_repo)
     except subprocess.CalledProcessError as exc:
-        shutil.rmtree(integration_repo, ignore_errors=True)
+        _safe_rmtree(integration_repo)
         raise RuntimeError(f"Failed to initialize integration repository: {_format_git_error(exc)}") from exc
     except BaseException:
-        shutil.rmtree(integration_repo, ignore_errors=True)
+        _safe_rmtree(integration_repo)
         raise
 
     return {
@@ -280,25 +282,50 @@ def create_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
         if not head:
             raise RuntimeError("Cloned worktree has no resolvable HEAD commit")
     except subprocess.CalledProcessError as exc:
-        shutil.rmtree(worktree_dir, ignore_errors=True)
+        _safe_rmtree(worktree_dir)
         raise RuntimeError(f"Failed to create worktree: {_format_git_error(exc)}") from exc
     except BaseException:
-        shutil.rmtree(worktree_dir, ignore_errors=True)
+        _safe_rmtree(worktree_dir)
         raise
 
     return {"repo_dir": str(worktree_dir), "branch": branch, "head": head}
 
 
 def _rmtree(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink():
+        path.unlink(missing_ok=True)
+        return
+
     def _make_writable(func, target, _exc) -> None:
-        os.chmod(os.path.dirname(target), stat.S_IRWXU)
-        os.chmod(target, stat.S_IRWXU)
-        func(target)
+        parent = os.path.dirname(target)
+        if parent and not os.path.islink(parent):
+            try:
+                os.chmod(parent, stat.S_IRWXU)
+            except OSError:
+                pass
+        if not os.path.islink(target):
+            try:
+                os.chmod(target, stat.S_IRWXU)
+            except OSError:
+                pass
+        try:
+            func(target)
+        except FileNotFoundError:
+            pass
 
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=_make_writable)
     else:
         shutil.rmtree(path, onerror=_make_writable)
+
+
+def _safe_rmtree(path: Path) -> None:
+    try:
+        _rmtree(path)
+    except OSError:
+        pass
 
 
 def cleanup_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
@@ -350,34 +377,41 @@ def cleanup_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
     return {"archived_patch": archived_patch, "removed": True}
 
 
+def _reap_process_group(proc: subprocess.Popen[bytes]) -> bytes:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        out, _ = proc.communicate(timeout=_VERIFY_KILL_GRACE_SECONDS)
+        return out or b""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        out, _ = proc.communicate()
+        return out or b""
+
+
 def _run_verify_cmd(repo_path: Path, verify_cmd: str, timeout: int) -> dict | None:
     # Ceiling at repo_path.parent lets git inside repo_path and its subdirs resolve
     # repo_path/.git while blocking discovery from ascending into the parent project's .git.
     verify_env = _clean_env(git_ceiling=repo_path.resolve().parent)
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             ["bash", "-lc", verify_cmd],
             cwd=str(repo_path),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            timeout=timeout,
             env=verify_env,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as exc:
-        raw = exc.output if exc.output is not None else exc.stdout
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8", errors="replace")
-        tail = (raw or "")[-_VERIFY_OUTPUT_TAIL_CHARS:].strip()
-        return {
-            "ok": False,
-            "verify_failed": True,
-            "returncode": 124,
-            "timed_out": True,
-            "output": tail,
-            "error": f"Verification command timed out after {timeout}s",
-        }
     except OSError as exc:
         return {
             "ok": False,
@@ -387,8 +421,25 @@ def _run_verify_cmd(repo_path: Path, verify_cmd: str, timeout: int) -> dict | No
             "error": f"Failed to execute verification command: {exc}",
         }
 
+    try:
+        out_bytes, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        out_bytes = _reap_process_group(proc)
+        tail = out_bytes.decode("utf-8", errors="replace")[-_VERIFY_OUTPUT_TAIL_CHARS:].strip()
+        return {
+            "ok": False,
+            "verify_failed": True,
+            "returncode": 124,
+            "timed_out": True,
+            "output": tail,
+            "error": f"Verification command timed out after {timeout}s",
+        }
+    except BaseException:
+        _reap_process_group(proc)
+        raise
+
     if proc.returncode != 0:
-        tail = (proc.stdout or "")[-_VERIFY_OUTPUT_TAIL_CHARS:].strip()
+        tail = (out_bytes or b"").decode("utf-8", errors="replace")[-_VERIFY_OUTPUT_TAIL_CHARS:].strip()
         return {
             "ok": False,
             "verify_failed": True,
@@ -401,35 +452,50 @@ def _run_verify_cmd(repo_path: Path, verify_cmd: str, timeout: int) -> dict | No
 
 def _probe_rebase_contention(repo_path: Path, local_head: str, remote_head: str) -> dict:
     """Read-only post-lock probe capturing overlapping and conflicting files before worker rebase erases them."""
-    base_proc = _git(["merge-base", local_head, remote_head], cwd=repo_path, check=False)
-    merge_base = base_proc.stdout.strip() if base_proc.returncode == 0 else ""
-    if not merge_base:
+    try:
+        base_proc = _git(["merge-base", local_head, remote_head], cwd=repo_path, check=False)
+        merge_base = base_proc.stdout.strip() if base_proc.returncode == 0 else ""
+        if not merge_base:
+            return {"overlapping_files": [], "conflicting_files": [], "probe_mode": "unavailable"}
+        local_diff = _git(
+            ["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", f"{merge_base}..{local_head}"],
+            cwd=repo_path,
+            check=False,
+        )
+        remote_diff = _git(
+            ["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", f"{merge_base}..{remote_head}"],
+            cwd=repo_path,
+            check=False,
+        )
+        if local_diff.returncode != 0 or remote_diff.returncode != 0:
+            return {"overlapping_files": [], "conflicting_files": [], "merge_base": merge_base, "probe_mode": "unavailable"}
+        local_files = {line.strip() for line in local_diff.stdout.splitlines() if line.strip()}
+        remote_files = {line.strip() for line in remote_diff.stdout.splitlines() if line.strip()}
+        overlapping = sorted(local_files & remote_files)[:50]
+        if not overlapping:
+            return {"overlapping_files": [], "conflicting_files": [], "merge_base": merge_base, "probe_mode": "diff_disjoint"}
+        mt_proc = _git(
+            ["-c", "core.quotePath=false", "merge-tree", "--write-tree", "--name-only", local_head, remote_head],
+            cwd=repo_path,
+            check=False,
+        )
+        if mt_proc.returncode == 0:
+            return {"overlapping_files": overlapping, "conflicting_files": [], "merge_base": merge_base, "probe_mode": "merge_tree_3way"}
+        if mt_proc.returncode == 1:
+            conflicting: list[str] = []
+            for line in mt_proc.stdout.splitlines()[1:]:
+                if not line.strip():
+                    break
+                conflicting.append(line.strip())
+            return {
+                "overlapping_files": overlapping,
+                "conflicting_files": sorted(set(conflicting))[:50],
+                "merge_base": merge_base,
+                "probe_mode": "merge_tree_3way",
+            }
+        return {"overlapping_files": overlapping, "conflicting_files": list(overlapping), "merge_base": merge_base, "probe_mode": "diff_overlap_fallback"}
+    except (OSError, subprocess.SubprocessError):
         return {"overlapping_files": [], "conflicting_files": [], "probe_mode": "unavailable"}
-    local_diff = _git(["diff", "--name-only", f"{merge_base}..{local_head}"], cwd=repo_path, check=False)
-    remote_diff = _git(["diff", "--name-only", f"{merge_base}..{remote_head}"], cwd=repo_path, check=False)
-    if local_diff.returncode != 0 or remote_diff.returncode != 0:
-        return {"overlapping_files": [], "conflicting_files": [], "merge_base": merge_base, "probe_mode": "unavailable"}
-    local_files = {line.strip() for line in local_diff.stdout.splitlines() if line.strip()}
-    remote_files = {line.strip() for line in remote_diff.stdout.splitlines() if line.strip()}
-    overlapping = sorted(local_files & remote_files)[:50]
-    if not overlapping:
-        return {"overlapping_files": [], "conflicting_files": [], "merge_base": merge_base, "probe_mode": "diff_disjoint"}
-    mt_proc = _git(["merge-tree", "--write-tree", "--name-only", local_head, remote_head], cwd=repo_path, check=False)
-    if mt_proc.returncode == 0:
-        return {"overlapping_files": overlapping, "conflicting_files": [], "merge_base": merge_base, "probe_mode": "merge_tree_3way"}
-    if mt_proc.returncode == 1:
-        conflicting: list[str] = []
-        for line in mt_proc.stdout.splitlines()[1:]:
-            if not line.strip():
-                break
-            conflicting.append(line.strip())
-        return {
-            "overlapping_files": overlapping,
-            "conflicting_files": sorted(set(conflicting))[:50],
-            "merge_base": merge_base,
-            "probe_mode": "merge_tree_3way",
-        }
-    return {"overlapping_files": overlapping, "conflicting_files": list(overlapping), "merge_base": merge_base, "probe_mode": "diff_overlap_fallback"}
 
 
 def _in_progress_git_operation(repo_path: Path) -> str | None:
@@ -594,16 +660,39 @@ def locked_merge(
         "resolve conflicts, re-run tests, then call merge again."
     )
 
+    def _handle_needs_rebase(target_remote_head: str) -> dict:
+        probe = _probe_rebase_contention(repo_path, local_head, target_remote_head)
+        _log_git_event(
+            project_path,
+            run_id,
+            agent_id,
+            "merge_needs_rebase",
+            {
+                "agent_id": agent_id,
+                "branch": branch,
+                "local_head": local_head,
+                "remote_head": target_remote_head,
+                "task_id": task_id,
+                **probe,
+            },
+        )
+        return {
+            "ok": False,
+            "needs_rebase": True,
+            "remote_head": target_remote_head,
+            "overlapping_files": probe.get("overlapping_files", []),
+            "conflicting_files": probe.get("conflicting_files", []),
+            "hint": rebase_hint,
+        }
+
+    fetch_init = _git(fetch_args, cwd=repo_path, check=False)
+    if fetch_init.returncode != 0:
+        return {"ok": False, "error": f"Failed to fetch integration branch: {fetch_init.stderr.strip()[:300]}"}
     pre_lock_remote_head = _resolve_ref_commit(repo_path, remote_ref)
     if pre_lock_remote_head is None:
-        fetch_init = _git(fetch_args, cwd=repo_path, check=False)
-        if fetch_init.returncode != 0:
-            return {"ok": False, "error": f"Failed to fetch integration branch: {fetch_init.stderr.strip()[:300]}"}
-        pre_lock_remote_head = _resolve_ref_commit(repo_path, remote_ref)
-        if pre_lock_remote_head is None:
-            return {"ok": False, "error": f"Remote tracking ref {remote_ref} could not be resolved"}
+        return {"ok": False, "error": f"Remote tracking ref {remote_ref} could not be resolved"}
 
-    ahead_proc = _git(["rev-list", "--count", f"{remote_ref}..HEAD"], cwd=repo_path, check=False)
+    ahead_proc = _git(["rev-list", "--count", f"{pre_lock_remote_head}..{local_head}"], cwd=repo_path, check=False)
     if ahead_proc.returncode != 0:
         return {"ok": False, "error": f"Failed to count commits ahead: {ahead_proc.stderr.strip()[:300]}"}
     if int(ahead_proc.stdout.strip() or "0") == 0:
@@ -612,6 +701,10 @@ def locked_merge(
             "nothing_to_merge": True,
             "error": f"No commits ahead of origin/{branch}.",
         }
+
+    pre_ancestor_proc = _git(["merge-base", "--is-ancestor", pre_lock_remote_head, local_head], cwd=repo_path, check=False)
+    if pre_ancestor_proc.returncode != 0:
+        return _handle_needs_rebase(pre_lock_remote_head)
 
     def _log_verify_failed(failed_res: dict) -> dict:
         _log_git_event(
@@ -638,10 +731,16 @@ def locked_merge(
     # Keep merge.lock intact across lock/unlock cycles so concurrent callers share one inode.
     lock_path = integration_repo / "merge.lock"
     needs_rebase_remote: str | None = None
-    locked_verify_failed: dict | None = None
     with lock_path.open("a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
+            current_head = _resolve_head_commit(repo_path)
+            if current_head != local_head:
+                return {
+                    "ok": False,
+                    "error": "Repository HEAD changed during verification; re-run merge.",
+                }
+
             fetch_proc = _git(fetch_args, cwd=repo_path, check=False)
             if fetch_proc.returncode != 0:
                 return {"ok": False, "error": f"Failed to fetch latest {branch}: {fetch_proc.stderr.strip()[:300]}"}
@@ -650,7 +749,7 @@ def locked_merge(
             if not remote_head:
                 return {"ok": False, "error": f"Failed to resolve latest {remote_ref}"}
 
-            ancestor_proc = _git(["merge-base", "--is-ancestor", remote_ref, "HEAD"], cwd=repo_path, check=False)
+            ancestor_proc = _git(["merge-base", "--is-ancestor", remote_head, local_head], cwd=repo_path, check=False)
             if ancestor_proc.returncode != 0:
                 needs_rebase_remote = remote_head
             elif local_head == remote_head:
@@ -660,46 +759,18 @@ def locked_merge(
                     "error": f"No commits ahead of origin/{branch}.",
                 }
             else:
-                if effective_verify is not None and remote_head != pre_lock_remote_head:
-                    locked_verify_failed = _run_verify_cmd(repo_path, effective_verify, verify_timeout)
-                if locked_verify_failed is None:
-                    push_proc = _git(["push", "--no-verify", "origin", f"HEAD:{branch_ref}"], cwd=repo_path, check=False)
-                    if push_proc.returncode != 0:
-                        return {
-                            "ok": False,
-                            "error": f"Fast-forward push to {branch} failed: {push_proc.stderr.strip()[:300]}",
-                            "hint": rebase_hint,
-                        }
+                push_proc = _git(["push", "--no-verify", "origin", f"{local_head}:{branch_ref}"], cwd=repo_path, check=False)
+                if push_proc.returncode != 0:
+                    return {
+                        "ok": False,
+                        "error": f"Fast-forward push to {branch} failed: {push_proc.stderr.strip()[:300]}",
+                        "hint": rebase_hint,
+                    }
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-    if locked_verify_failed is not None:
-        return _log_verify_failed(locked_verify_failed)
-
     if needs_rebase_remote is not None:
-        probe = _probe_rebase_contention(repo_path, local_head, needs_rebase_remote)
-        _log_git_event(
-            project_path,
-            run_id,
-            agent_id,
-            "merge_needs_rebase",
-            {
-                "agent_id": agent_id,
-                "branch": branch,
-                "local_head": local_head,
-                "remote_head": needs_rebase_remote,
-                "task_id": task_id,
-                **probe,
-            },
-        )
-        return {
-            "ok": False,
-            "needs_rebase": True,
-            "remote_head": needs_rebase_remote,
-            "overlapping_files": probe.get("overlapping_files", []),
-            "conflicting_files": probe.get("conflicting_files", []),
-            "hint": rebase_hint,
-        }
+        return _handle_needs_rebase(needs_rebase_remote)
 
     _log_git_event(
         project_path,
