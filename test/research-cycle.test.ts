@@ -1015,3 +1015,122 @@ test('loadSelectedEvidence skips .pdf, rejects NUL binary files, and enforces 25
   assert.ok(!obs.includes('BIG_TAIL_SECRET'));
   assert.ok(!obs.includes('FALLBACK_EVIDENCE_TEXT'));
 });
+
+test('finish separates non-completed denominator runs into attempt_receipts, reports unmatched requests in editorial_gaps, and verifies claim-map.json',async t=>{
+  let roundExec=0;
+  const fixture=await setup(t,async(role,_prompt,options)=>{
+    if(role==='critic') return reply('Advisory');
+    roundExec++;
+    if(roundExec===1){
+      const keyFail=`${fixture.cycle.store!.state.id}-r0001-fail`;
+      await options.tracker!.before({project:fixture.project,idempotency_key:keyFail});
+      fixture.backend.runs.set('r_fail_1',{run_id:'r_fail_1',status:'failed',evidence_status:'invalid',exit_code:1});
+      await options.tracker!.after({project:fixture.project,idempotency_key:keyFail},{ok:true,run_id:'r_fail_1'});
+      const keyOk=`${fixture.cycle.store!.state.id}-r0001-ok`;
+      await options.tracker!.before({project:fixture.project,idempotency_key:keyOk});
+      fixture.backend.runs.set('r_ok_1',{run_id:'r_ok_1',status:'completed',evidence_status:'recorded',exit_code:0});
+      await options.tracker!.after({project:fixture.project,idempotency_key:keyOk},{ok:true,run_id:'r_ok_1'});
+      const keyUnmatched=`${fixture.cycle.store!.state.id}-r0001-unmatched`;
+      await options.tracker!.before({project:fixture.project,idempotency_key:keyUnmatched});
+      return reply('Round 1 had a failed attempt, a completed run, and an unmatched launch request.');
+    }
+    return reply('Done.');
+  });
+
+  await fixture.cycle.start(fixture.ctx,'Separate denominator attempts and verify claim-map',{rounds:3,minutes:10,launches:5});
+  await fixture.cycle.decision('execute','Run experiment with retry',fixture.ctx,undefined,{direction:'d1',intent:'explore_new'});
+  await fixture.cycle.boundary(boundary(),fixture.ctx);
+
+  const fin=await fixture.cycle.decision('finish','Completed with supporting run and failed denominator attempt.',fixture.ctx,undefined,{
+    incumbent:{summary:'Confirmed run',runId:'r_ok_1',metric:'0.88'},
+  });
+  assert.equal(fin.status,'completed');
+  assert.deepEqual(fin.claim_map_verification,{checked:false,ok:false,issues:[],reason:'kvasir_not_initialized'});
+  const claimMap=JSON.parse(await readFile(fin.claim_map_path!,'utf8'));
+  assert.deepEqual(claimMap.embedded_run_receipts.map((r:any)=>r.run_id),['r_ok_1']);
+  assert.deepEqual(claimMap.attempt_receipts.map((r:any)=>r.run_id),['r_fail_1']);
+  const byId=new Map<string,any>(claimMap.claims.map((c:any)=>[c.claim_id,c]));
+  assert.deepEqual(byId.get('R1').run_ids,['r_ok_1']);
+  assert.deepEqual(byId.get('R1').attempt_run_ids,['r_fail_1']);
+  assert.deepEqual(byId.get('FINAL').run_ids,['r_ok_1']);
+  assert.ok(claimMap.editorial_gaps.some((g:string)=>g.startsWith('unmatched_request:')));
+  assert.ok(!claimMap.editorial_gaps.includes('no_managed_run_receipts_attached'));
+
+  // Real initialized Kvasir project verifies claim-map.json end-to-end via EvidenceService.verify_claim_map_file.
+  const realProj=await mkdtemp(join(tmpdir(),'kvasir-claim-verify-'));
+  let realCycle:ResearchCycle|undefined;
+  t.after(async()=>{await realCycle?.shutdown();await rm(realProj,{recursive:true,force:true});});
+  const py=process.env.KVASIR_PYTHON || 'python3';
+  const repoRoot=join(import.meta.dirname,'..');
+  execFileSync(py,[join(repoRoot,'scripts','ka_admin.py'),'init','--project',realProj],{cwd:repoRoot});
+  await writeFile(join(realProj,'data.txt'),'x\n');
+  await writeFile(
+    join(realProj,'eval.py'),
+    'import json, os, pathlib, sys\n' +
+    'if sys.argv[1] == "fail": raise SystemExit(1)\n' +
+    'out = pathlib.Path(os.environ["KVASIR_RUN_DIR"]) / "metrics.json"\n' +
+    'out.write_text(json.dumps({"score": 0.91}), encoding="utf-8")\n',
+  );
+  await writeFile(join(realProj,'env.json'),JSON.stringify({
+    schema_version:1,env_id:'env_v',baseline:{repo_path:'.'},
+    protected_files:[{path:'eval.py'}],datasets:[{path:'data.txt'}],
+    primary_metric:{name:'score',direction:'maximize',parser:'json_path',path:'score'},
+  }));
+  await writeFile(join(realProj,'spec_fail.json'),JSON.stringify({
+    schema_version:1,purpose:'baseline',command:[py,'eval.py','fail'],cwd:'.',
+    environment_path:'env.json',method_id:'base',seed:1,
+    resources:{timeout_seconds:30,max_log_bytes:65536},metrics_path:'metrics.json',outputs:['metrics.json'],
+  }));
+  await writeFile(join(realProj,'spec_ok.json'),JSON.stringify({
+    schema_version:1,purpose:'baseline',command:[py,'eval.py','ok'],cwd:'.',
+    environment_path:'env.json',method_id:'base',seed:2,
+    resources:{timeout_seconds:30,max_log_bytes:65536},metrics_path:'metrics.json',outputs:['metrics.json'],
+  }));
+  const runSpec=(specPath:string,key:string)=>JSON.parse(execFileSync(py,[
+    '-c',
+    [
+      'import json, sys, time',
+      'sys.path.insert(0, sys.argv[1])',
+      'from kvasir_agent.services.evidence import EvidenceService, TERMINAL',
+      'svc = EvidenceService(sys.argv[2])',
+      'r = svc.run(sys.argv[3], sys.argv[4])',
+      'while r["status"] not in TERMINAL:',
+      '    time.sleep(0.05)',
+      '    r = svc.status(r["run_id"])',
+      'print(json.dumps(r))',
+    ].join('\n'),
+    repoRoot,realProj,specPath,key,
+  ],{cwd:repoRoot,encoding:'utf8'}));
+
+  let activeTools=['read','bash','ka_experiment'];
+  const realPi={getAllTools:()=>[{name:'read'}],getActiveTools:()=>activeTools,setActiveTools:(tools:string[])=>{activeTools=[...tools];},sendMessage:()=>{}} as unknown as ExtensionAPI;
+  const realCtx={cwd:realProj,sessionManager:{getSessionFile:()=>'/session/real.jsonl'}} as unknown as ExtensionCommandContext;
+  const realBackend=new Backend(py);
+  realCycle=new ResearchCycle(realPi,realBackend,async(role,_prompt,options)=>{
+    if(role==='critic') return reply('Advisory');
+    const cid=realCycle!.store!.state.id;
+    const failKey=`${cid}-r0001-fail`;
+    await options.tracker!.before({project:realProj,idempotency_key:failKey});
+    const rFail=runSpec('spec_fail.json',failKey);
+    await options.tracker!.after({project:realProj,idempotency_key:failKey},rFail);
+    const okKey=`${cid}-r0001-ok`;
+    await options.tracker!.before({project:realProj,idempotency_key:okKey});
+    const rOk=runSpec('spec_ok.json',okKey);
+    await options.tracker!.after({project:realProj,idempotency_key:okKey},rOk);
+    return reply('Executed failed attempt then valid baseline.');
+  });
+
+  await realCycle.start(realCtx,'Verify real claim-map with failed + completed run',{rounds:3,minutes:10,launches:4});
+  await realCycle.decision('execute','Run both attempts',realCtx,undefined,{direction:'base',intent:'explore_new'});
+  await realCycle.boundary(boundary(),realCtx);
+  const okRunId=realCycle.store!.state.requests.find(r=>r.key.endsWith('-ok'))!.runId!;
+  const realFin=await realCycle.decision('finish','Verified real run despite earlier failed attempt.',realCtx,undefined,{
+    incumbent:{summary:'Valid baseline',runId:okRunId,metric:'0.91'},
+  });
+  assert.equal(realFin.status,'completed');
+  assert.deepEqual(realFin.claim_map_verification,{checked:true,ok:true,issues:[]});
+  const realClaimMap=JSON.parse(await readFile(realFin.claim_map_path!,'utf8'));
+  assert.equal(realClaimMap.embedded_run_receipts.length,1);
+  assert.equal(realClaimMap.attempt_receipts.length,1);
+  assert.equal(realClaimMap.embedded_run_receipts[0].run_id,okRunId);
+});

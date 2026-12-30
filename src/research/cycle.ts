@@ -4,7 +4,7 @@ import { access, chmod, copyFile, lstat, mkdir, open, readdir, readFile, readlin
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, TurnEndEvent, BoundaryResult } from "@earendil-works/pi-coding-agent";
-import { Backend, type Payload, type RunTracker } from "../backend.ts";
+import { Backend, PACKAGE_ROOT, type Payload, type RunTracker } from "../backend.ts";
 import {
   CycleStore,
   contractLimits,
@@ -86,6 +86,17 @@ function mergeRunIds(...lists: Array<ReadonlyArray<string | undefined> | undefin
     }
   }
   return out;
+}
+
+function isSupportingReceipt(receipt: Payload): boolean {
+  if (typeof receipt.run_id !== "string" || !receipt.run_id.trim()) return false;
+  const status = typeof receipt.status === "string" ? receipt.status : "";
+  if (status !== "completed" && status !== "imported") return false;
+  if (receipt.evidence_status !== undefined && receipt.evidence_status !== "recorded" && receipt.evidence_status !== "verified") {
+    return false;
+  }
+  if (receipt.exit_code !== undefined && receipt.exit_code !== 0) return false;
+  return true;
 }
 
 export async function gitArchiveToDir(
@@ -707,8 +718,19 @@ export class ResearchCycle {
     if (ledgerChanged) await store.saveLedger();
     if (action === "finish") {
       try {
-        if (store.state.requests.length) await this.stopRuns();
-        const receipts = store.state.requests.length ? await this.receipts() : [];
+        let receipts = store.state.requests.length ? await this.receipts() : [];
+        const runningIds = new Set(
+          receipts
+            .filter(r => typeof r.run_id === "string" && !TERMINAL.has(r.status))
+            .map(r => r.run_id as string),
+        );
+        if (runningIds.size) {
+          for (const runId of runningIds) {
+            const stopped = await this.backend.call("ka_experiment", { project: store.state.project, action: "stop", run_id: runId });
+            if (!stopped.ok) throw new Error(stopped.error || "Cannot stop experiment");
+          }
+          receipts = await this.receipts();
+        }
         const seenReceiptIds = new Set(mergeRunIds(receipts.map(r => (typeof r.run_id === "string" ? r.run_id : undefined))));
         const extraCandidateIds = mergeRunIds(
           ...(store.state.ledger || []).map(entry => entry.runIds),
@@ -736,7 +758,17 @@ export class ResearchCycle {
         const report = await store.file("report.md", reportContent);
         const reportSha = createHash("sha256").update(reportContent, "utf8").digest("hex");
         const relReport = relative(store.state.project, report).split(sep).join("/");
-        const receiptRunIds = mergeRunIds(receipts.map(r => (typeof r.run_id === "string" ? r.run_id : undefined)));
+        const supportingReceipts: Payload[] = [];
+        const attemptReceipts: Payload[] = [];
+        for (const rec of receipts) {
+          if (isSupportingReceipt(rec)) supportingReceipts.push(rec);
+          else if (typeof rec.run_id === "string" && rec.run_id.trim()) attemptReceipts.push(rec);
+        }
+        const supportingRunIds = mergeRunIds(supportingReceipts.map(r => (typeof r.run_id === "string" ? r.run_id : undefined)));
+        const attemptRunIds = new Set(mergeRunIds(attemptReceipts.map(r => (typeof r.run_id === "string" ? r.run_id : undefined))));
+        const unmatchedRequestKeys = Array.from(
+          new Set(store.state.requests.filter(req => !req.runId).map(req => req.key)),
+        );
         const claimEntries = (store.state.ledger || []).map(entry => {
           const roundPrefix = `${store.state.id}-r${String(entry.round).padStart(4, "0")}-`;
           const shortPrefix = `${store.state.id}-r${entry.round}-`;
@@ -746,7 +778,8 @@ export class ResearchCycle {
           const incRuns = store.state.incumbent?.round === entry.round
             ? [store.state.incumbent.runId, ...(store.state.incumbent.confirmationRunIds || [])]
             : [];
-          const matchedRun = mergeRunIds(entry.runIds, requestRuns, incRuns);
+          const matchedRun = mergeRunIds(entry.runIds, requestRuns, incRuns).filter(rid => !attemptRunIds.has(rid));
+          const matchedAttempts = mergeRunIds(entry.runIds, requestRuns).filter(rid => attemptRunIds.has(rid));
           return {
             claim_id: `R${entry.round}`,
             location: `ledger.md#round-${entry.round}`,
@@ -757,16 +790,17 @@ export class ResearchCycle {
             outcome: entry.outcome,
             metric: entry.metric,
             run_ids: matchedRun,
+            ...(matchedAttempts.length ? { attempt_run_ids: matchedAttempts } : {}),
             artifact: entry.artifact,
             result: entry.result,
           };
         });
         const finalRunIds = mergeRunIds(
-          receiptRunIds,
+          supportingRunIds,
           ...claimEntries.map(claim => claim.run_ids),
           [store.state.incumbent?.runId],
           store.state.incumbent?.confirmationRunIds,
-        );
+        ).filter(rid => !attemptRunIds.has(rid));
         claimEntries.push({
           claim_id: "FINAL",
           location: `${relReport}#summary`,
@@ -787,6 +821,9 @@ export class ResearchCycle {
         if (!finalRunIds.length) {
           editorialGaps.push("no_managed_run_receipts_attached");
         }
+        for (const key of unmatchedRequestKeys) {
+          editorialGaps.push(`unmatched_request:${key}`);
+        }
         const claimMapPath = await store.file("claim-map.json", JSON.stringify({
           schema_version: 1,
           cycle_id: store.state.id,
@@ -796,12 +833,28 @@ export class ResearchCycle {
           incumbent: store.state.incumbent || null,
           diagnostic_leads: store.state.diagnosticLeads || [],
           claims: claimEntries,
-          embedded_run_receipts: receipts,
+          embedded_run_receipts: supportingReceipts,
+          attempt_receipts: attemptReceipts,
           editorial_gaps: editorialGaps,
         }, null, 2) + "\n");
-        if (!this.active) return { ok: true, status: store.state.status, report_path: report, claim_map_path: claimMapPath };
+        const claimMapVerification = await this.verifyClaimMap(store.state.project, claimMapPath);
+        if (!this.active) {
+          return {
+            ok: true,
+            status: store.state.status,
+            report_path: report,
+            claim_map_path: claimMapPath,
+            claim_map_verification: claimMapVerification,
+          };
+        }
         store.state.status = "completed"; store.state.phase = "ready"; await store.save(); this.restore();
-        return { ok: true, status: "completed", report_path: report, claim_map_path: claimMapPath };
+        return {
+          ok: true,
+          status: "completed",
+          report_path: report,
+          claim_map_path: claimMapPath,
+          claim_map_verification: claimMapVerification,
+        };
       } catch (error) { await this.interrupt(error); throw error; }
     }
     this.busy = true;
@@ -960,6 +1013,46 @@ export class ResearchCycle {
         if (!this.active && request.runId) await this.backend.call("ka_experiment", { project: this.store!.state.project, action: "stop", run_id: request.runId });
       },
     };
+  }
+
+  private async verifyClaimMap(
+    project: string,
+    claimMapPath: string,
+  ): Promise<{ checked: boolean; ok: boolean; issues: string[]; reason?: string }> {
+    const manifestPath = join(project, "Kvasir-agent", "research.yaml");
+    const hasManifest = await access(manifestPath).then(() => true, () => false);
+    if (!hasManifest) {
+      return { checked: false, ok: false, issues: [], reason: "kvasir_not_initialized" };
+    }
+    try {
+      const canonicalProject = await realpath(project);
+      const relClaimMap = relative(canonicalProject, await realpath(claimMapPath)).split(sep).join("/");
+      const script = [
+        "import json, sys",
+        "sys.path.insert(0, sys.argv[1])",
+        "from kvasir_agent.services.evidence import EvidenceService",
+        "print(json.dumps(EvidenceService(sys.argv[2]).verify_claim_map_file(sys.argv[3])))",
+      ].join("\n");
+      const { stdout } = await execFileAsync(
+        this.backend.python,
+        ["-c", script, PACKAGE_ROOT, canonicalProject, relClaimMap],
+        {
+          cwd: PACKAGE_ROOT,
+          timeout: 10_000,
+          maxBuffer: 512 * 1024,
+          env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+        },
+      );
+      const parsed = JSON.parse(stdout) as { checked?: unknown; ok?: unknown; issues?: unknown; reason?: unknown };
+      return {
+        checked: Boolean(parsed.checked),
+        ok: Boolean(parsed.ok),
+        issues: Array.isArray(parsed.issues) ? parsed.issues.map(String) : [],
+        ...(typeof parsed.reason === "string" ? { reason: parsed.reason } : {}),
+      };
+    } catch (error) {
+      return { checked: false, ok: false, issues: [String(error).slice(0, 200)] };
+    }
   }
 
   private async receipts(): Promise<Payload[]> {
