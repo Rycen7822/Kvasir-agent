@@ -1,6 +1,6 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
+import { access, chmod, copyFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, TurnEndEvent, BoundaryResult } from "@earendil-works/pi-coding-agent";
@@ -88,7 +88,13 @@ function mergeRunIds(...lists: Array<ReadonlyArray<string | undefined> | undefin
   return out;
 }
 
-async function gitArchiveToDir(project: string, resolvedRef: string, targetDir: string): Promise<boolean> {
+export async function gitArchiveToDir(
+  project: string,
+  resolvedRef: string,
+  targetDir: string,
+  timeoutMs = 60_000,
+  killGraceMs = 2_000,
+): Promise<boolean> {
   if (!isSafeGitRef(resolvedRef)) return false;
   await mkdir(targetDir, { recursive: true });
   return new Promise<boolean>(resolvePromise => {
@@ -100,46 +106,101 @@ async function gitArchiveToDir(project: string, resolvedRef: string, targetDir: 
       stdio: ["pipe", "ignore", "ignore"],
     });
     let settled = false;
+    let failed = false;
+    let gitDone = false;
+    let tarDone = false;
     let gitCode: number | null = null;
     let tarCode: number | null = null;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let hardTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (hardTimer) clearTimeout(hardTimer);
       resolvePromise(ok);
     };
-    const timer = setTimeout(() => {
-      git.kill("SIGTERM");
-      tar.kill("SIGTERM");
-      finish(false);
-    }, 60_000);
-    timer.unref();
-    const maybeDone = () => {
-      if (gitCode !== null && tarCode !== null) finish(gitCode === 0 && tarCode === 0);
+    const safeKill = (proc: ChildProcess, sig: NodeJS.Signals) => {
+      try { if (proc.exitCode === null && proc.signalCode === null) proc.kill(sig); } catch {}
     };
-    git.on("error", () => { tar.kill("SIGTERM"); finish(false); });
-    tar.on("error", () => { git.kill("SIGTERM"); finish(false); });
+    const maybeDone = () => {
+      if (gitDone && tarDone) finish(!failed && gitCode === 0 && tarCode === 0);
+    };
+    const abortAndWait = () => {
+      if (failed) return;
+      failed = true;
+      try { git.stdout.unpipe(tar.stdin); } catch {}
+      try { tar.stdin.destroy(); } catch {}
+      if (!gitDone) safeKill(git, "SIGTERM");
+      if (!tarDone) safeKill(tar, "SIGTERM");
+      maybeDone();
+      if (!settled) {
+        killTimer = setTimeout(() => {
+          if (!gitDone) safeKill(git, "SIGKILL");
+          if (!tarDone) safeKill(tar, "SIGKILL");
+          hardTimer = setTimeout(() => finish(false), Math.max(100, killGraceMs));
+          hardTimer.unref();
+        }, Math.max(10, killGraceMs));
+        killTimer.unref();
+      }
+    };
+    const timer = setTimeout(abortAndWait, timeoutMs);
+    timer.unref();
+    git.on("error", () => { gitDone = true; gitCode = 1; abortAndWait(); });
+    tar.on("error", () => { tarDone = true; tarCode = 1; abortAndWait(); });
     git.stdout.on("error", () => {});
     tar.stdin.on("error", () => {});
     git.stdout.pipe(tar.stdin);
-    git.on("close", code => { gitCode = code ?? 1; maybeDone(); });
-    tar.on("close", code => {
-      tarCode = code ?? 1;
-      if (tarCode !== 0 && gitCode === null) git.kill("SIGTERM");
+    git.on("close", (code, sig) => {
+      gitDone = true;
+      gitCode = sig ? 1 : (code ?? 1);
+      if (gitCode !== 0 && !tarDone) {
+        try { tar.stdin.end(); } catch {}
+      }
+      maybeDone();
+    });
+    tar.on("close", (code, sig) => {
+      tarDone = true;
+      tarCode = sig ? 1 : (code ?? 1);
+      if (tarCode !== 0 && !gitDone) abortAndWait();
       maybeDone();
     });
   });
 }
 
-async function sanitizeExtractedTree(rootDir: string): Promise<void> {
+async function makeDirsWritable(rootPath: string): Promise<void> {
+  const st = await lstat(rootPath).catch(() => null);
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return;
+  if ((st.mode & 0o700) !== 0o700) {
+    await chmod(rootPath, (st.mode & 0o777) | 0o700).catch(() => {});
+  }
+  const entries = await readdir(rootPath, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.isDirectory() && !entry.isSymbolicLink()) {
+      await makeDirsWritable(join(rootPath, entry.name));
+    }
+  }
+}
+
+async function forceRm(targetPath: string): Promise<void> {
+  await makeDirsWritable(targetPath);
+  await rm(targetPath, { recursive: true, force: true });
+}
+
+export async function sanitizeExtractedTree(rootDir: string): Promise<void> {
   const canonicalRoot = await realpath(rootDir);
   const insideRoot = (candidate: string) => candidate === canonicalRoot || candidate.startsWith(canonicalRoot + sep);
   async function walk(dir: string): Promise<void> {
+    const dirStat = await lstat(dir).catch(() => null);
+    if (dirStat && !dirStat.isSymbolicLink() && dirStat.isDirectory() && (dirStat.mode & 0o700) !== 0o700) {
+      await chmod(dir, (dirStat.mode & 0o777) | 0o700);
+    }
     const entries = await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       const full = join(dir, entry.name);
       if (CLEAN_RESET_EXCLUDES.has(entry.name)) {
-        await rm(full, { recursive: true, force: true });
+        await forceRm(full);
       } else if (entry.isSymbolicLink()) {
         const rawTarget = await readlink(full).catch(() => "");
         const badRaw = !rawTarget || isAbsolute(rawTarget) || rawTarget.includes("\0") || rawTarget.includes("\\");
@@ -213,7 +274,7 @@ export async function stageCleanResetWorkspace(
   if (requestedRef && !isSafeGitRef(requestedRef)) {
     throw new Error(`Invalid incumbent gitRef for clean reset: ${requestedRef}`);
   }
-  await rm(targetDir, { recursive: true, force: true });
+  await forceRm(targetDir);
   await mkdir(targetDir, { recursive: true });
 
   let method: "git_archive" | "clean_copy" = "clean_copy";
@@ -229,7 +290,7 @@ export async function stageCleanResetWorkspace(
       method = "git_archive";
       resolvedRef = resolvedSha;
     } else {
-      await rm(targetDir, { recursive: true, force: true });
+      await forceRm(targetDir);
       await mkdir(targetDir, { recursive: true });
     }
   }
@@ -246,6 +307,7 @@ export async function stageCleanResetWorkspace(
           const canonicalTarget = await realpath(targetDir);
           const dstCandidate = await safePath(canonicalTarget, rel);
           await mkdir(dirname(dstCandidate), { recursive: true });
+          await rm(dstCandidate, { force: true });
           await copyFile(srcCandidate, dstCandidate);
         }
       }
@@ -302,6 +364,31 @@ function parseSelectedEvidenceSpecs(assessment: string): Array<{ relPath: string
   return specs;
 }
 
+const SELECTED_EVIDENCE_MAX_BYTES = 256 * 1024;
+
+async function readBoundedTextFile(target: string, maxBytes = SELECTED_EVIDENCE_MAX_BYTES): Promise<string | null> {
+  const pre = await lstat(target);
+  if (!pre.isFile()) return null;
+  const fh = await open(target, "r");
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) return null;
+    const cap = Math.min(Math.max(st.size, 0), maxBytes);
+    const buf = Buffer.allocUnsafe(cap);
+    let offset = 0;
+    while (offset < cap) {
+      const { bytesRead } = await fh.read(buf, offset, cap - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    const slice = buf.subarray(0, offset);
+    if (slice.includes(0)) return null;
+    return slice.toString("utf8");
+  } finally {
+    await fh.close();
+  }
+}
+
 async function loadSelectedEvidence(project: string, assessment: string, fallbackEvidence: string): Promise<string> {
   const specs = parseSelectedEvidenceSpecs(assessment);
   if (!specs.length) return fallbackEvidence;
@@ -309,14 +396,17 @@ async function loadSelectedEvidence(project: string, assessment: string, fallbac
   let curated = "";
   for (const spec of specs) {
     if (curated.length >= 16_000) break;
+    if (spec.relPath.toLowerCase().endsWith(".pdf")) continue;
     try {
       const target = await safePath(canonical, spec.relPath);
-      const text = await readFile(target, "utf8");
+      const text = await readBoundedTextFile(target);
+      if (text === null) continue;
       let excerpt = text;
       let label = spec.relPath;
       if (spec.start !== undefined) {
         const lines = text.split("\n");
         const from = Math.max(1, spec.start);
+        if (from > lines.length) continue;
         const to = Math.min(lines.length, Math.max(from, spec.end ?? from));
         excerpt = lines.slice(from - 1, to).join("\n");
         label = `${spec.relPath}:${from}-${to}`;
@@ -550,12 +640,6 @@ export class ResearchCycle {
       scopeStatus: options?.scopeStatus,
       incumbent: options?.incumbent,
     });
-    const prev = (store.state.ledger || []).find(entry => entry.round === store.state.round);
-    let ledgerChanged = false;
-    if (prev && options?.prevOutcome) {
-      prev.outcome = options.prevOutcome;
-      ledgerChanged = true;
-    }
     if (options?.incumbent) {
       const checkIds = mergeRunIds([options.incumbent.runId], options.incumbent.confirmationRunIds);
       for (const rid of checkIds) {
@@ -569,10 +653,28 @@ export class ResearchCycle {
           if (err instanceof Error && err.message.includes("cannot promote incumbent directly")) throw err;
         }
       }
+    }
+    if (action === "execute" && store.exhausted()) {
+      await this.limit();
+      throw new Error("Research budget exhausted");
+    }
+    const needGit = Boolean(
+      (options?.incumbent && !options.incumbent.gitRef) ||
+      (!options?.incumbent && options?.screeningLead && !options.screeningLead.gitRef) ||
+      (options?.diagnosticLead && !options.diagnosticLead.gitRef),
+    );
+    const defaultGitRef = needGit ? await gitHead(store.state.project) : undefined;
+    const prev = (store.state.ledger || []).find(entry => entry.round === store.state.round);
+    let ledgerChanged = false;
+    if (prev && options?.prevOutcome) {
+      prev.outcome = options.prevOutcome;
+      ledgerChanged = true;
+    }
+    if (options?.incumbent) {
       store.state.incumbent = {
         round: store.state.round,
         ...options.incumbent,
-        gitRef: options.incumbent.gitRef || await gitHead(store.state.project),
+        gitRef: options.incumbent.gitRef || defaultGitRef,
       };
       store.state.screeningLead = undefined;
       if (prev) {
@@ -586,7 +688,7 @@ export class ResearchCycle {
       store.state.screeningLead = {
         round: store.state.round,
         ...options.screeningLead,
-        gitRef: options.screeningLead.gitRef || await gitHead(store.state.project),
+        gitRef: options.screeningLead.gitRef || defaultGitRef,
       };
       ledgerChanged = true;
     }
@@ -594,7 +696,7 @@ export class ResearchCycle {
       const lead: CycleDiagnosticLead = {
         round: store.state.round,
         ...options.diagnosticLead,
-        gitRef: options.diagnosticLead.gitRef || await gitHead(store.state.project),
+        gitRef: options.diagnosticLead.gitRef || defaultGitRef,
       };
       store.state.diagnosticLeads = [
         ...(store.state.diagnosticLeads || []).filter(item => item.round !== lead.round),
@@ -607,6 +709,23 @@ export class ResearchCycle {
       try {
         if (store.state.requests.length) await this.stopRuns();
         const receipts = store.state.requests.length ? await this.receipts() : [];
+        const seenReceiptIds = new Set(mergeRunIds(receipts.map(r => (typeof r.run_id === "string" ? r.run_id : undefined))));
+        const extraCandidateIds = mergeRunIds(
+          ...(store.state.ledger || []).map(entry => entry.runIds),
+          [store.state.incumbent?.runId],
+          store.state.incumbent?.confirmationRunIds,
+          [store.state.screeningLead?.runId],
+          ...(store.state.diagnosticLeads || []).map(lead => [lead.runId]),
+        ).filter(rid => !seenReceiptIds.has(rid));
+        for (const rid of extraCandidateIds) {
+          try {
+            const rec = await this.backend.call("ka_research_status", { project: store.state.project, run_id: rid });
+            if (rec.ok && typeof rec.run_id === "string" && rec.run_id.trim()) {
+              receipts.push(rec);
+              seenReceiptIds.add(rec.run_id.trim());
+            }
+          } catch {}
+        }
         const sections = [text];
         const contractLines = renderContractLines(store.state.contract);
         if (contractLines.length) sections.push(contractLines.join("\n"));
@@ -620,8 +739,9 @@ export class ResearchCycle {
         const receiptRunIds = mergeRunIds(receipts.map(r => (typeof r.run_id === "string" ? r.run_id : undefined)));
         const claimEntries = (store.state.ledger || []).map(entry => {
           const roundPrefix = `${store.state.id}-r${String(entry.round).padStart(4, "0")}-`;
+          const shortPrefix = `${store.state.id}-r${entry.round}-`;
           const requestRuns = store.state.requests
-            .filter(req => req.round === entry.round || req.key.startsWith(roundPrefix))
+            .filter(req => req.round === entry.round || req.key.startsWith(roundPrefix) || req.key.startsWith(shortPrefix))
             .map(req => req.runId);
           const incRuns = store.state.incumbent?.round === entry.round
             ? [store.state.incumbent.runId, ...(store.state.incumbent.confirmationRunIds || [])]
@@ -664,7 +784,7 @@ export class ResearchCycle {
         if (store.state.incumbent && !store.state.incumbent.runId) {
           editorialGaps.push("incumbent_missing_managed_run_id");
         }
-        if (!receiptRunIds.length) {
+        if (!finalRunIds.length) {
           editorialGaps.push("no_managed_run_receipts_attached");
         }
         const claimMapPath = await store.file("claim-map.json", JSON.stringify({
@@ -680,11 +800,10 @@ export class ResearchCycle {
           editorial_gaps: editorialGaps,
         }, null, 2) + "\n");
         if (!this.active) return { ok: true, status: store.state.status, report_path: report, claim_map_path: claimMapPath };
-        store.state.status = "completed"; await store.save(); this.restore();
+        store.state.status = "completed"; store.state.phase = "ready"; await store.save(); this.restore();
         return { ok: true, status: "completed", report_path: report, claim_map_path: claimMapPath };
       } catch (error) { await this.interrupt(error); throw error; }
     }
-    if (store.exhausted()) { await this.limit(); throw new Error("Research budget exhausted"); }
     this.busy = true;
     let finished!: () => void;
     this.investigation = new Promise<void>(resolve => { finished = resolve; });

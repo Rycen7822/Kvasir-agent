@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
-import { access, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdtemp, mkdir, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionCommandContext, ToolCallEvent, TurnEndEvent } from '@earendil-works/pi-coding-agent';
 import { Backend, type Payload } from '../src/backend.ts';
 import { registerKvasir } from '../src/extension.ts';
-import { ResearchCycle, stageCleanResetWorkspace } from '../src/research/cycle.ts';
+import { ResearchCycle, gitArchiveToDir, sanitizeExtractedTree, stageCleanResetWorkspace } from '../src/research/cycle.ts';
 import { CycleStore, metaReviewNotice, stagnationNotice } from '../src/research/store.ts';
 import type { Worker } from '../src/research/worker.ts';
 
@@ -735,4 +735,283 @@ test('multi-round claim-map persists per-round runIds + confirmationRunIds, supp
   assert.deepEqual(byId.get('R1').run_ids,['run_imp_1']);
   assert.deepEqual(byId.get('R2').run_ids,['run_exp_2','run_conf_2a','run_conf_2b']);
   assert.deepEqual(byId.get('FINAL').run_ids,['run_imp_1','run_exp_2','run_conf_2a','run_conf_2b']);
+});
+
+test('/research start CLI contract overrides take precedence over camelCase contract.json and reject non-object JSON',async t=>{
+  const project=await mkdtemp(join(tmpdir(),'kvasir-contract-cli-'));
+  t.after(async()=>{await rm(project,{recursive:true,force:true});});
+  const commands=new Map<string,{handler:(args:string,ctx:any)=>Promise<void>}>();
+  const pi={
+    registerTool:()=>{},
+    registerCommand:(name:string,def:any)=>{commands.set(name,def);},
+    on:()=>()=>{},
+    getAllTools:()=>[{name:'read'}],
+    getActiveTools:()=>['read'],
+    setActiveTools:()=>{},
+    sendMessage:()=>{},
+  } as unknown as ExtensionAPI;
+  const cycle=registerKvasir(pi);
+  t.after(async()=>{await cycle.shutdown();});
+
+  const captured:Array<{goal:string;limits:any;contract:any}>=[];
+  (cycle as any).start=async(_ctx:any,goal:string,limits:any,contract:any)=>{
+    captured.push({goal,limits,contract});
+    return {id:'c_0123456789abcdef',status:'active',phase:'deciding',round:0,maxRounds:limits.rounds,launches:0,maxLaunches:limits.launches};
+  };
+  const notifications:Array<{msg:string;level:string}>=[];
+  const ctx={
+    cwd:project,
+    isIdle:()=>true,
+    abort:()=>{},
+    sessionManager:{getSessionFile:()=>'/session/main.jsonl'},
+    ui:{notify:(msg:string,level:string)=>{notifications.push({msg,level});}},
+  };
+  const handler=commands.get('research')!.handler;
+
+  await writeFile(join(project,'contract.json'),JSON.stringify({
+    primaryPrediction:'Beat baseline by 2%',
+    pivotPolicy:'allow_alternatives',
+    maxPivots:3,
+    maxSupplementsPerDirection:2,
+  }));
+  await handler('start --contract contract.json --pivot-policy fixed_method --max-pivots 0 --max-supplements 0 Run goal',ctx);
+  assert.equal(captured.length,1);
+  assert.equal(captured[0].goal,'Run goal');
+  assert.deepEqual(captured[0].contract,{
+    primaryPrediction:'Beat baseline by 2%',
+    pivotPolicy:'fixed_method',
+    maxPivots:0,
+    maxSupplementsPerDirection:0,
+  });
+
+  await writeFile(join(project,'snake.json'),JSON.stringify({
+    strongest_comparator:'BaseX',
+    pivot_policy:'replication',
+    max_pivots:4,
+    max_supplements_per_direction:3,
+  }));
+  await handler('start --contract snake.json --pivot-policy allow_alternatives --max-pivots 1 --max-supplements 0 Snake goal',ctx);
+  assert.equal(captured.length,2);
+  assert.deepEqual(captured[1].contract,{
+    strongestComparator:'BaseX',
+    pivotPolicy:'allow_alternatives',
+    maxPivots:1,
+    maxSupplementsPerDirection:0,
+  });
+
+  for (const badJson of ['[]','null','"text"','42']) {
+    await writeFile(join(project,'bad.json'),badJson);
+    notifications.length=0;
+    await handler('start --contract bad.json Bad goal',ctx);
+    assert.equal(captured.length,2);
+    assert.equal(notifications.at(-1)?.level,'error');
+    assert.match(notifications.at(-1)!.msg,/JSON object/);
+  }
+});
+
+test('CycleStore writer.lock acquires atomically, recovers 0-byte/stale locks safely under race, and release ignores ENOENT',async t=>{
+  const {project}=await setup(t,async()=>reply('Unused'));
+  const store=await CycleStore.create(project,'Lock test',{rounds:2,minutes:5,launches:1},['read']);
+  const lockPath=join(store.directory,'writer.lock');
+
+  // External removal before release() must not throw ENOENT.
+  await rm(lockPath);
+  await store.release();
+
+  // Backdated 0-byte lock recovers immediately without SyntaxError.
+  await writeFile(lockPath,'');
+  const past=new Date(Date.now()-10_000);
+  await utimes(lockPath,past,past);
+  const sCorruptOld=await CycleStore.load(project,store.state.id);
+  await sCorruptOld.acquire();
+  assert.equal(JSON.parse(await readFile(lockPath,'utf8')).pid,process.pid);
+  await sCorruptOld.release();
+
+  // Freshly created 0-byte lock recovers cleanly once grace elapses.
+  await writeFile(lockPath,'');
+  const sCorruptFresh=await CycleStore.load(project,store.state.id);
+  await sCorruptFresh.acquire();
+  assert.equal(JSON.parse(await readFile(lockPath,'utf8')).pid,process.pid);
+  await sCorruptFresh.release();
+
+  // Concurrent recovery of a stale PID lock grants ownership to exactly one caller and preserves live lock.
+  const deadPid=Number(execFileSync(process.execPath,['-e','console.log(process.pid)'],{encoding:'utf8'}).trim());
+  await writeFile(lockPath,JSON.stringify({pid:deadPid}));
+  const r1=await CycleStore.load(project,store.state.id);
+  const r2=await CycleStore.load(project,store.state.id);
+  const outcomes=await Promise.allSettled([r1.acquire(),r2.acquire()]);
+  const fulfilled=outcomes.filter(o=>o.status==='fulfilled');
+  const rejected=outcomes.filter(o=>o.status==='rejected') as PromiseRejectedResult[];
+  assert.equal(fulfilled.length,1);
+  assert.equal(rejected.length,1);
+  assert.match(String(rejected[0].reason),/already owned/);
+  assert.equal(JSON.parse(await readFile(lockPath,'utf8')).pid,process.pid);
+
+  const r3=await CycleStore.load(project,store.state.id);
+  await assert.rejects(r3.acquire(),/already owned/);
+  const winner=outcomes[0].status==='fulfilled'?r1:r2;
+  await winner.release();
+  const leftover=(await readdir(store.directory)).filter(name=>name.startsWith('writer.lock'));
+  assert.deepEqual(leftover,[]);
+});
+
+test('clean_reset handles 0o555 read-only dirs without EACCES and gitArchiveToDir waits for SIGKILL close on timeout',async t=>{
+  const project=await mkdtemp(join(tmpdir(),'kvasir-ro-reset-'));
+  t.after(async()=>{await rm(project,{recursive:true,force:true});});
+  await mkdir(join(project,'src'),{recursive:true});
+  await writeFile(join(project,'src','app.py'),'V = 1\n');
+  execFileSync('git',['init','-q'],{cwd:project});
+  execFileSync('git',['config','user.email','test@example.com'],{cwd:project});
+  execFileSync('git',['config','user.name','Test'],{cwd:project});
+  execFileSync('git',['add','.'],{cwd:project});
+  execFileSync('git',['commit','-q','-m','init'],{cwd:project});
+  const headSha=execFileSync('git',['rev-parse','HEAD'],{cwd:project,encoding:'utf8'}).trim();
+
+  // Pre-existing 0o555 nested directories in targetDir must be cleaned without EACCES.
+  const dst=join(project,'Kvasir-agent','clean-work');
+  const roNested=join(dst,'ro_parent','ro_child');
+  await mkdir(roNested,{recursive:true});
+  await writeFile(join(roNested,'stale.txt'),'old');
+  await chmod(roNested,0o555);
+  await chmod(join(dst,'ro_parent'),0o555);
+  const staged=await stageCleanResetWorkspace(project,dst);
+  assert.equal(staged.method,'git_archive');
+  assert.equal(await readFile(join(dst,'src','app.py'),'utf8'),'V = 1\n');
+
+  // sanitizeExtractedTree handles 0o555 dirs containing excluded files and excluded 0o555 subdirs.
+  const extractTree=join(project,'Kvasir-agent','extract-ro');
+  await mkdir(join(extractTree,'ro_box','.claude','nested'),{recursive:true});
+  await writeFile(join(extractTree,'ro_box','results.tsv'),'noise');
+  await writeFile(join(extractTree,'ro_box','.claude','nested','mem.md'),'secret');
+  await writeFile(join(extractTree,'ro_box','keep.py'),'OK = 1\n');
+  await chmod(join(extractTree,'ro_box','.claude','nested'),0o555);
+  await chmod(join(extractTree,'ro_box','.claude'),0o555);
+  await chmod(join(extractTree,'ro_box'),0o555);
+  await sanitizeExtractedTree(extractTree);
+  assert.equal(await readFile(join(extractTree,'ro_box','keep.py'),'utf8'),'OK = 1\n');
+  assert.equal(await access(join(extractTree,'ro_box','results.tsv')).then(()=>true,()=>false),false);
+  assert.equal(await access(join(extractTree,'ro_box','.claude')).then(()=>true,()=>false),false);
+
+  // gitArchiveToDir timeout escalates SIGTERM -> SIGKILL and waits for child exit before resolving false.
+  const fakeBin=await mkdtemp(join(tmpdir(),'kvasir-fake-tar-'));
+  const tarPidFile=join(fakeBin,'tar.pid');
+  t.after(async()=>{await rm(fakeBin,{recursive:true,force:true});});
+  const fakeTar=join(fakeBin,'tar');
+  await writeFile(
+    fakeTar,
+    `#!/usr/bin/env bash\ntrap '' TERM\necho $$ > ${JSON.stringify(tarPidFile)}\nsleep 15\n`,
+  );
+  await chmod(fakeTar,0o755);
+  const prevPath=process.env.PATH || '';
+  process.env.PATH=`${fakeBin}:${prevPath}`;
+  try {
+    const timedOutDir=join(project,'Kvasir-agent','timed-out-archive');
+    const ok=await gitArchiveToDir(project,headSha,timedOutDir,100,150);
+    assert.equal(ok,false);
+    const tarPid=Number((await readFile(tarPidFile,'utf8')).trim());
+    assert.ok(Number.isInteger(tarPid) && tarPid>0);
+    let alive=true;
+    try { process.kill(tarPid,0); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code==='ESRCH') alive=false;
+    }
+    assert.equal(alive,false,'tar process must be dead before gitArchiveToDir resolves false');
+  } finally {
+    process.env.PATH=prevPath;
+  }
+});
+
+test('decision validates replayed runs and exhausted budget before mutating state/ledger, and finish sets phase=ready + editorialGaps',async t=>{
+  const {project,cycle,ctx,backend}=await setup(t,async role=>reply(role==='critic'?'Advisory':'Completed round.'));
+  await cycle.start(ctx,'No pre-mutation on rejected decisions',{rounds:3,minutes:10,launches:2});
+  await cycle.decision('execute','Round 1 work',ctx,undefined,{direction:'d1',intent:'explore_new'});
+  await cycle.boundary(boundary(),ctx);
+  const ledgerBefore=await readFile(join(cycle.store!.directory,'ledger.md'),'utf8');
+
+  // Replayed incumbent rejection must not mutate prev.outcome, diagnosticLeads, or ledger.md.
+  const replayDir=join(project,'Kvasir-agent','runs','r_rep_check');
+  await mkdir(replayDir,{recursive:true});
+  await writeFile(join(replayDir,'run.json'),JSON.stringify({
+    run_id:'r_rep_check',status:'completed',spec:{result_origin:{kind:'replayed',source_run_id:'r_src'}},
+  }));
+  await assert.rejects(
+    cycle.decision('execute','Try replayed promotion',ctx,undefined,{
+      prevOutcome:'established',
+      incumbent:{summary:'Replayed bogus',runId:'r_rep_check'},
+      diagnosticLead:{summary:'Should not persist'},
+    }),
+    /cannot promote incumbent directly/,
+  );
+  assert.equal(cycle.store!.state.ledger![0].outcome,'completed');
+  assert.equal(cycle.store!.state.incumbent,undefined);
+  assert.deepEqual(cycle.store!.state.diagnosticLeads,[]);
+  assert.equal(await readFile(join(cycle.store!.directory,'ledger.md'),'utf8'),ledgerBefore);
+
+  // Exhausted budget rejection must not mutate prev.outcome, incumbent, diagnosticLeads, or ledger.md.
+  const savedDeadline=cycle.store!.state.deadline;
+  cycle.store!.state.deadline=Date.now()-1;
+  await assert.rejects(
+    cycle.decision('execute','Try over-budget execute',ctx,undefined,{
+      prevOutcome:'established',
+      incumbent:{summary:'Over-budget incumbent',metric:'0.99'},
+      diagnosticLead:{summary:'Over-budget diag'},
+    }),
+    /Research budget exhausted/,
+  );
+  assert.equal(cycle.store!.state.status,'limited');
+  assert.equal(cycle.store!.state.ledger![0].outcome,'completed');
+  assert.equal(cycle.store!.state.incumbent,undefined);
+  assert.deepEqual(cycle.store!.state.diagnosticLeads,[]);
+  assert.equal(await readFile(join(cycle.store!.directory,'ledger.md'),'utf8'),ledgerBefore);
+
+  // Finish with incumbent.runId (even when store.state.requests is empty) sets phase="ready" and avoids false no_managed_run_receipts_attached gap.
+  cycle.store!.state.status='active';
+  cycle.store!.state.deadline=savedDeadline;
+  backend.runs.set('r_ext_finish',{run_id:'r_ext_finish',status:'completed',metric:0.95});
+  const fin=await cycle.decision('finish','Finished with verified external run.',ctx,undefined,{
+    incumbent:{summary:'External confirmed winner',runId:'r_ext_finish',metric:'0.95'},
+  });
+  assert.equal(fin.status,'completed');
+  assert.equal(cycle.store!.state.phase,'ready');
+  const claimMap=JSON.parse(await readFile(fin.claim_map_path!,'utf8'));
+  assert.deepEqual(claimMap.editorial_gaps,[]);
+  assert.ok(claimMap.embedded_run_receipts.some((r:any)=>r.run_id==='r_ext_finish'));
+  const finalClaim=claimMap.claims.find((c:any)=>c.claim_id==='FINAL');
+  assert.deepEqual(finalClaim.run_ids,['r_ext_finish']);
+});
+
+test('loadSelectedEvidence skips .pdf, rejects NUL binary files, and enforces 256 KiB read cap',async t=>{
+  const {project,cycle,ctx}=await setup(t,async role=>{
+    if (role==='critic') {
+      return {
+        text:[
+          'Advisory critique.',
+          '',
+          '## Selected Evidence',
+          '- `papers/Report.PDF` — raw pdf must be skipped',
+          '- `weights.bin` — binary NUL must be skipped',
+          '- `big.log:1-2` — head within 256 KiB cap',
+          '- `big.log:20000-20002` — tail beyond 256 KiB cap',
+          '- `notes.txt:1-1` — safe utf-8 text',
+        ].join('\n'),
+        evidence:'FALLBACK_EVIDENCE_TEXT',
+        usage:{input:2,output:2},
+      };
+    }
+    return reply('Done.');
+  });
+  await mkdir(join(project,'papers'),{recursive:true});
+  await writeFile(join(project,'papers','Report.PDF'),'%PDF-1.4\nRAW_PDF_SECRET\n');
+  await writeFile(join(project,'weights.bin'),Buffer.from('HDR\x00BINARY_NUL_SECRET'));
+  const filler='x'.repeat(63)+'\n';
+  await writeFile(join(project,'big.log'),`BIG_HEAD_ONE\nBIG_HEAD_TWO\n${filler.repeat(5000)}BIG_TAIL_SECRET\n`);
+  await writeFile(join(project,'notes.txt'),'SAFE_UTF8_LINE\n');
+
+  await cycle.start(ctx,'Guard selected evidence reads',{rounds:2,minutes:5,launches:1});
+  const obs=await readFile(join(cycle.store!.directory,cycle.store!.state.observation!),'utf8');
+  assert.ok(obs.includes('BIG_HEAD_ONE') && obs.includes('BIG_HEAD_TWO'));
+  assert.ok(obs.includes('SAFE_UTF8_LINE'));
+  assert.ok(!obs.includes('RAW_PDF_SECRET'));
+  assert.ok(!obs.includes('BINARY_NUL_SECRET'));
+  assert.ok(!obs.includes('BIG_TAIL_SECRET'));
+  assert.ok(!obs.includes('FALLBACK_EVIDENCE_TEXT'));
 });

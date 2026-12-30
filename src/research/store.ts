@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 export type CycleStatus = "active" | "paused" | "stopped" | "completed" | "limited" | "interrupted";
@@ -13,6 +13,58 @@ export const DEFAULT_MAX_SUPPLEMENTS_PER_DIRECTION = 1;
 export const MAX_RECALLED_NEGATIVE_RESULTS = 10;
 export const RUN_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const VALID_PIVOT_POLICIES = new Set<CyclePivotPolicy>(["allow_alternatives", "fixed_method", "replication"]);
+const LOCK_CORRUPT_GRACE_MS = 250;
+const LOCK_MAX_ATTEMPTS = 40;
+
+type LockInspection =
+  | { state: "missing" }
+  | { state: "live"; pid: number }
+  | { state: "stale" }
+  | { state: "corrupt"; signature: string; ageMs: number };
+
+async function inspectLockFile(path: string): Promise<LockInspection> {
+  let st;
+  try {
+    st = await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" };
+    throw error;
+  }
+  const signature = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+  const ageMs = Date.now() - st.mtimeMs;
+  if (!st.isFile()) return { state: "corrupt", signature, ageMs };
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" };
+    throw error;
+  }
+  if (!raw.trim()) return { state: "corrupt", signature, ageMs };
+  let owner: unknown;
+  try {
+    owner = JSON.parse(raw);
+  } catch {
+    return { state: "corrupt", signature, ageMs };
+  }
+  const pid = (owner as { pid?: unknown })?.pid;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return { state: "corrupt", signature, ageMs };
+  }
+  try {
+    process.kill(pid, 0);
+    return { state: "live", pid };
+  } catch (probe) {
+    const code = (probe as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return { state: "stale" };
+    if (code === "EPERM") return { state: "live", pid };
+    throw probe;
+  }
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise(resolvePromise => setTimeout(resolvePromise, ms));
+}
 
 export function isValidRunId(id: string): boolean {
   return RUN_ID_RE.test(id);
@@ -380,6 +432,7 @@ export async function normalizeCyclePath(root: string, path: string): Promise<st
 export class CycleStore {
   private writing: Promise<unknown> = Promise.resolve();
   private locked = false;
+  private lockToken?: string;
   readonly directory: string;
   readonly state: CycleState;
   constructor(directory: string, state: CycleState) { this.directory = directory; this.state = state; }
@@ -482,27 +535,119 @@ export class CycleStore {
   resolvePath(path: string): Promise<string> { return safePath(this.directory, path); }
 
   async acquire(): Promise<void> {
-    const path = join(this.directory, "writer.lock");
-    try {
-      const file = await open(path, "wx");
-      try { await file.writeFile(JSON.stringify({ pid: process.pid })); this.locked = true; }
-      finally { await file.close(); }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const owner = JSON.parse(await readFile(path, "utf8"));
-      if (!Number.isInteger(owner.pid) || owner.pid <= 0) throw new Error("Invalid research writer lock");
-      try { process.kill(owner.pid, 0); }
-      catch (probe) {
-        if ((probe as NodeJS.ErrnoException).code === "ESRCH") { await unlink(path); return this.acquire(); }
-        throw probe;
+    const lockPath = join(this.directory, "writer.lock");
+    const recoverPath = join(this.directory, "writer.lock.recover");
+    const token = randomUUID();
+    const tmpPath = join(this.directory, `writer.lock.${token}.tmp`);
+    await writeFile(tmpPath, JSON.stringify({ pid: process.pid, token }), { flag: "wx" });
+    const corruptSeenAt = new Map<string, number>();
+    const isCorruptPastGrace = (inspected: Extract<LockInspection, { state: "corrupt" }>) => {
+      if (inspected.ageMs >= LOCK_CORRUPT_GRACE_MS) return true;
+      const now = Date.now();
+      const first = corruptSeenAt.get(inspected.signature);
+      if (first === undefined) {
+        corruptSeenAt.set(inspected.signature, now);
+        return false;
       }
-      throw new Error(`Research cycle is already owned by process ${owner.pid}`);
+      return now - first >= LOCK_CORRUPT_GRACE_MS;
+    };
+    const unlinkIgnoreEnoent = (p: string) =>
+      unlink(p).catch(err => {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      });
+    const atomicRemoveStale = async (target: string) => {
+      const staleTmp = `${target}.stale.${randomUUID()}.tmp`;
+      try {
+        await rename(target, staleTmp);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw err;
+      }
+      await unlinkIgnoreEnoent(staleTmp);
+    };
+    try {
+      for (let attempt = 0; attempt < LOCK_MAX_ATTEMPTS; attempt++) {
+        try {
+          await link(tmpPath, lockPath);
+          this.locked = true;
+          this.lockToken = token;
+          return;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+        const inspected = await inspectLockFile(lockPath);
+        if (inspected.state === "missing") continue;
+        if (inspected.state === "live") {
+          throw new Error(`Research cycle is already owned by process ${inspected.pid}`);
+        }
+        if (inspected.state === "corrupt" && !isCorruptPastGrace(inspected)) {
+          await sleepMs(Math.min(Math.max(LOCK_CORRUPT_GRACE_MS - Math.max(inspected.ageMs, 0), 20), 60));
+          continue;
+        }
+        let holdingRecover = false;
+        try {
+          await link(tmpPath, recoverPath);
+          holdingRecover = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          const recStatus = await inspectLockFile(recoverPath);
+          if (recStatus.state === "stale" || (recStatus.state === "corrupt" && isCorruptPastGrace(recStatus))) {
+            await atomicRemoveStale(recoverPath);
+          } else if (recStatus.state !== "missing") {
+            await sleepMs(25);
+          }
+          continue;
+        }
+        try {
+          const recheck = await inspectLockFile(lockPath);
+          if (recheck.state === "live") {
+            throw new Error(`Research cycle is already owned by process ${recheck.pid}`);
+          }
+          if (recheck.state === "corrupt" && !isCorruptPastGrace(recheck)) {
+            continue;
+          }
+          if (recheck.state === "stale" || recheck.state === "corrupt") {
+            await atomicRemoveStale(lockPath);
+          }
+          try {
+            await link(tmpPath, lockPath);
+            this.locked = true;
+            this.lockToken = token;
+            return;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          }
+        } finally {
+          if (holdingRecover) await unlinkIgnoreEnoent(recoverPath);
+        }
+      }
+      throw new Error("Timed out acquiring research writer lock");
+    } finally {
+      await unlinkIgnoreEnoent(tmpPath);
     }
   }
 
   async release() {
     try { await this.writing; }
-    finally { if (this.locked) { await unlink(join(this.directory, "writer.lock")); this.locked = false; } }
+    finally {
+      if (this.locked) {
+        this.locked = false;
+        const lockPath = join(this.directory, "writer.lock");
+        const token = this.lockToken;
+        this.lockToken = undefined;
+        try {
+          if (token) {
+            const raw = await readFile(lockPath, "utf8");
+            const owner = JSON.parse(raw) as { token?: unknown };
+            if (owner?.token && owner.token !== token) return;
+          }
+          await unlink(lockPath);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+        }
+      }
+    }
   }
 
   async file(name: string, content: string) {

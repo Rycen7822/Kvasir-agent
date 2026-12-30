@@ -101,13 +101,18 @@ def run_batch(
         active_key = None
         if not rid:
             return
+        saved_handlers: dict[int, Any] = {}
         if is_main:
             for sig in (signal.SIGINT, signal.SIGTERM):
+                saved_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, signal.SIG_IGN)
         try:
             service.stop(rid)
         except Exception:
             pass
+        finally:
+            for sig, handler in saved_handlers.items():
+                signal.signal(sig, handler)
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         raise _BatchTerminated(signum)
@@ -147,14 +152,18 @@ def run_batch(
                 if receipt.get("error_type"):
                     entry["error_type"] = receipt["error_type"]
             except EvidenceError as exc:
-                active_run_id = None
-                active_key = None
+                failed_run_id = active_run_id
+                if active_run_id:
+                    _stop_active()
+                else:
+                    active_run_id = None
+                    active_key = None
                 entry = {
                     "index": idx,
                     "spec_path": spec_path,
                     "idempotency_key": key,
                     "ok": False,
-                    "run_id": None,
+                    "run_id": failed_run_id,
                     "status": "error",
                     "error_type": exc.kind,
                     "error": str(exc)[:240],

@@ -101,9 +101,9 @@ export function registerKvasir(pi: ExtensionAPI) {
               limits[name] = Number(value);
             } else if (name === "max-pivots" || name === "max-supplements") {
               if (!/^\d+$/.test(value)) throw new Error(`Use a nonnegative integer for --${name}`);
-              rawContract[name === "max-pivots" ? "max_pivots" : "max_supplements_per_direction"] = Number(value);
+              rawContract[name === "max-pivots" ? "maxPivots" : "maxSupplementsPerDirection"] = Number(value);
             } else if (name === "pivot-policy") {
-              rawContract.pivot_policy = value;
+              rawContract.pivotPolicy = value;
             } else if (name === "contract") {
               contractPath = value;
             }
@@ -112,8 +112,12 @@ export function registerKvasir(pi: ExtensionAPI) {
           let mergedContract: Record<string, unknown> | undefined;
           if (contractPath) {
             const target = await safePath(await realpath(ctx.cwd), contractPath);
-            const loaded = JSON.parse(await readFile(target, "utf8")) as Record<string, unknown>;
-            mergedContract = { ...loaded, ...rawContract };
+            const loaded: unknown = JSON.parse(await readFile(target, "utf8"));
+            if (!loaded || typeof loaded !== "object" || Array.isArray(loaded)) {
+              throw new Error("Contract file must be a JSON object");
+            }
+            const normalizedLoaded = normalizeContract(loaded as Record<string, unknown>) || {};
+            mergedContract = { ...normalizedLoaded, ...rawContract };
           } else if (Object.keys(rawContract).length) {
             mergedContract = rawContract;
           }
