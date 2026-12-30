@@ -864,3 +864,109 @@ def test_cycle_workflow_resilience_multiround_claim_map_e2big_and_stop_before_fi
     rep_state = json.loads((project_rep / "Kvasir-agent" / "research" / "cycles" / cid_rep / "state.json").read_text(encoding="utf-8"))
     assert rep_state.get("incumbent") is None
     assert rep_state["screeningLead"]["runId"] == rep_run_id[0]
+
+    # 4. Cancellation during executing phase stops active runs, transitions to interrupted/ready, and recovers via resume.
+    project_cancel = tmp_path / "wf-cancel-executing"
+    _init_project(project_cancel)
+    slow_spec_rel = _setup_managed_run_specs(project_cancel, sleep_seconds=30.0)
+    st_cancel = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_cancel), "action": "start", "goal": "Verify cancel recovery", "rounds": 3},
+    )
+    cid_cancel = st_cancel["cycle_id"]
+    cancel_state_path = project_cancel / "Kvasir-agent" / "research" / "cycles" / cid_cancel / "state.json"
+    launched_slow: list[str] = []
+
+    async def _run_and_cancel() -> None:
+        started_evt = asyncio.Event()
+
+        def cancel_agent(*, prompt, schema, role, type_name, workspace, model):
+            assert prompt and schema and type_name and workspace and model
+
+            async def _run():
+                if role == "R1 Critic":
+                    return {"assessment_markdown": "## Assessment\nStart slow run.\n"}
+                if role == "R1 Actor":
+                    return {"action": "execute", "direction": "m1", "intent": "explore_new", "work_order": "Run slow."}
+                if role == "R1 Executor":
+                    rr = call_tool(
+                        "ka_experiment",
+                        {"project": str(project_cancel), "action": "run", "spec_path": slow_spec_rel, "idempotency_key": f"{cid_cancel}-r1-slow"},
+                    )
+                    assert rr["ok"] is True, rr
+                    launched_slow.append(rr["run_id"])
+                    started_evt.set()
+                    await asyncio.sleep(30.0)
+                    return {"summary": "unreachable"}
+                raise AssertionError(f"Unexpected role: {role}")
+
+            return _run()
+
+        wf_task = asyncio.create_task(
+            cycle_wf.run_cycle_workflow(
+                {**st_cancel["workflow_args"], "python": sys.executable, "run_poll_seconds": 0.05},
+                agent=cancel_agent,
+                phase=lambda _: None,
+                log=lambda _: None,
+                conversation_id="conv-cancel",
+                step_index=7,
+            )
+        )
+        await asyncio.wait_for(started_evt.wait(), timeout=20.0)
+        assert json.loads(cancel_state_path.read_text(encoding="utf-8"))["phase"] == "executing"
+        wf_task.cancel()
+        try:
+            await wf_task
+            raise AssertionError("Expected CancelledError")
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(_run_and_cancel())
+    post_cancel = json.loads(cancel_state_path.read_text(encoding="utf-8"))
+    assert post_cancel["status"] == "interrupted"
+    assert post_cancel["phase"] == "ready"
+    assert post_cancel["workflow_managed"] is False
+    slow_st = call_tool("ka_research_status", {"project": str(project_cancel), "run_id": launched_slow[0]})
+    assert slow_st["status"] in cycle_wf.TERMINAL_RUN_STATUSES
+
+    resumed_after_cancel = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_cancel), "action": "resume", "cycle_id": cid_cancel},
+    )
+    assert resumed_after_cancel["ok"] is True and resumed_after_cancel["status"] == "active"
+
+    # 5. Concurrent pause/stop racing with prepare_round exits cleanly instead of raising RuntimeError.
+    project_race = tmp_path / "wf-prepare-race"
+    _init_project(project_race)
+    st_race = _mcp_call(
+        "ka_research_cycle",
+        {"project": str(project_race), "action": "start", "goal": "Verify prepare_round race", "rounds": 2},
+    )
+    cid_race = st_race["cycle_id"]
+
+    async def _run_prepare_race() -> dict[str, Any]:
+        bridge = cycle_wf.CycleMcpBridge(
+            kvasir_root=ROOT, project=project_race, cycle_id=cid_race, python_bin=sys.executable
+        )
+        orig_cycle = bridge.cycle
+
+        async def racing_cycle(action: str, *, timeout: float | None = None, **fields: Any) -> dict[str, Any]:
+            if action == "prepare_round":
+                await orig_cycle("stop", reason="concurrent stop")
+            return await orig_cycle(action, timeout=timeout, **fields)
+
+        bridge.cycle = racing_cycle
+        runner = cycle_wf._CycleRunner(
+            bridge=bridge,
+            agent=lambda **_: (_ for _ in ()).throw(AssertionError("agent should not run")),
+            phase=lambda _: None,
+            log=lambda _: None,
+            models={"critic": "inherit", "actor": "inherit", "executor": "inherit"},
+            policies={"critic": "", "actor": "", "executor": ""},
+            effective_poll=0.05,
+            allow_auto_negative=False,
+        )
+        return await runner.run("conv-race", 8)
+
+    race_res = asyncio.run(_run_prepare_race())
+    assert race_res["ok"] is True and race_res["status"] == "stopped" and race_res["exit_reason"] == "stopped"

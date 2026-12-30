@@ -723,6 +723,29 @@ class _CycleRunner:
         self.log(f"Cycle {self.bridge.cycle_id} finished: report={fin.get('report_path')}")
         return fin
 
+    async def _run_cleanup(self, label: str, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+        except Exception as exc:
+            self.log(f"Warning: {label} failed: {str(exc)[:200]}")
+
+    async def _stop_active_cycle_runs(self) -> None:
+        _, _, active_runs = scan_round_runs(self.bridge.project, f"{self.bridge.cycle_id}-")
+        for item in active_runs:
+            rid = item["run_id"]
+            try:
+                res = await self.bridge.stop_run(rid)
+                if not res.get("ok"):
+                    self.log(f"Warning: failed to stop managed run {rid} on abort: {res.get('error')}")
+            except Exception as exc:
+                self.log(f"Warning: error stopping managed run {rid} on abort: {str(exc)[:200]}")
+
     async def _execute_and_record(
         self,
         prep: dict[str, Any],
@@ -760,106 +783,115 @@ class _CycleRunner:
             reason = "budget_exhausted" if exec_started.get("budget_exhausted") else str(exec_started.get("status"))
             return exec_started, reason, False
 
-        self.phase(f"round-{round_num:04d}-executor")
-        exec_prompt = _build_executor_prompt(
-            policy_text=self.policies["executor"],
-            prep=prep,
-            status_view={**cur_status, "project": str(self.bridge.project)},
-            actor_decision=actor_decision,
-            work_order_text=work_order_text,
-            work_order_path=str(work_order_path),
-            clean_reset=clean_reset,
-            clean_brief_path=clean_brief_path,
-            stretch_target=stretch_target,
-        )
-        exec_error: str | None = None
-        raw_exec: Any = None
+        in_executing = True
         try:
-            raw_exec = await self._invoke(exec_prompt, EXEC_RESULT_SCHEMA, f"R{round_num} Executor", "self", self.models["executor"])
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            exec_error = str(exc)[:600]
-            self.log(f"Round {round_num} executor failed: {exec_error[:200]}")
-
-        exec_result = _parse_agent_dict(raw_exec) or {}
-        if not exec_result and isinstance(raw_exec, str) and raw_exec.strip():
-            exec_result = {"summary": raw_exec.strip().splitlines()[0][:500], "body": raw_exec.strip()}
-        if exec_error and not exec_result:
-            exec_result = {"summary": f"Executor failed: {exec_error[:240]}", "body": exec_error, "outcome": "partial"}
-
-        if not _read_text(artifact_path, strip=True):
-            fallback_body = (
-                _clean_str(exec_result.get("body"))
-                or _clean_str(exec_result.get("summary"))
-                or exec_error
-                or f"Round {round_num} executor finished without writing artifact.md."
+            self.phase(f"round-{round_num:04d}-executor")
+            exec_prompt = _build_executor_prompt(
+                policy_text=self.policies["executor"],
+                prep=prep,
+                status_view={**cur_status, "project": str(self.bridge.project)},
+                actor_decision=actor_decision,
+                work_order_text=work_order_text,
+                work_order_path=str(work_order_path),
+                clean_reset=clean_reset,
+                clean_brief_path=clean_brief_path,
+                stretch_target=stretch_target,
             )
-            _base.atomic_write_text(artifact_path, fallback_body.rstrip() + "\n")
+            exec_error: str | None = None
+            raw_exec: Any = None
+            try:
+                raw_exec = await self._invoke(exec_prompt, EXEC_RESULT_SCHEMA, f"R{round_num} Executor", "self", self.models["executor"])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                exec_error = str(exc)[:600]
+                self.log(f"Round {round_num} executor failed: {exec_error[:200]}")
 
-        wait_info = await self._wait_for_runs(
-            str(prep["request_key_prefix"]),
-            pre_existing_keys=set(pre_keys),
-            pre_existing_ids=set(pre_ids),
-        )
-        post_exec = await self.bridge.cycle("status")
-        if wait_info["stopped"] or (post_exec.get("ok") and post_exec.get("status") in TERMINAL_CYCLE_STATUSES):
-            final_st = post_exec if post_exec.get("ok") else cur_status
-            return final_st, str(final_st.get("status") or "stopped"), False
+            exec_result = _parse_agent_dict(raw_exec) or {}
+            if not exec_result and isinstance(raw_exec, str) and raw_exec.strip():
+                exec_result = {"summary": raw_exec.strip().splitlines()[0][:500], "body": raw_exec.strip()}
+            if exec_error and not exec_result:
+                exec_result = {"summary": f"Executor failed: {exec_error[:240]}", "body": exec_error, "outcome": "partial"}
 
-        request_keys, run_ids = _merge_round_identifiers(
-            self.bridge.project, self.bridge.cycle_id, wait_info["request_keys"], wait_info["run_ids"], exec_result
-        )
-        _, runs_by_id = _index_project_runs(self.bridge.project)
-        valid_ids = set(runs_by_id)
+            if not _read_text(artifact_path, strip=True):
+                fallback_body = (
+                    _clean_str(exec_result.get("body"))
+                    or _clean_str(exec_result.get("summary"))
+                    or exec_error
+                    or f"Round {round_num} executor finished without writing artifact.md."
+                )
+                _base.atomic_write_text(artifact_path, fallback_body.rstrip() + "\n")
 
-        direction = _clean_str(actor_decision.get("direction"), max_len=80)
-        round_summary = (
-            _clean_str(exec_result.get("summary"), max_len=100_000)
-            or _clean_str(actor_decision.get("summary"), max_len=100_000)
-            or f"Completed round {round_num}."
-        )
-        if clean_work_dir:
-            round_summary = _append_summary_note(round_summary, f"Clean workspace: {clean_work_dir}")
+            wait_info = await self._wait_for_runs(
+                str(prep["request_key_prefix"]),
+                pre_existing_keys=set(pre_keys),
+                pre_existing_ids=set(pre_ids),
+            )
+            post_exec = await self.bridge.cycle("status")
+            if wait_info["stopped"] or (post_exec.get("ok") and post_exec.get("status") in TERMINAL_CYCLE_STATUSES):
+                in_executing = False
+                final_st = post_exec if post_exec.get("ok") else cur_status
+                return final_st, str(final_st.get("status") or "stopped"), False
 
-        record_kwargs = {
-            "summary": round_summary,
-            "direction": direction,
-            "intent": _valid_choice(actor_decision.get("intent"), VALID_INTENTS),
-            "decision": _valid_choice(actor_decision.get("decision"), VALID_DECISIONS),
-            "scope_status": _valid_choice(actor_decision.get("scope_status"), VALID_SCOPE_STATUSES),
-            "outcome": (
-                _valid_choice(exec_result.get("outcome"), VALID_OUTCOMES)
-                or ("partial" if (exec_error or wait_info["timed_out"] or wait_info["stopped"]) else "completed")
-            ),
-            "metric": _clean_str(exec_result.get("metric"), max_len=200) or _clean_str(actor_decision.get("metric"), max_len=200),
-            "assessment_path": str(prep["assessment_path"]),
-            "work_order_path": str(work_order_path),
-            "artifact_path": str(artifact_path),
-            "request_keys": request_keys or None,
-            "run_ids": run_ids or None,
-            "incumbent": (
-                _sanitize_record(exec_result.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids)
-                or _sanitize_record(actor_decision.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids)
-            ),
-            "screening_lead": (
-                _sanitize_record(exec_result.get("screening_lead"), valid_run_ids=valid_ids)
-                or _sanitize_record(actor_decision.get("screening_lead"), valid_run_ids=valid_ids)
-            ),
-            "diagnostic_lead": (
-                _sanitize_record(exec_result.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids)
-                or _sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids)
-            ),
-            "clean_reset": True if clean_reset else None,
-            "stretch_target": stretch_target,
-        }
-        rec = await self._record_round_resilient({k: v for k, v in record_kwargs.items() if v is not None})
-        if not rec.get("ok"):
-            if rec.get("error_type") == "invalid_state":
-                st = await self.bridge.cycle("status")
-                if st.get("ok") and st.get("status") in TERMINAL_CYCLE_STATUSES:
-                    return st, str(st.get("status")), False
-            raise RuntimeError(f"record_round failed for round {round_num}: {rec.get('error')}")
+            request_keys, run_ids = _merge_round_identifiers(
+                self.bridge.project, self.bridge.cycle_id, wait_info["request_keys"], wait_info["run_ids"], exec_result
+            )
+            _, runs_by_id = _index_project_runs(self.bridge.project)
+            valid_ids = set(runs_by_id)
+
+            direction = _clean_str(actor_decision.get("direction"), max_len=80)
+            round_summary = (
+                _clean_str(exec_result.get("summary"), max_len=100_000)
+                or _clean_str(actor_decision.get("summary"), max_len=100_000)
+                or f"Completed round {round_num}."
+            )
+            if clean_work_dir:
+                round_summary = _append_summary_note(round_summary, f"Clean workspace: {clean_work_dir}")
+
+            record_kwargs = {
+                "summary": round_summary,
+                "direction": direction,
+                "intent": _valid_choice(actor_decision.get("intent"), VALID_INTENTS),
+                "decision": _valid_choice(actor_decision.get("decision"), VALID_DECISIONS),
+                "scope_status": _valid_choice(actor_decision.get("scope_status"), VALID_SCOPE_STATUSES),
+                "outcome": (
+                    _valid_choice(exec_result.get("outcome"), VALID_OUTCOMES)
+                    or ("partial" if (exec_error or wait_info["timed_out"] or wait_info["stopped"]) else "completed")
+                ),
+                "metric": _clean_str(exec_result.get("metric"), max_len=200) or _clean_str(actor_decision.get("metric"), max_len=200),
+                "assessment_path": str(prep["assessment_path"]),
+                "work_order_path": str(work_order_path),
+                "artifact_path": str(artifact_path),
+                "request_keys": request_keys or None,
+                "run_ids": run_ids or None,
+                "incumbent": (
+                    _sanitize_record(exec_result.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids)
+                    or _sanitize_record(actor_decision.get("incumbent"), allow_confirm_ids=True, valid_run_ids=valid_ids)
+                ),
+                "screening_lead": (
+                    _sanitize_record(exec_result.get("screening_lead"), valid_run_ids=valid_ids)
+                    or _sanitize_record(actor_decision.get("screening_lead"), valid_run_ids=valid_ids)
+                ),
+                "diagnostic_lead": (
+                    _sanitize_record(exec_result.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids)
+                    or _sanitize_record(actor_decision.get("diagnostic_lead"), allow_scope=True, valid_run_ids=valid_ids)
+                ),
+                "clean_reset": True if clean_reset else None,
+                "stretch_target": stretch_target,
+            }
+            rec = await self._record_round_resilient({k: v for k, v in record_kwargs.items() if v is not None})
+            if not rec.get("ok"):
+                if rec.get("error_type") == "invalid_state":
+                    st = await self.bridge.cycle("status")
+                    if st.get("ok") and st.get("status") in TERMINAL_CYCLE_STATUSES:
+                        in_executing = False
+                        return st, str(st.get("status")), False
+                raise RuntimeError(f"record_round failed for round {round_num}: {rec.get('error')}")
+            in_executing = False
+        except BaseException:
+            if in_executing:
+                await self._run_cleanup("stop active cycle runs", self._stop_active_cycle_runs())
+            raise
 
         neg = exec_result.get("negative_result") or actor_decision.get("negative_result")
         await self._maybe_register_negative(round_dir, round_num, neg, direction, run_ids)
@@ -908,6 +940,11 @@ class _CycleRunner:
                 self.phase("prepare-round")
                 prep = await self.bridge.cycle("prepare_round")
                 if not prep.get("ok"):
+                    if prep.get("error_type") == "invalid_state":
+                        st = await self.bridge.cycle("status")
+                        if st.get("ok") and st.get("status") != "active":
+                            final_payload, exit_reason = st, str(st.get("status"))
+                            break
                     raise RuntimeError(f"prepare_round failed: {prep.get('error')}")
                 final_payload = prep
                 if prep.get("budget_exhausted") or prep.get("status") != "active":
@@ -987,10 +1024,10 @@ class _CycleRunner:
                     exit_reason = round_exit
                     break
         finally:
-            try:
-                await self.bridge.cycle("set_workflow_managed", workflow_managed=False)
-            except Exception as exc:
-                self.log(f"Warning: failed to clear workflow_managed on exit: {str(exc)[:200]}")
+            await self._run_cleanup(
+                "clear workflow_managed",
+                self.bridge.cycle("set_workflow_managed", workflow_managed=False),
+            )
 
         return {
             "ok": True,

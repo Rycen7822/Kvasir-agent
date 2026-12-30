@@ -1266,6 +1266,12 @@ def _action_set_workflow_managed(directory: Path, state: dict[str, Any], args: d
     if not isinstance(args.get("workflow_managed"), bool):
         raise EvidenceError("invalid_arguments", "action=set_workflow_managed requires boolean workflow_managed.")
     state["workflow_managed"] = args["workflow_managed"]
+    if not args["workflow_managed"] and state["status"] == "active" and state["phase"] == "executing":
+        state["status"], state["phase"] = "interrupted", "ready"
+        if args.get("reason"):
+            state["error"] = args["reason"]
+        elif not state.get("error"):
+            state["error"] = "Workflow exited while executing round."
     _save_state(directory, state)
     return _ok_view(state, directory)
 
