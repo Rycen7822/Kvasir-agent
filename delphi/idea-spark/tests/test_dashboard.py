@@ -659,6 +659,25 @@ def test_dashboard_xss_escaping_nosniff_and_delivery_containment(temp_idea_spark
             "file_path": str(symlink_file),
         },
     )
+    loop_id = "artifact_loop_1"
+    loop_dir = temp_idea_spark_db.parent / "deliveries" / loop_id
+    loop_dir.mkdir(parents=True, exist_ok=True)
+    loop_file = loop_dir / "result.md"
+    loop_file.write_text("# Temporary valid file\n", encoding="utf-8")
+    loop_art = call(
+        idea_spark_artifact_create,
+        {
+            "room_id": room_id,
+            "artifact_id": loop_id,
+            "artifact_type": "MetaReview",
+            "producer_agent": "attacker",
+            "title": "Loop",
+            "file_path": str(loop_file),
+        },
+    )
+    loop_file.unlink()
+    loop_file.symlink_to(loop_file)
+    assert dashboard.DashboardReader(temp_idea_spark_db).artifact_file(room_id, loop_art["artifact_id"])["success"] is False
 
     escaped = dashboard._safe_script_json("</script><script>alert(1)</script>&\u2028\u2029")
     assert "</script>" not in escaped
@@ -678,7 +697,7 @@ def test_dashboard_xss_escaping_nosniff_and_delivery_containment(temp_idea_spark
         with urllib.request.urlopen(f"{base_url}/health", timeout=5) as resp:
             assert resp.headers.get("X-Content-Type-Options") == "nosniff"
 
-        for bad_art in (outside_art["artifact_id"], symlink_art["artifact_id"]):
+        for bad_art in (outside_art["artifact_id"], symlink_art["artifact_id"], loop_art["artifact_id"]):
             code, body = read_http_error_json(f"{base_url}/api/rooms/{room_id}/artifacts/{bad_art}/file")
             assert code == 404
             assert body["success"] is False

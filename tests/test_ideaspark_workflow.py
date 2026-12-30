@@ -186,9 +186,9 @@ def test_open_discussion_origin_folding_r15_audit_fallback_and_hard_guard(tmp_pa
                 "summary": "Audit blocked due to unverified citation.",
             }
         if role == "AuthorAdvocate":
-            assert "[shared-origin echo x3 -> weight 1]" in prompt
-            assert "lone-alias-scoop-1999" in prompt
-            assert prompt.index("lone-alias-scoop-1999") < prompt.index("[shared-origin echo x3 -> weight 1]")
+            assert "[shared-origin echo x2 -> weight 1]" in prompt
+            assert "lone-alias-scoop-1999" not in prompt
+            assert "[BLOCKING]" not in prompt
             assert role_paths["r1 PriorArtBreaker"] not in prompt
             assert role_paths["ObjectionValidator"] not in prompt
             assert role_paths["FeedbackAuditor"] not in prompt
@@ -198,6 +198,9 @@ def test_open_discussion_origin_folding_r15_audit_fallback_and_hard_guard(tmp_pa
                 out_path.write_text("# AuthorAdvocate r2\n\nNon-bloating scope clarification.\n", encoding="utf-8")
             return {"summary": "Answered regime notes without adding modules."}
         if role.startswith("r3 "):
+            assert "[shared-origin echo x3 -> weight 1]" in prompt
+            assert "lone-alias-scoop-1999" in prompt
+            assert prompt.index("lone-alias-scoop-1999") < prompt.index("[shared-origin echo x3 -> weight 1]")
             assert role_paths["r1 PriorArtBreaker"] in prompt
             assert role_paths["ObjectionValidator"] in prompt
             assert role_paths["FeedbackAuditor"] in prompt
@@ -213,6 +216,8 @@ def test_open_discussion_origin_folding_r15_audit_fallback_and_hard_guard(tmp_pa
             }
         if role == "Gatekeeper":
             assert "[shared-origin echo x3 -> weight 1]" in prompt
+            assert "lone-alias-scoop-1999" in prompt
+            assert prompt.index("lone-alias-scoop-1999") < prompt.index("[shared-origin echo x3 -> weight 1]")
             if out_path is not None:
                 out_path.write_text("# Gatekeeper r4\n\nAttempting accepted decision.\n", encoding="utf-8")
             return {
@@ -1321,3 +1326,121 @@ def test_ideaspark_workflow_resolves_state_dir_arg_and_delphi_home(tmp_path, mon
     )
     assert res2["ok"] is True
     assert res2["stage"] == "gap"
+
+
+def test_deep_stage2_explicit_override_clears_stale_audit_block_while_same_card_inherits(tmp_path):
+    wf = _load_ideaspark_wf()
+
+    async def agent_stage1_blocked(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        if role == "Innovator":
+            return {"summary": "c1", "body": "# C1\nConcise idea. Hard case: fails baseline.\n"}
+        if role == "Reviewer":
+            return {"recommendation": "reject", "has_blocking_objection": True, "summary": "reject", "body": "# Rev\n"}
+        if role == "ObjectionValidator":
+            return {"route_rejection_supported": False, "feedback_candidates": [], "summary": "val", "body": "# Val\n"}
+        if role == "FeedbackAuditor":
+            return {"issue_review_assessment": "disputed", "route_rejection_upheld": False, "bundle_status": "audit_blocked", "released_feedback_ids": [], "summary": "blk", "body": "# Aud\n"}
+        raise AssertionError(role)
+
+    def _make_stage2_revise_agent():
+        aud_calls = 0
+
+        async def _agent(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+            nonlocal aud_calls
+            if role == "ProposalWriter":
+                return {"summary": "prop", "body": "# ResearchProposal\nFixed mechanism.\n"}
+            if role == "ProposalAuditor":
+                aud_calls += 1
+                if aud_calls == 1:
+                    return {
+                        "recommended_action": "revise_proposal",
+                        "coverage_complete": True,
+                        "audit_blocked": False,
+                        "approved_diagnoses": ["Prune auxiliary term"],
+                        "prune_items": ["Remove auxiliary term"],
+                        "summary": "revise",
+                        "body": "# Audit P1\n",
+                    }
+                return {
+                    "recommended_action": "ready_for_human",
+                    "coverage_complete": True,
+                    "audit_blocked": False,
+                    "summary": "ready",
+                    "body": "# Audit P2\n",
+                }
+            raise AssertionError(role)
+
+        return _agent
+
+    proj_path_ovr = tmp_path / "stage2-path-override"
+    opened_path = _open_room(proj_path_ovr, "deep_exploration", "Explicit locked_ideacard_path clears stale audit block", "req_ovr_path")
+    blk_path = asyncio.run(wf.run_ideaspark_workflow({**opened_path["workflow_args"], "python": sys.executable, "stage": "stage1"}, agent=agent_stage1_blocked))
+    assert blk_path["stage1_decision"] == "audit_blocked"
+    assert len(blk_path["audit_blocked_artifact_ids"]) == 1
+
+    fresh_card = tmp_path / "fresh_override_card.md"
+    fresh_card.write_text("# Fresh IdeaCard\nClean replacement candidate.\n", encoding="utf-8")
+    res_path = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened_path["workflow_args"], "python": sys.executable, "stage": "stage2", "locked_ideacard_path": str(fresh_card)},
+            agent=_make_stage2_revise_agent(),
+        )
+    )
+    assert res_path["status"] == "completed"
+    assert res_path["coverage_complete"] is True
+    assert res_path["proposal_revisions"] == 1
+    assert res_path["audit_blocked_artifact_ids"] == []
+
+    proj_id_ovr = tmp_path / "stage2-id-override"
+    opened_id = _open_room(proj_id_ovr, "deep_exploration", "Explicit different locked_ideacard_artifact_id clears stale audit block", "req_ovr_id")
+    alt_prep = _cli_call(
+        proj_id_ovr,
+        {
+            "project": str(proj_id_ovr),
+            "workflow": "idea_spark",
+            "action": "prepare",
+            "room_id": opened_id["room_id"],
+            "agent_id": "parent",
+            "role": "Parent",
+            "request_id": "prep-alt-card",
+            "input": {"task": "Register alternate card", "title": "Alt IdeaCard", "artifact_type": "IdeaCard", "auto_covered_sources": False},
+        },
+    )
+    Path(alt_prep["file_path"]).write_text("# Alternate IdeaCard\nIndependent clean candidate.\n", encoding="utf-8")
+    alt_col = _cli_call(
+        proj_id_ovr,
+        {"project": str(proj_id_ovr), "workflow": "idea_spark", "action": "collect", "room_id": opened_id["room_id"], "receipt_paths": [alt_prep["receipt_path"]]},
+    )
+    assert alt_col["ok"] is True
+
+    blk_id = asyncio.run(wf.run_ideaspark_workflow({**opened_id["workflow_args"], "python": sys.executable, "stage": "stage1"}, agent=agent_stage1_blocked))
+    assert blk_id["stage1_decision"] == "audit_blocked"
+    assert blk_id["candidate_artifact_id"] != alt_prep["artifact_id"]
+
+    res_id = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened_id["workflow_args"], "python": sys.executable, "stage": "stage2", "locked_ideacard_artifact_id": alt_prep["artifact_id"]},
+            agent=_make_stage2_revise_agent(),
+        )
+    )
+    assert res_id["status"] == "completed"
+    assert res_id["coverage_complete"] is True
+    assert res_id["proposal_revisions"] == 1
+    assert res_id["audit_blocked_artifact_ids"] == []
+
+    proj_same = tmp_path / "stage2-same-card-blocked"
+    opened_same = _open_room(proj_same, "deep_exploration", "Continuing same blocked card inherits audit block", "req_same_blk")
+    blk_same = asyncio.run(wf.run_ideaspark_workflow({**opened_same["workflow_args"], "python": sys.executable, "stage": "stage1"}, agent=agent_stage1_blocked))
+    assert blk_same["stage1_decision"] == "audit_blocked"
+    assert len(blk_same["audit_blocked_artifact_ids"]) == 1
+
+    res_same = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened_same["workflow_args"], "python": sys.executable, "stage": "stage2", "locked_ideacard_artifact_id": blk_same["candidate_artifact_id"]},
+            agent=_make_stage2_revise_agent(),
+        )
+    )
+    assert res_same["status"] == "stopped"
+    assert res_same["coverage_complete"] is False
+    assert res_same["proposal_revisions"] == 0
+    assert res_same["audit_blocked_artifact_ids"] == blk_same["audit_blocked_artifact_ids"]

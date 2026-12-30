@@ -30,9 +30,13 @@ def validate_room_id(room_id: Any) -> str:
 def delivery_file_path(db_path: Path, artifact_id: str, file_path: str | Path) -> Path:
     if not isinstance(artifact_id, str) or not ROOM_ID_RE.fullmatch(artifact_id) or ".." in artifact_id:
         raise ValueError("invalid artifact_id")
-    expected_dir = (db_path.resolve().parent / "deliveries" / artifact_id).resolve()
-    resolved = Path(file_path).expanduser().resolve(strict=True)
-    if not resolved.is_file() or not resolved.is_relative_to(expected_dir):
+    try:
+        expected_dir = (db_path.resolve().parent / "deliveries" / artifact_id).resolve()
+        resolved = Path(file_path).expanduser().resolve(strict=True)
+        is_file = resolved.is_file()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot resolve artifact file: {exc}") from exc
+    if not is_file or not resolved.is_relative_to(expected_dir):
         raise ValueError("artifact file must stay within its delivery directory")
     return resolved
 

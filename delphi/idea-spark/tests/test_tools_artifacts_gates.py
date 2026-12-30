@@ -1048,3 +1048,101 @@ def test_terminal_room_rejects_status_and_api_update_mutations_preserving_handof
         {"room_id": deep_room, "type": "PriorArtEvidence", "title": "Late reader", "content": "Digest", "producer_agent": "reader"},
     )
     assert late_prior["success"] is True
+
+
+def test_symlink_loop_isolation_across_delivery_store_tools_and_api(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from delphi.api import dispatch_call
+    from idea_spark.file_delivery import collect_files
+    from idea_spark.store import IdeaSparkStore, delivery_file_path
+
+    project = tmp_path / "loop-proj"
+    project.mkdir()
+    monkeypatch.setenv("DELPHI_HOME", str(tmp_path / "loop_home"))
+
+    opened = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "open",
+        "mode": "open_discussion",
+        "goal": "Symlink loop resilience",
+        "request_id": "loop-open",
+    })
+    room_id = opened["room_id"]
+
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    with pytest.raises(ValueError, match="cannot resolve"):
+        delivery_file_path(IdeaSparkStore().db_path, "artifact_loop", loop_a)
+
+    direct_err = call(
+        idea_spark_artifact_create,
+        {"room_id": room_id, "artifact_type": "MetaReview", "producer_agent": "a", "file_path": str(loop_a)},
+    )
+    assert direct_err["success"] is False
+    assert "cannot read artifact file" in direct_err["error"]
+
+    p_valid_1 = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": room_id,
+        "agent_id": "w1",
+        "role": "Reviewer",
+        "request_id": "loop-prep-1",
+        "input": {"task": "Review 1", "title": "Valid 1", "artifact_type": "MetaReview"},
+    })
+    Path(p_valid_1["file_path"]).write_text("# Valid 1\nBody.\n", encoding="utf-8")
+
+    p_bad_file = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": room_id,
+        "agent_id": "w2",
+        "role": "Reviewer",
+        "request_id": "loop-prep-2",
+        "input": {"task": "Review 2", "title": "Loop Delivery", "artifact_type": "MetaReview"},
+    })
+    bad_delivery = Path(p_bad_file["file_path"])
+    bad_delivery.symlink_to(bad_delivery)
+
+    batch = collect_files([str(loop_a), p_bad_file["receipt_path"], p_valid_1["receipt_path"]])
+    assert batch["success"] is False
+    assert len(batch["deliveries"]) == 3
+    assert batch["deliveries"][0]["success"] is False
+    assert batch["deliveries"][0]["receipt_path"] == str(loop_a)
+    assert batch["deliveries"][1]["success"] is False
+    assert batch["deliveries"][2]["success"] is True
+
+    p_valid_2 = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "prepare",
+        "room_id": room_id,
+        "agent_id": "w3",
+        "role": "Reviewer",
+        "request_id": "loop-prep-3",
+        "input": {"task": "Review 3", "title": "Valid 2", "artifact_type": "MetaReview"},
+    })
+    Path(p_valid_2["file_path"]).write_text("# Valid 2\nBody.\n", encoding="utf-8")
+
+    api_res = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "collect",
+        "room_id": room_id,
+        "receipt_paths": [str(loop_a), p_valid_2["receipt_path"]],
+    })
+    assert api_res["ok"] is False
+    assert len(api_res["deliveries"]) == 2
+    assert api_res["deliveries"][0]["success"] is False
+    assert api_res["deliveries"][1]["success"] is True

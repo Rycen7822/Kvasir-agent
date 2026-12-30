@@ -328,7 +328,7 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
                 if receipt.get("room_id") != args["room_id"]:
                     raise ValueError("receipt belongs to another room")
                 results.append(collect_files([name])["deliveries"][0])
-            except (OSError, ValueError, TypeError, AttributeError) as exc:
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
                 results.append({"receipt_path": name, "success": False, "error": str(exc)[:240]})
         ok_flag = all(x.get("success") for x in results)
         return {

@@ -756,10 +756,16 @@ class _IdeaSparkRunner:
             if approved_feedback
             else "## Approved Verbatim Feedback\n- No blocking allegations passed audit; address non-blocking regime/clarity notes without bloating the core mechanism."
         )
-        r2_review_files = (
-            [r["file_path"] for r in r1_records if not r["result"].get("has_blocking_objection")]
+        r2_review_records = (
+            [r for r in r1_records if not r["result"].get("has_blocking_objection")]
             if audit_result is not None
-            else [r["file_path"] for r in r1_records]
+            else r1_records
+        )
+        r2_review_files = [r["file_path"] for r in r2_review_records]
+        r2_origin_triage_md = (
+            aggregate_review_origins(r2_review_records)["markdown"]
+            if audit_result is not None
+            else origin_triage["markdown"]
         )
         r2_rec = await self.deliver_one(
             "author-advocate-r2",
@@ -773,7 +779,7 @@ class _IdeaSparkRunner:
             schema=DELIVERY_TEXT_SCHEMA,
             model=self.model("author_advocate", "reviewer"),
             extra_prompt=(
-                f"{origin_triage['markdown']}\n\n{approved_block}\n\n"
+                f"{r2_origin_triage_md}\n\n{approved_block}\n\n"
                 "Anti-spin & anti-bloat rule: Do NOT bolt on unmotivated modules/losses for regime edge cases; "
                 "do NOT treat narrowing the core claim as a verified repair of the original claim."
             ),
@@ -1521,7 +1527,11 @@ class _IdeaSparkRunner:
                 }
 
         review_files: list[str] = []
-        audit_blocked_ids: list[str] = list(checkpoint.get("audit_blocked_artifact_ids") or []) if stage == "stage2" else []
+        inherit_stage2_audit_block = stage == "stage2" and (
+            (explicit_card_id is None and explicit_card_path is None)
+            or (explicit_card_id is not None and str(explicit_card_id).strip() == checkpoint.get("active_candidate_artifact_id"))
+        )
+        audit_blocked_ids: list[str] = list(checkpoint.get("audit_blocked_artifact_ids") or []) if inherit_stage2_audit_block else []
         revision_count = int(checkpoint.get("revision_count") or 0)
 
         if stage in {"stage1", "full"}:

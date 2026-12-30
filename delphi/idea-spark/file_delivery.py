@@ -176,9 +176,11 @@ def collect_files(paths: list[str]) -> dict:
     store_db = IdeaSparkStore().db_path.resolve()
     db_path = str(store_db)
     for name in paths:
-        result = {"receipt_path": str(Path(name).resolve())}
+        result = {"receipt_path": str(name)}
         try:
-            receipt = json.loads(Path(name).read_text(encoding="utf-8"))
+            receipt_path = Path(name).resolve()
+            result["receipt_path"] = str(receipt_path)
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
             if not isinstance(receipt, dict) or receipt.get("version") != 1:
                 raise ValueError("unsupported delivery receipt")
             if receipt.get("db_path") != db_path:

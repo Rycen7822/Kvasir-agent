@@ -129,7 +129,7 @@ class DashboardReader:
 
         try:
             return with_retry(run)
-        except (OSError, UnicodeError, ValueError, sqlite3.Error) as exc:
+        except (OSError, RuntimeError, UnicodeError, ValueError, sqlite3.Error) as exc:
             return {"success": False, "error": f"cannot read artifact file: {exc}"}
 
     @staticmethod

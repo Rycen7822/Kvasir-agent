@@ -833,7 +833,7 @@ def idea_spark_artifact_create(args: dict, **kwargs) -> str:
             if not path.is_file() or not path.read_text(encoding="utf-8").strip():
                 return err("file_path must reference a nonempty UTF-8 file")
             file_path = str(path)
-        except (OSError, UnicodeError) as exc:
+        except (OSError, RuntimeError, UnicodeError) as exc:
             return err(f"cannot read artifact file: {exc}")
         args.setdefault("content", {})
     provided_id = args.get("artifact_id")
