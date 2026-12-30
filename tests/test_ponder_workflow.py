@@ -1257,3 +1257,133 @@ def test_ponder_workflow_e2e_repair_local_verify_collisions_cancel_and_stage2_ov
 
     cmap = json.loads(Path(result["claim_map_path"]).read_text(encoding="utf-8"))
     assert {c["claim_id"] for c in cmap["claims"]} == {"C2", "C1_w2"}
+
+
+def test_r2_wf_stdout_model_tiers_local_verifier_case_and_collect_cancel(tmp_path, capsys):
+    mod = _load_ponder_workflow()
+
+    # Finding 2: ponder_workflow.wf prints structured JSON _result to stdout.
+    wf_src = PONDER_WF_ENTRY.read_text(encoding="utf-8")
+    assert "import json" in wf_src and "print(json.dumps(_result" in wf_src
+    fake_res = {"ok": True, "run_id": "run_test", "status": "completed", "waves_used": 1}
+
+    async def _run_wf_entry() -> str:
+        fake_mod = type("M", (), {"run_ponder_workflow": staticmethod(lambda *_a, **_kw: asyncio.sleep(0, result=fake_res))})()
+        import importlib.util as _iu
+
+        orig_spec = _iu.spec_from_file_location
+        orig_mod = _iu.module_from_spec
+
+        class _FakeLoader:
+            def exec_module(self, m):
+                m.run_ponder_workflow = fake_mod.run_ponder_workflow
+
+        class _FakeSpec:
+            name = "_ponder_forge_workflow"
+            loader = _FakeLoader()
+
+        _iu.spec_from_file_location = lambda *_a, **_kw: _FakeSpec()
+        _iu.module_from_spec = lambda _s: type("M", (), {})()
+        try:
+            code = compile(wf_src, str(PONDER_WF_ENTRY), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+            ns = {
+                "args": {"kvasir_root": str(ROOT)},
+                "agent": None,
+                "parallel": None,
+                "phase": None,
+                "log": None,
+                "CONVERSATION_ID": "c1",
+                "STEP_INDEX": 0,
+            }
+            coro = eval(code, ns)
+            if asyncio.iscoroutine(coro):
+                await coro
+        finally:
+            _iu.spec_from_file_location = orig_spec
+            _iu.module_from_spec = orig_mod
+        return capsys.readouterr().out
+
+    wf_out = asyncio.run(_run_wf_entry())
+    assert json.loads(wf_out) == fake_res
+
+    # Finding 3: model / model_tiers["default"] not shadowed by inherit defaults, and extra keys normalized.
+    t_model = mod._resolve_model_tiers({"model": "pro"})
+    assert t_model["coordinator"] == "pro" and t_model["worker"] == "pro" and t_model["planner"] == "pro"
+    t_def = mod._resolve_model_tiers({"model_tiers": {"default": "sonnet", "Planner": "flash", "report_checker": "inherit"}})
+    assert t_def["coordinator"] == "sonnet" and t_def["worker"] == "sonnet"
+    assert t_def["planner"] == "flash" and t_def["synthesizer"] == "sonnet" and t_def["report_checker"] == "inherit"
+
+    # Finding 6 & 8: local verifier omitted/uppercased JSON verdict with Markdown [record] (error) still records verdict,
+    # collect failure cancels task instead of leaving it running, and dispatch_wave checks refreshed needs_research_repair.
+    project = tmp_path / "ponder-r2-wf"
+    state_dir, opened = _open_ponder_run(project, goal="R2 workflow verification", effort="high")
+    run_id = opened["run_id"]
+    planned = _delphi_call(project, state_dir, {
+        "project": str(project), "workflow": "ponder_forge", "action": "plan",
+        "run_id": run_id, "input": {"tasks": [{"description": "Check C1", "resolution": "open"}]},
+    })
+    bid = planned["task_board"][0]["id"]
+    coord_calls = 0
+    local_ran = False
+
+    def mock_agent(*, prompt, schema, role, type_name, workspace, model):
+        nonlocal coord_calls, local_ran
+
+        async def _run():
+            nonlocal coord_calls, local_ran
+            if role.startswith("Coordinator"):
+                coord_calls += 1
+                st = _delphi_call(project, state_dir, {"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id})
+                if coord_calls == 1:
+                    return {
+                        "action": "dispatch_wave",
+                        "tasks": [
+                            {"agent": "w_good1", "prompt": "Produce claim C1", "task_ids": [bid]},
+                            {"agent": "w_good2", "prompt": "Produce report 2", "task_ids": [bid]},
+                            {"agent": "w_symlink", "prompt": "Bad symlink worker", "task_ids": [bid]},
+                        ],
+                    }
+                if coord_calls == 2:
+                    rids = [r["report_id"] for r in st["reports"] if r["role"] in {"w_good1", "w_good2"}]
+                    return {"action": "local_verify", "conflict": "Check C1 validity", "report_ids": rids}
+                return {"action": "partial_finish", "reason": "r2_check_done"}
+            if role == "W1 w_good1":
+                return {
+                    "summary": "Claim C1", "body": "# W1\nC1.",
+                    "claims_extracted": [{"claim_id": "C1", "statement": "Base claim C1.", "evidence_kind": "analytical"}],
+                }
+            if role == "W1 w_good2":
+                return {"summary": "Report 2", "body": "# W2\nCountercheck."}
+            if role == "W1 w_symlink":
+                outside = tmp_path / "escape.md"
+                outside.write_text("SECRET", encoding="utf-8")
+                out_path = _extract_output_path(prompt)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.symlink_to(outside)
+                return {"summary": "Symlinked"}
+            if role.endswith("Local Verifier"):
+                local_ran = True
+                out_path = _extract_output_path(prompt)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(
+                    "- **Verdict**: `REVISE`\n- **Repair Kind**: `research`\n"
+                    "- **Scope-Tagged Findings**:\n  - [record] (error) [C1]: Disproved in local check.\n",
+                    encoding="utf-8",
+                )
+                return {"rationale": "JSON omitted verdict, see markdown."}
+            raise AssertionError(f"Unexpected role: {role}")
+
+        return _MockHandle(_run(), f"r2-{coord_calls}-{role}")
+
+    res = asyncio.run(
+        mod.run_ponder_workflow(
+            {**opened["workflow_args"], "python": sys.executable, "max_waves": 3, "enable_stage2_check_report": False},
+            agent=mock_agent,
+            parallel=_mock_parallel,
+        )
+    )
+    assert res["ok"] is True and res["status"] == "partial" and local_ran is True
+    final_st = _delphi_call(project, state_dir, {"project": str(project), "workflow": "ponder_forge", "action": "status", "run_id": run_id})
+    sym_tasks = [a for a in final_st["assignments"] if a["role"] == "w_symlink"]
+    assert sym_tasks and sym_tasks[0]["status"] == "cancelled"
+    assert final_st["claims_summary"]["claim_counts"].get("revoked") == 1

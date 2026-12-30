@@ -23,6 +23,25 @@ def identifier(value, label: str) -> str:
     return value
 
 
+def scope_identifier(value, label: str = "scope") -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value) or ".." in value:
+        raise ValueError(f"{label} must be a valid ASCII scope identity")
+    return value
+
+
+def _has_nonempty_regular_file(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            while chunk := fh.read(4096):
+                if chunk.strip():
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def scope(args: dict) -> str:
     return args.get("room_id", args.get("run_id", ""))
 
@@ -209,6 +228,9 @@ class Handoffs:
             self._event(conn, kind, event_id, data)
 
     def status(self, after_seq: int | None, limit: int) -> dict:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("limit must be an integer")
+        limit = max(1, min(200, limit))
         with self.connect() as conn:
             last = conn.execute("select coalesce(max(sequence),0) from handoff_events where workflow=? and scope=?", self.key).fetchone()[0]
             if after_seq is not None and (type(after_seq) is not int or not 0 <= after_seq <= last):
@@ -223,7 +245,7 @@ class Handoffs:
             events = [{"sequence": row["sequence"], "kind": row["kind"], "delivery_id": row["delivery_id"],
                        **json.loads(row["data_json"])} for row in rows]
             data = [json.loads(row[0]) for row in conn.execute("select data_json from deliveries where workflow=? and scope=?", self.key)]
-        index = self.directory / "indexes" / (self.key[0] + "_" + identifier(self.key[1], "scope") + ".json")
+        index = self.directory / "indexes" / (self.key[0] + "_" + scope_identifier(self.key[1], "scope") + ".json")
         write_json(index, data)
         selected = [recovery(item) for item in data[-limit:]] if after_seq is None else []
         return {"after_seq": cursor, "last_seq": last, "has_more": cursor < last,
@@ -232,7 +254,7 @@ class Handoffs:
 
 def recovery(item: dict) -> dict:
     state = item["native_status"]
-    exists = Path(item["file_path"]).is_file()
+    exists = _has_nonempty_regular_file(Path(item["file_path"]))
     action = ("already_collected" if item.get("collected") else "wait_native" if state == "running" else
               "confirm_native_outcome" if state == "prepared" else "never_started" if state == "not_started" else
               "collect_file" if exists else "save_full_reply_or_partial_finish")
@@ -499,14 +521,16 @@ def execute(args: dict, payload: dict, invoke) -> dict:
             source = Path(payload["reply_path"]).expanduser().resolve()
             body = text(source.read_text(encoding="utf-8"), "complete native reply")
             destination = Path(item["file_path"])
-            if not destination.exists():
+            if destination.is_symlink():
+                raise ValueError("Delivery destination cannot be a symlink")
+            if destination.exists() and not destination.is_file():
+                raise ValueError("Delivery destination must be a regular file")
+            if not _has_nonempty_regular_file(destination):
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 temporary = destination.parent / (".reply_" + uuid.uuid4().hex + ".tmp")
-                temporary.write_text(body, encoding="utf-8")
                 try:
-                    os.link(temporary, destination)
-                except FileExistsError:
-                    pass
+                    temporary.write_text(body, encoding="utf-8")
+                    temporary.replace(destination)
                 finally:
                     temporary.unlink(missing_ok=True)
             result = invoke(call_args(args, "collect", receipt_paths=[item["receipt_path"]], request_id="req_" + allocation["id"]))
@@ -518,7 +542,7 @@ def execute(args: dict, payload: dict, invoke) -> dict:
 def contracts(args: dict) -> dict:
     from delphi.api import templates
     journal = Handoffs(args)
-    directory = journal.directory / "contracts" / args["workflow"] / identifier(scope(args), "scope")
+    directory = journal.directory / "contracts" / args["workflow"] / scope_identifier(scope(args), "scope")
     return templates(directory, {
         "batch_prepare": {"op": "batch_prepare", "items": [{"id": "item1", "agent_id": "reviewer1", "task": "Focused task", "inputs": []}]},
         "followup": {"op": "followup", "delivery_id": "DELIVERY_ID", "task": "Focused supplement", "phase": "revision"},

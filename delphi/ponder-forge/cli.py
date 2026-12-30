@@ -140,9 +140,10 @@ def cmd_finalize(args):
     run = store.get_run(args.run_id)
     if not run:
         raise ValueError(f"unknown run_id: {args.run_id}")
-    saved = saved_final_report(store, run)
-    if saved:
-        return saved
+    if not args.file and not args.partial and not args.reason:
+        saved = saved_final_report(store, run)
+        if saved:
+            return saved
     if not args.file:
         raise ValueError("finalize requires --file with the complete draft")
     if args.reason and not args.partial:

@@ -125,10 +125,11 @@ def allocated(args: dict, payload: dict, execute) -> dict:
                              (*key, signature, json.dumps(identities)))
                 conn.commit()
             result = execute(identities)
-            conn.execute("update allocations set result_json=? "
-                         "where workflow=? and action=? and scope=? and request_id=?",
-                         (json.dumps(result, ensure_ascii=False), *key))
-            conn.commit()
+            if result.get("ok", True) and result.get("success", True):
+                conn.execute("update allocations set result_json=? "
+                             "where workflow=? and action=? and scope=? and request_id=?",
+                             (json.dumps(result, ensure_ascii=False), *key))
+                conn.commit()
             return result
 
 
@@ -152,7 +153,7 @@ def dispatch_call(args: dict) -> dict:
     adapter.validate(args, payload)
     with coordination.native_guard(args) if args["action"] == "record" else nullcontext():
         if (args["workflow"] != "gestalt_work" and args["action"] in {"open", "prepare", "verify"}) or (
-            args["workflow"] == "ponder_forge" and args["action"] == "update" and args.get("request_id")
+            args["workflow"] in {"idea_spark", "ponder_forge"} and args["action"] == "update" and args.get("request_id")
         ):
             result = allocated(args, payload, lambda ids: adapter.dispatch(args, payload, ids))
         else:

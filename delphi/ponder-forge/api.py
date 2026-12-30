@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import closing
-import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -15,7 +14,7 @@ from .planner import plan_run
 from .profiles import select_profile
 from .renderer import render_final_report
 from .report_ingest import ingest_report
-from .store import PonderForgeStore
+from .store import PonderForgeStore, validate_safe_id
 from .strategy import coordinator_prompt, team_effort
 from .swarm import normalize_swarm_budget
 from .verifier import verify_run
@@ -101,7 +100,21 @@ def _contracts(run_id: str) -> dict:
 
 
 def _delivery(task_id: str) -> Path:
-    return _store().state_dir / "deliveries" / task_id
+    return _store().state_dir / "deliveries" / validate_safe_id(task_id, "task_id")
+
+
+def _resolve_delivery_file(task_id: str, file_path) -> Path:
+    tid = validate_safe_id(task_id, "task_id")
+    if not isinstance(file_path, str) or not file_path.strip():
+        raise ValueError("delivery file_path must be nonempty text")
+    expected_dir = _delivery(tid).resolve()
+    try:
+        resolved = Path(file_path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"delivery file unavailable: {exc}") from exc
+    if not resolved.is_file() or not resolved.is_relative_to(expected_dir):
+        raise ValueError("delivery file must stay within its task delivery directory")
+    return resolved
 
 
 def _assignments(args: dict, result: dict) -> dict:
@@ -139,7 +152,11 @@ def _assignments(args: dict, result: dict) -> dict:
 
 def _status(args: dict) -> dict:
     run = _run(args["run_id"])
-    store, limit = _store(), args.get("limit", 20)
+    store = _store()
+    raw_limit = args.get("limit", 20)
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+        raise ValueError("limit must be an integer")
+    limit = max(1, min(200, raw_limit))
     with closing(sqlite3.connect(store.db_path.as_uri() + "?mode=ro", uri=True, timeout=30.0)) as conn:
         conn.row_factory = sqlite3.Row
         board = [dict(x) for x in conn.execute("select node_id, status, input_json from workflow_nodes "
@@ -152,7 +169,8 @@ def _status(args: dict) -> dict:
             raise ValueError("task_id does not belong to this run")
         selected = [x for x in reports if not args.get("task_id") or x["task_id"] == args["task_id"]][:limit]
         for item in selected:
-            path = store.state_dir / "reports" / (item["report_id"] + ".md")
+            rid = validate_safe_id(item["report_id"], "report_id")
+            path = store.state_dir / "reports" / (rid + ".md")
             if not path.exists():
                 row = conn.execute("select * from reports where report_id=?", (item["report_id"],)).fetchone()
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,44 +235,7 @@ def _verify_claim_map(project: str, claim_map_path: str | None) -> dict:
     except ValueError:
         return {"checked": False, "reason": "claim_map_outside_project"}
     from kvasir_agent.services.evidence import EvidenceService
-    svc = EvidenceService(str(project_root))
-    result = svc.verify_claim_map_file(str(resolved_map))
-    if not result.get("ok") and result.get("issues") == ["invalid_claim_map"]:
-        try:
-            doc = json.loads(resolved_map.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return result
-        if isinstance(doc, dict) and doc.get("claims") == []:
-            issues: list[str] = []
-            rel, expected = doc.get("deliverable_path"), doc.get("deliverable_sha256")
-            if rel is not None or expected is not None:
-                if not isinstance(rel, str) or not isinstance(expected, str) or len(expected) != 64:
-                    issues.append("deliverable_receipt_invalid")
-                else:
-                    target = (project_root / rel).resolve()
-                    try:
-                        target.relative_to(project_root)
-                    except ValueError:
-                        issues.append("deliverable_missing")
-                    else:
-                        if not target.is_file():
-                            issues.append("deliverable_missing")
-                        elif hashlib.sha256(target.read_bytes()).hexdigest() != expected:
-                            issues.append("deliverable_hash_mismatch")
-            from kvasir_agent.services.evidence import EvidenceError
-            for idx, item in enumerate(doc.get("embedded_receipts") or []):
-                if not isinstance(item, dict):
-                    issues.append(f"embedded_receipts[{idx}]:bare_passed_label_without_evidence")
-                elif isinstance(item.get("run_id"), str) and item["run_id"].strip():
-                    rid = item["run_id"].strip()
-                    try:
-                        issues.extend(f"embedded_receipts[{idx}]:{rid}:{x}" for x in svc._verify_run_receipt(svc.state.read_run(rid)))
-                    except EvidenceError as exc:
-                        issues.append(f"embedded_receipts[{idx}]:{rid}:{exc.kind}")
-                elif not item.get("verdict_id") and not item.get("sha256"):
-                    issues.append(f"embedded_receipts[{idx}]:bare_passed_label_without_evidence")
-            return {"checked": True, "ok": not issues, "issues": sorted(set(issues))}
-    return result
+    return EvidenceService(str(project_root)).verify_claim_map_file(str(resolved_map))
 
 
 def _collect(args: dict, payload: dict) -> dict:
@@ -265,24 +246,35 @@ def _collect(args: dict, payload: dict) -> dict:
         for name in args["receipt_paths"]:
             try:
                 receipt = json.loads(Path(name).read_text(encoding="utf-8"))
+                if not isinstance(receipt, dict):
+                    raise ValueError("unsupported delivery receipt")
                 if receipt.get("version") != 1 or receipt.get("db_path") != str(store.db_path) or receipt.get("run_id") != args["run_id"]:
                     raise ValueError("receipt belongs to another project/run or has an unsupported version")
+                task_id = validate_safe_id(receipt.get("task_id"), "task_id")
+                resolved_file = _resolve_delivery_file(task_id, receipt.get("file_path"))
                 data = {**{key: value for key, value in args.items() if key != "receipt_paths"},
-                        "task_id": receipt["task_id"], "file_path": receipt["file_path"]}
+                        "task_id": task_id, "file_path": str(resolved_file)}
                 meta = {key: receipt[key] for key in ("status", "title", "confidence", "evidence_kind", "outcome") if key in receipt}
                 result = _collect(data, meta)
                 deliveries.append({"receipt_path": name, **result})
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 deliveries.append({"receipt_path": name, "ok": False, "error": str(exc)[:240]})
-        return {"ok": all(x.get("ok", True) for x in deliveries), "run_id": args["run_id"], "deliveries": deliveries}
-    content = text(Path(args["file_path"]).read_text(encoding="utf-8"), "complete report")
-    result = ingest_report(store, {**payload, "run_id": args["run_id"], "task_id": args["task_id"],
-        "report_id": "report_" + args["task_id"], "status": args.get("status", payload.get("status", "finished")), "content": content})
-    path = store.state_dir / "reports" / (result["report_id"] + ".md")
+        ok_flag = all(x.get("ok", True) for x in deliveries)
+        out = {"ok": ok_flag, "run_id": args["run_id"], "deliveries": deliveries}
+        if not ok_flag:
+            errs = "; ".join(str(x.get("error") or "failed") for x in deliveries if not x.get("ok", True))[:400]
+            out["error"] = errs or "collect failed"
+        return out
+    task_id = validate_safe_id(args.get("task_id"), "task_id")
+    resolved_file = _resolve_delivery_file(task_id, args.get("file_path"))
+    content = text(resolved_file.read_text(encoding="utf-8"), "complete report")
+    result = ingest_report(store, {**payload, "run_id": args["run_id"], "task_id": task_id,
+        "report_id": "report_" + task_id, "status": args.get("status", payload.get("status", "finished")), "content": content})
+    path = store.state_dir / "reports" / (validate_safe_id(result["report_id"], "report_id") + ".md")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     out = {"ok": True, **result, "file_path": str(path), "next_call": next_call(args, "status")}
-    task = store.get_task(args["task_id"])
+    task = store.get_task(task_id)
     vmode = _task_verifier_mode(task)
     if vmode is not None:
         out["parsed_verdict_suggestion"] = parse_verifier_report(content, mode=vmode)

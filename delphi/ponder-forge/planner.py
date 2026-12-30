@@ -12,8 +12,8 @@ except ImportError:
 RESOLUTIONS = {"open", "in_progress", "resolved", "cancelled"}
 
 
-def require_active_run(store: PonderForgeStore, run_id: str) -> dict:
-    run = store.get_run(run_id)
+def require_active_run(store: PonderForgeStore, run_id: str, *, conn=None) -> dict:
+    run = store.get_run(run_id, conn=conn)
     if not run:
         raise ValueError(f"unknown run_id: {run_id}")
     if run["status"] in {"completed", "partial"}:
@@ -21,9 +21,9 @@ def require_active_run(store: PonderForgeStore, run_id: str) -> dict:
     return run
 
 
-def task_board(store: PonderForgeStore, run_id: str) -> list[dict]:
+def task_board(store: PonderForgeStore, run_id: str, *, conn=None) -> list[dict]:
     result = []
-    for row in store.list_rows("workflow_nodes", run_id):
+    for row in store.list_rows("workflow_nodes", run_id, conn=conn):
         if row["node_type"] != "research_task":
             continue
         data = json.loads(row["input_json"])
@@ -41,17 +41,16 @@ def _owners(value) -> list[str]:
     return list(dict.fromkeys(x.strip() for x in value))
 
 
-def plan_run(store: PonderForgeStore, run_id: str, payload: dict | None = None) -> dict:
-    run = require_active_run(store, run_id)
+def _plan_run_in_tx(store: PonderForgeStore, run_id: str, payload: dict | None, conn) -> dict:
+    run = require_active_run(store, run_id, conn=conn)
     if payload is not None:
         items = payload.get("tasks")
         if not isinstance(items, list):
             raise ValueError("board tasks must be a list")
-        board = task_board(store, run_id)
+        board = task_board(store, run_id, conn=conn)
         by_id = {x["id"]: x for x in board}
         by_description = {x["description"]: x for x in board}
         changes = []
-        # Validate against a working board, including earlier updates in this batch.
         for item in items:
             if not isinstance(item, dict):
                 raise ValueError("each board task must be an object")
@@ -85,21 +84,26 @@ def plan_run(store: PonderForgeStore, run_id: str, payload: dict | None = None) 
             if not any(x is row for x in changes):
                 changes.append(row)
         if changes:
-            with store.connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                for change in changes:
-                    data = {key: change[key] for key in ("description", "owners", "notes")}
-                    if change["id"]:
-                        store.update_workflow_node(run_id, change["id"], change["resolution"], data, conn=conn)
-                    else:
-                        store.create_workflow_node(run_id=run_id, profile=run["profile"],
-                            node_type="research_task", role="subquestion", input_data=data,
-                            status=change["resolution"], conn=conn)
-                store.update_run_status(run_id, "researching", conn=conn)
+            for change in changes:
+                data = {key: change[key] for key in ("description", "owners", "notes")}
+                if change["id"]:
+                    store.update_workflow_node(run_id, change["id"], change["resolution"], data, conn=conn)
+                else:
+                    store.create_workflow_node(run_id=run_id, profile=run["profile"],
+                        node_type="research_task", role="subquestion", input_data=data,
+                        status=change["resolution"], conn=conn)
+            store.update_run_status(run_id, "researching", conn=conn)
     result = {"run_id": run_id, "profile": run["profile"], "team_effort": team_effort(run),
-              "task_board": task_board(store, run_id),
+              "task_board": task_board(store, run_id, conn=conn),
               "tasks": [{key: row[key] for key in ("task_id", "role", "status")}
-                        for row in store.list_rows("agent_tasks", run_id)]}
+                        for row in store.list_rows("agent_tasks", run_id, conn=conn)]}
     if payload is None:
         result["coordinator_prompt"] = coordinator_prompt(run)
     return result
+
+
+def plan_run(store: PonderForgeStore, run_id: str, payload: dict | None = None, *, conn=None) -> dict:
+    if conn is not None:
+        return _plan_run_in_tx(store, run_id, payload, conn)
+    with store.connect(immediate=payload is not None) as tx:
+        return _plan_run_in_tx(store, run_id, payload, tx)

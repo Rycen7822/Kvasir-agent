@@ -140,12 +140,18 @@ def resolve_model_tier(args: dict[str, Any], *role_keys: str, defaults: dict[str
         if isinstance(raw_tiers, dict)
         else {}
     )
-    norm_defaults = {normalize_role_key(k): v for k, v in (defaults or {}).items()}
+    norm_defaults = {
+        normalize_role_key(k): v.strip()
+        for k, v in (defaults or {}).items()
+        if isinstance(k, str) and isinstance(v, str) and v.strip()
+    }
     norm_keys = [normalize_role_key(k) for k in role_keys]
-    for source in (user_tiers, norm_defaults):
-        for key in norm_keys:
-            if key in source:
-                return source[key]
+    for key in norm_keys:
+        if key in user_tiers:
+            return user_tiers[key]
+    for key in norm_keys:
+        if (val := norm_defaults.get(key)) and val != "inherit":
+            return val
     if "default" in user_tiers:
         return user_tiers["default"]
     fallback = args.get("model")

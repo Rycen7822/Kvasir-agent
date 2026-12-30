@@ -73,6 +73,8 @@ _FORBIDDEN_CLAIM_TRUST_FIELDS = frozenset({
     "superseded_by", "retired", "active",
 })
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_HEX_64_RE = re.compile(r"^[a-fA-F0-9]{64}$")
+_MAX_RECEIPT_FILE_BYTES = 50 * 1024 * 1024
 _NON_CORE_WS = re.compile(r"\s+")
 _ATTACH_RE = re.compile(r'<attach\s+agent=[\"\']([^\"\']+)[\"\']\s*/>')
 _CLAIM_REGISTER_CHUNK = 100
@@ -186,7 +188,8 @@ def _resolve_model_tiers(args: dict[str, Any]) -> dict[str, str]:
     if isinstance(raw := args.get("model_tiers"), dict):
         for role_key, tier_val in raw.items():
             if isinstance(role_key, str) and isinstance(tier_val, str) and tier_val.strip():
-                tiers[role_key.strip()] = tier_val.strip()
+                if norm := _base.normalize_role_key(role_key):
+                    tiers[norm] = tier_val.strip()
     tiers.setdefault("planner", tiers["coordinator"])
     tiers.setdefault("synthesizer", tiers["coordinator"])
     return tiers
@@ -576,9 +579,12 @@ def _reconcile_verdict(
     stage1_verdict: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     warnings: list[str] = []
-    verdict = v if (v := str(structured.get("verdict") or "").strip().lower()) in _VERDICTS else "revise"
+    raw_v = str(structured.get("verdict") or "").strip().lower()
+    p_verdict_init = parsed_suggestion.get("verdict") if isinstance(parsed_suggestion, dict) else None
+    verdict = raw_v if raw_v in _VERDICTS else (p_verdict_init if p_verdict_init in _VERDICTS else "revise")
     initial_verdict = verdict
-    repair_kind = rk if (rk := str(structured.get("repair_kind") or "").strip().lower()) in _REPAIR_KINDS else ("presentation" if verdict == "revise" else "none")
+    raw_rk = str(structured.get("repair_kind") or "").strip().lower()
+    repair_kind = raw_rk if raw_rk in _REPAIR_KINDS else "none"
     rationale = str(structured.get("rationale") or "").strip() or f"{mode} verifier summary"
 
     findings = _normalize_finding_list(structured.get("findings"), registered_claim_ids)
@@ -777,6 +783,7 @@ def _filter_embedded_receipts(
     raw_receipts: Any,
     *,
     valid_verdict_ids: set[str],
+    project: Path | None = None,
     log_fn: Callable[..., Any] | None = None,
 ) -> list[dict[str, Any]]:
     if not isinstance(raw_receipts, list):
@@ -784,6 +791,7 @@ def _filter_embedded_receipts(
     warn = log_fn or (lambda *_args: None)
     validated: list[dict[str, Any]] = []
     seen: set[str] = set()
+    project_resolved = project.resolve() if project is not None else None
     for idx, item in enumerate(raw_receipts):
         if not isinstance(item, dict):
             warn(f"Dropped malformed embedded_receipt[{idx}]: not an object")
@@ -813,17 +821,57 @@ def _filter_embedded_receipts(
                 warn(f"Dropped invalid managed_run embedded_receipt[{idx}]: incomplete execution receipt")
         elif kind == "file_hash":
             path_str, expected_sha = item.get("path"), item.get("sha256")
-            if isinstance(path_str, str) and isinstance(expected_sha, str) and len(expected_sha) == 64:
-                target = Path(path_str)
+            if (
+                isinstance(path_str, str)
+                and path_str.strip()
+                and "\x00" not in path_str
+                and "\\" not in path_str
+                and ".." not in Path(path_str).parts
+                and isinstance(expected_sha, str)
+                and _HEX_64_RE.fullmatch(expected_sha)
+            ):
+                raw_path = Path(path_str)
                 try:
-                    if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == expected_sha:
-                        entry = {"kind": "file_hash", "path": path_str, "sha256": expected_sha}
+                    if project_resolved is not None:
+                        cand = raw_path if raw_path.is_absolute() else (project_resolved / raw_path)
+                        rel_cand = cand.relative_to(project) if project is not None and cand.is_relative_to(project) else (cand.relative_to(project_resolved) if cand.is_relative_to(project_resolved) else None)
+                        if rel_cand is None:
+                            raise ValueError("outside project")
+                        cur = project_resolved
+                        for part in rel_cand.parts:
+                            cur = cur / part
+                            if cur.is_symlink():
+                                raise ValueError("symlink")
+                        target = cur.resolve(strict=True)
+                        if not target.is_relative_to(project_resolved) or not target.is_file():
+                            raise ValueError("outside project")
+                        stored_path = target.relative_to(project_resolved).as_posix()
                     else:
-                        warn(f"Dropped invalid file_hash embedded_receipt[{idx}]: file missing or sha256 mismatch")
-                except OSError:
-                    warn(f"Dropped invalid file_hash embedded_receipt[{idx}]: unable to read file")
+                        if raw_path.is_symlink():
+                            raise ValueError("symlink")
+                        target = raw_path.resolve(strict=True)
+                        if not target.is_file():
+                            raise ValueError("not a file")
+                        stored_path = path_str
+                    if target.stat().st_size > _MAX_RECEIPT_FILE_BYTES:
+                        raise ValueError("oversized")
+                    h = hashlib.sha256()
+                    total = 0
+                    with target.open("rb") as fh:
+                        while chunk := fh.read(65536):
+                            total += len(chunk)
+                            if total > _MAX_RECEIPT_FILE_BYTES:
+                                raise ValueError("oversized")
+                            h.update(chunk)
+                    actual_sha = h.hexdigest()
+                    if actual_sha == expected_sha.lower():
+                        entry = {"kind": "file_hash", "path": stored_path, "sha256": actual_sha}
+                    else:
+                        warn(f"Dropped invalid file_hash embedded_receipt[{idx}]: sha256 mismatch")
+                except (OSError, RuntimeError, ValueError):
+                    warn(f"Dropped invalid file_hash embedded_receipt[{idx}]: invalid or unreadable file")
             else:
-                warn(f"Dropped invalid file_hash embedded_receipt[{idx}]: missing path or 64-char sha256")
+                warn(f"Dropped invalid file_hash embedded_receipt[{idx}]: missing path or 64-char hex sha256")
         else:
             warn(f"Dropped unsupported embedded_receipt[{idx}]: kind={kind!r}")
         if entry is not None:
@@ -1031,6 +1079,9 @@ class _PonderRunner:
                 continue
             delivery = await self._collect_assignment(assignment, _extract_worker_metadata(output) or None)
             if not delivery.get("ok"):
+                rec = await self.bridge.record(task_id, "cancelled")
+                if not rec.get("ok"):
+                    self.log(f"Wave {wave_index} record(cancelled) warning for {assignment['agent']}: {rec.get('error')}")
                 self.log(f"Wave {wave_index} collect failed for {assignment['agent']}: {delivery.get('error')}")
                 continue
             collected.append(delivery)
@@ -1125,15 +1176,25 @@ class _PonderRunner:
 
         delivery = await self._collect_assignment(assignment)
         if not delivery.get("ok"):
+            await self.bridge.record(assignment["task_id"], "cancelled")
             raise RuntimeError(f"collect failed for {mode} verifier: {delivery.get('error')}")
 
         reconciled: dict[str, Any] = {}
         warnings: list[str] = []
         verdict_res: dict[str, Any] | None = None
-        if strict_record or output.get("verdict") in _VERDICTS:
+        parsed_sugg = delivery.get("parsed_verdict_suggestion")
+        has_parsed_suggestion = isinstance(parsed_sugg, dict) and bool(
+            parsed_sugg.get("verdict") in _VERDICTS
+            or parsed_sugg.get("repair_kind") in _REPAIR_KINDS
+            or parsed_sugg.get("findings")
+            or parsed_sugg.get("confirmed_claim_ids")
+        )
+        norm_verdict = str(output.get("verdict") or "").strip().lower()
+        has_structured_findings = bool(output.get("findings") or output.get("confirmed_claim_ids"))
+        if strict_record or norm_verdict in _VERDICTS or has_structured_findings or has_parsed_suggestion:
             reconciled, warnings = _reconcile_verdict(
                 output,
-                delivery.get("parsed_verdict_suggestion"),
+                parsed_sugg,
                 mode=mode,
                 registered_claim_ids=registered_claim_ids,
                 stage1_verdict=stage1_verdict,
@@ -1283,6 +1344,7 @@ class _PonderRunner:
                         *(synth_out.get("embedded_receipts") if isinstance(synth_out.get("embedded_receipts"), list) else []),
                     ],
                     valid_verdict_ids=valid_verdict_ids,
+                    project=self.bridge.project,
                     log_fn=self.log,
                 )
                 active_reg_ids = {
@@ -1373,8 +1435,10 @@ class _PonderRunner:
                         batch_limit=int(status.get("delegate_batch_size") or 20),
                         collected_agents=collected_agents,
                     )
-                    if wave_res.get("ok") and wave_res.get("collected"):
-                        self.research_repair_context = None
+                    if wave_res.get("ok") and wave_res.get("collected") and self.research_repair_context is not None:
+                        post_wave = await self.bridge.status(limit=50)
+                        if post_wave.get("ok") and not (post_wave.get("claims_summary") or {}).get("needs_research_repair"):
+                            self.research_repair_context = None
                 else:
                     self.phase(f"Wave {self.waves_used}: Local Verify")
                     report_producers = {r["report_id"]: str(r.get("task_id") or "") for r in _load_full_reports(status) if r.get("report_id")}

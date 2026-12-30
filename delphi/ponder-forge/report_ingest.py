@@ -5,18 +5,19 @@ import math
 
 try:
     from .claims import EVIDENCE_KINDS, extract_origins_from_text, origin_fingerprint, unique_canonical_origins
-    from .store import json_dumps, new_id, now_iso
+    from .store import json_dumps, new_id, now_iso, validate_safe_id
     from .delegation import report_content
 except ImportError:
     from claims import EVIDENCE_KINDS, extract_origins_from_text, origin_fingerprint, unique_canonical_origins
-    from store import json_dumps, new_id, now_iso
+    from store import json_dumps, new_id, now_iso, validate_safe_id
     from delegation import report_content
 
 REPORT_OUTCOMES = frozenset({"supported", "refuted", "inconclusive", "not_tested"})
 
 
 def ingest_report(store, payload: dict) -> dict:
-    run_id, task_id = payload.get("run_id"), payload.get("task_id")
+    run_id = validate_safe_id(payload.get("run_id"), "run_id")
+    task_id = validate_safe_id(payload.get("task_id"), "task_id")
     content = payload.get("content")
     if not isinstance(content, str) or not content.strip():
         raise ValueError("report requires the full content text")
@@ -28,8 +29,8 @@ def ingest_report(store, payload: dict) -> dict:
             or not math.isfinite(confidence) or not 0 <= confidence <= 1):
         raise ValueError("confidence must be between 0 and 1")
     report_id = payload.get("report_id")
-    if report_id is not None and (not isinstance(report_id, str) or not report_id.strip()):
-        raise ValueError("report_id must be a nonempty string")
+    if report_id is not None:
+        report_id = validate_safe_id(report_id, "report_id")
     title = payload.get("title")
     if title is not None and not isinstance(title, str):
         raise ValueError("report title must be text")

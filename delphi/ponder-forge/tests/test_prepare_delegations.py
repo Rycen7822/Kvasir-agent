@@ -1,6 +1,5 @@
 import pytest
 from delegation import prepare_delegations, record_dispatch
-from planner import plan_run
 from report_ingest import ingest_report
 
 

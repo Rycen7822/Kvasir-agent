@@ -8,12 +8,12 @@ except ImportError:
     from planner import task_board
 
 
-def evaluate_gate(store, run_id: str, *, draft: str | None = None, trust: dict | None = None) -> dict:
-    if not store.get_run(run_id):
+def evaluate_gate(store, run_id: str, *, draft: str | None = None, trust: dict | None = None, conn=None) -> dict:
+    if not store.get_run(run_id, conn=conn):
         raise ValueError(f"unknown run_id: {run_id}")
-    board = task_board(store, run_id)
+    board = task_board(store, run_id, conn=conn)
     pending = [x for x in board if x["resolution"] not in {"resolved", "cancelled"}]
-    trust = trust if trust is not None else evaluate_claim_trust(store, run_id)
+    trust = trust if trust is not None else evaluate_claim_trust(store, run_id, conn=conn)
 
     blockers: list[str] = []
     if pending:
