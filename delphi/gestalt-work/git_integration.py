@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import fcntl
-import importlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -200,19 +198,15 @@ def is_git_repo(project: str | Path) -> bool:
     return _resolve_head_commit(project_path) is not None
 
 
-def _load_force_rmtree():
-    try:
-        return importlib.import_module("kvasir_agent.services.clean_overlay").force_rmtree
-    except ModuleNotFoundError:
-        pass
-    key = "_kvasir_clean_overlay"
+def _load_workflow_base():
+    key = "_delphi_workflow_base"
     cached = sys.modules.get(key)
     if cached is not None:
-        return cached.force_rmtree
-    path = Path(__file__).resolve().parents[2] / "kvasir_agent" / "services" / "clean_overlay.py"
+        return cached
+    path = Path(__file__).resolve().parents[1] / "_workflow_base.py"
     spec = importlib.util.spec_from_file_location(key, path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to load clean_overlay.py from {path}")
+        raise RuntimeError(f"Unable to load _workflow_base.py from {path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[key] = mod
     try:
@@ -220,10 +214,11 @@ def _load_force_rmtree():
     except BaseException:
         sys.modules.pop(key, None)
         raise
-    return mod.force_rmtree
+    return mod
 
 
-_rmtree = _load_force_rmtree()
+_workflow_base = _load_workflow_base()
+_rmtree = _workflow_base.force_rmtree
 
 
 def _read_repo_verify_cmd(integration_repo: Path) -> str | None:
@@ -405,40 +400,6 @@ def cleanup_worktree(project: str | Path, run_id: str, agent_id: str) -> dict:
     return {"archived_patch": archived_patch, "removed": True}
 
 
-def _reap_process_group(proc: subprocess.Popen[bytes]) -> bytes:
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-    try:
-        out, _ = proc.communicate(timeout=_VERIFY_KILL_GRACE_SECONDS)
-        return out or b""
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            out, _ = proc.communicate(timeout=_VERIFY_KILL_GRACE_SECONDS)
-            return out or b""
-        except subprocess.TimeoutExpired as exc:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-            return exc.output if isinstance(exc.output, bytes) else b""
-
-
 def _run_verify_cmd(repo_path: Path, verify_cmd: str, timeout: int) -> dict | None:
     # Ceiling at repo_path.parent lets git inside repo_path and its subdirs resolve
     # repo_path/.git while blocking discovery from ascending into the parent project's .git.
@@ -465,7 +426,7 @@ def _run_verify_cmd(repo_path: Path, verify_cmd: str, timeout: int) -> dict | No
     try:
         out_bytes, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        out_bytes = _reap_process_group(proc)
+        out_bytes, _ = _workflow_base.reap_process_group(proc, grace_seconds=_VERIFY_KILL_GRACE_SECONDS)
         tail = out_bytes.decode("utf-8", errors="replace")[-_VERIFY_OUTPUT_TAIL_CHARS:].strip()
         return {
             "ok": False,
@@ -476,7 +437,7 @@ def _run_verify_cmd(repo_path: Path, verify_cmd: str, timeout: int) -> dict | No
             "error": f"Verification command timed out after {timeout}s",
         }
     except BaseException:
-        _reap_process_group(proc)
+        _workflow_base.reap_process_group(proc, grace_seconds=_VERIFY_KILL_GRACE_SECONDS)
         raise
 
     if proc.returncode != 0:

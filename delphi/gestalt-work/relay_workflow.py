@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 import shlex
 import shutil
-import stat
 import sys
 import tempfile
 import time
@@ -51,7 +50,7 @@ DEFAULT_STAGGER_SLICE_SECONDS = _common.DEFAULT_STAGGER_SLICE_SECONDS
 DEFAULT_PAUSE_POLL_SECONDS = _common.DEFAULT_PAUSE_POLL_SECONDS
 _POLICY_PATH = Path(__file__).resolve().with_name("relay-policy.md")
 
-_atomic_write_text = _common.atomic_write_text
+_atomic_write_json = _common._base.atomic_write_json
 _read_jsonl = _common.read_jsonl
 _append_jsonl = _common.append_jsonl
 _load_index_json = _common.load_index_json
@@ -366,10 +365,6 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
-    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-
-
 def _write_immutable_snapshot(
     src_dir: Path,
     snapshots_root: Path,
@@ -436,42 +431,6 @@ def _copy_keep_files_local(src_dir: Path, dst_dir: Path, keep_files: list[str]) 
         shutil.copyfile(src, dst)
 
 
-def _force_rmtree_local(path: Path) -> None:
-    if not path.exists() and not path.is_symlink():
-        return
-    if path.is_symlink():
-        path.unlink(missing_ok=True)
-        return
-    if not path.is_dir():
-        try:
-            os.chmod(path, stat.S_IMODE(path.stat().st_mode) | 0o200)
-        except OSError:
-            pass
-        path.unlink(missing_ok=True)
-        return
-
-    def _make_writable(target: Path, is_dir: bool) -> None:
-        try:
-            if target.is_symlink():
-                return
-            mode = stat.S_IMODE(target.lstat().st_mode)
-            needed = 0o700 if is_dir else 0o200
-            if (mode & needed) != needed:
-                os.chmod(target, mode | needed)
-        except OSError:
-            pass
-
-    _make_writable(path, True)
-    for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
-        dp = Path(dirpath)
-        _make_writable(dp, True)
-        for dname in dirnames:
-            _make_writable(dp / dname, True)
-        for fname in filenames:
-            _make_writable(dp / fname, False)
-    shutil.rmtree(path, ignore_errors=True)
-
-
 def _wipe_partial_leg_dirs(relay_dir: Path, agent_id: str, host_leg_dir: Path | None = None) -> None:
     eff_host_leg = host_leg_dir if host_leg_dir is not None else (relay_dir / "host-legs" / agent_id)
     for partial in (
@@ -479,7 +438,10 @@ def _wipe_partial_leg_dirs(relay_dir: Path, agent_id: str, host_leg_dir: Path | 
         eff_host_leg / "verify_tmp",
         eff_host_leg / "seed_snapshot",
     ):
-        _force_rmtree_local(partial)
+        try:
+            _common._base.force_rmtree(partial)
+        except OSError:
+            pass
 
 
 def _worker_slot_idx(worker: dict[str, Any], agent_id: str) -> int | None:

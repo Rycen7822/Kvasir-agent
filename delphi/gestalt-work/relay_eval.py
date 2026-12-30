@@ -8,7 +8,6 @@ import math
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -19,7 +18,10 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from delphi._workflow_base import atomic_write_text  # noqa: E402
+from delphi._workflow_base import (  # noqa: E402
+    atomic_write_json as _atomic_write_json,
+    reap_process_group as _reap_process_group,
+)
 from kvasir_agent.services.clean_overlay import (  # noqa: E402
     chmod_tree_readonly,
     copy_clean_tree,
@@ -54,7 +56,6 @@ __all__ = [
 ]
 
 _OUTPUT_TAIL_CHARS_MAX: int = 1_200
-_KILL_GRACE_SECONDS: float = 1.5
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
 _SLOT_AGENT_RE = re.compile(r"^s(\d+)-g(\d+)$")
 _STRIPPED_GIT_ENV = (
@@ -108,10 +109,6 @@ def _relay_root(project_path: Path, run_id: str) -> Path:
     if not candidate.resolve().is_relative_to(work_root.resolve()):
         raise ValueError("Invalid run_id path")
     return candidate
-
-
-def _atomic_write_json(path: Path, data: Any) -> None:
-    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -209,41 +206,6 @@ def _combine_output_tail(stdout: str, stderr: str) -> str:
     if len(combined) <= _OUTPUT_TAIL_CHARS_MAX:
         return combined
     return combined[-_OUTPUT_TAIL_CHARS_MAX:]
-
-
-def _reap_process_group(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-    try:
-        return proc.communicate(timeout=_KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            return proc.communicate(timeout=2.0)
-        except subprocess.TimeoutExpired as exc:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-            return (
-                exc.output if isinstance(exc.output, bytes) else b"",
-                exc.stderr if isinstance(exc.stderr, bytes) else b"",
-            )
 
 
 def evaluate_clean_overlay(

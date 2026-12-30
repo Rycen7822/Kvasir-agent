@@ -7,7 +7,6 @@ refresh tokens when an access token is present, and excludes memory, session, hi
 and prompt files.
 """
 from dataclasses import dataclass
-import importlib
 import importlib.util
 import json
 import os
@@ -26,18 +25,14 @@ __all__ = [
 
 
 def _load_force_rmtree():
-    try:
-        return importlib.import_module("kvasir_agent.services.clean_overlay").force_rmtree
-    except ModuleNotFoundError:
-        pass
-    key = "_kvasir_clean_overlay"
+    key = "_delphi_workflow_base"
     cached = sys.modules.get(key)
     if cached is not None:
         return cached.force_rmtree
-    path = Path(__file__).resolve().parents[2] / "kvasir_agent" / "services" / "clean_overlay.py"
+    path = Path(__file__).resolve().parents[1] / "_workflow_base.py"
     spec = importlib.util.spec_from_file_location(key, path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to load clean_overlay.py from {path}")
+        raise RuntimeError(f"Unable to load _workflow_base.py from {path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[key] = mod
     try:
