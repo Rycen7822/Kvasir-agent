@@ -24,13 +24,21 @@ def main(argv: list[str] | None = None) -> int:
         call = argparse.ArgumentParser(description="Same arguments as ka_delphi for any workflow")
         call.add_argument("--json-file", required=True)
         request = call.parse_args(args.args)
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
         from delphi.api import dispatch_checked
+        prev_delphi_home = os.environ.get("DELPHI_HOME")
         os.environ["DELPHI_HOME"] = str(state)
         try:
             result = dispatch_checked(json.loads(Path(request.json_file).read_text(encoding="utf-8")))
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
             result = {"ok": False, "error_type": "invalid_input", "error": str(exc)[:400]}
+        finally:
+            if prev_delphi_home is None:
+                os.environ.pop("DELPHI_HOME", None)
+            else:
+                os.environ["DELPHI_HOME"] = prev_delphi_home
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result["ok"] and result.get("success", True) else 1
     component = Path(__file__).resolve().parent / args.component / "cli.py"
