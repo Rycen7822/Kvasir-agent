@@ -29,6 +29,7 @@ exclude = ["delphi/*/tests/**", "delphi/*/worknotes/**", "delphi/*/reference/**"
 [tool.hatch.build.targets.wheel.force-include]
 "package.json" = "package.json"
 "extensions" = "extensions"
+"mcp" = "mcp"
 "src" = "src"
 "resources" = "resources"
 "policies" = "policies"

@@ -91,7 +91,7 @@ def _build_effort_diagnostics(service, protocol, issues):
             else:
                 out["gestalt_run_summary_path"] = summary_rel
                 out["slot_accounting"] = effort_summary
-        except (EvidenceError, OSError, ValueError):
+        except (EvidenceError, OSError, ValueError, TypeError):
             issues.append("gestalt_run_summary_unreadable")
     if isinstance(bar_cfg, dict):
         try:
@@ -106,7 +106,7 @@ def _build_effort_diagnostics(service, protocol, issues):
                 ind_runs,
                 effort_summary=effort_summary,
             )
-        except (EvidenceError, OSError, ValueError):
+        except (EvidenceError, OSError, ValueError, TypeError):
             issues.append("collective_bar_unreadable")
     return out if out else None
 
@@ -204,10 +204,17 @@ def compare(service, protocol):
     known_walls = [value for value in walls if value is not None]
     scope_counts = Counter()
     for row in attempts:
-        for entry in row["cost"].get("entries", []):
-            scope = entry.get("scope")
-            if scope in {"run", "search", "selected_candidate"}:
-                scope_counts[scope] += 1
+        counts_map = row["cost"].get("scope_counts")
+        if isinstance(counts_map, dict):
+            for scope in ("run", "search", "selected_candidate"):
+                val = counts_map.get(scope, 0)
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    scope_counts[scope] += val
+        else:
+            for entry in row["cost"].get("entries", []):
+                scope = entry.get("scope")
+                if scope in {"run", "search", "selected_candidate"}:
+                    scope_counts[scope] += 1
     censored_attempts = counts["timed_out"] + counts["failed"] + counts["cancelled"] + counts["interrupted"]
     censoring = {
         "timed_out": counts["timed_out"],

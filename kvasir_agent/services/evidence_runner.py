@@ -20,7 +20,7 @@ from .clean_overlay import (
     stage_base_snapshot,
     validate_relative_keep_path,
 )
-from .evidence import EvidenceService
+from .evidence import EvidenceService, TERMINAL
 from .evidence_contracts import EvidenceError, read_json
 from .leakage import scan_keep_files, stage_shuffled_train_csv
 from .metric import extract_metric_value, validate_metric_result
@@ -103,9 +103,16 @@ def _stage_null_control(state, run_dir, null_ctrl, overlay_work, repo, exec_env)
 def execute(project, run_id):
     service = EvidenceService(project)
     state = service.state
+    my_identity = process_identity(os.getpid())
+    with state.locked():
+        record = state.read_run(run_id)
+        if record["status"] != "starting" or not my_identity or record.get("worker") != my_identity:
+            return
+        spec, env = record["spec"], record["environment"]
+        run_dir = state.path(f"runs/{run_id}")
+        forced = "cancelled" if record.get("cancel_requested_at") else None
     process = None
     execution_started = None
-    forced = None
     overlay_work = None
     overlay_tmp = None
     replay_dir = None
@@ -121,17 +128,7 @@ def execute(project, run_id):
 
     try:
         try:
-            with state.locked():
-                service.ready()
-                record = state.read_run(run_id)
-                if record["status"] != "starting":
-                    return
-                if record.get("worker") != process_identity(os.getpid()):
-                    raise EvidenceError("worker_identity_mismatch", "Unexpected worker instance.")
-                spec, env = record["spec"], record["environment"]
-                run_dir = state.path(f"runs/{run_id}")
-                if record.get("cancel_requested_at"):
-                    forced = "cancelled"
+            service.ready()
             if not forced:
                 exec_cwd = within(state.project, spec["cwd"], exists=True)
                 exec_env = {**os.environ, "KVASIR_RUN_DIR": str(run_dir),
@@ -200,10 +197,10 @@ def execute(project, run_id):
                 if isinstance(null_ctrl, dict) and null_ctrl.get("enabled"):
                     null_tmp, null_meta = _stage_null_control(state, run_dir, null_ctrl, overlay_work, repo, exec_env)
                 with state.locked():
-                    service.ready()
                     record = state.read_run(run_id)
-                    if record["status"] != "starting":
+                    if record["status"] != "starting" or record.get("worker") != my_identity:
                         return
+                    service.ready()
                     if record.get("cancel_requested_at"):
                         forced = "cancelled"
                     else:
@@ -316,6 +313,8 @@ def execute(project, run_id):
                     pass
                 process.wait(timeout=5)
             record = state.read_run(run_id)
+            if record["status"] in TERMINAL or record.get("worker") != my_identity:
+                return
             record.update(status=forced or ("completed" if process and process.returncode == 0 else "failed"),
                           finished_at=now(), evidence_status="invalid",
                           exit_code=process.returncode if process else None,
@@ -343,10 +342,10 @@ def execute(project, run_id):
         with state.locked():
             # Retain stop provenance, while the wrapper owns the actual terminal fact.
             current = state.read_run(run_id)
+            if current["status"] in TERMINAL or current.get("worker") != my_identity:
+                return
             if current.get("cancel_requested_at"):
                 record["cancel_requested_at"] = current["cancel_requested_at"]
-            if current["status"] in {"cancelled", "interrupted"}:
-                return
             record["derivation_status"] = "partial"
             state.write(f"runs/{run_id}/run.json", record)
             try:

@@ -21,14 +21,23 @@ def now():
 
 
 def within(root: Path, value: str, *, exists=False):
+    if not isinstance(value, str) or "\x00" in value:
+        raise EvidenceError("invalid_path", "Path must be a valid string.")
     path = Path(value)
     if ".." in path.parts or "\\" in value:
         raise EvidenceError("invalid_path", "Parent traversal is not allowed.")
-    target = (root / path).resolve()
-    if not target.is_relative_to(root.resolve()):
+    try:
+        root_resolved = root.resolve()
+        target = (root / path).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise EvidenceError("invalid_path", "Path could not be resolved.") from exc
+    if not target.is_relative_to(root_resolved):
         raise EvidenceError("invalid_path", "Path escapes its owning directory.")
-    if exists and not target.exists():
-        raise EvidenceError("invalid_path", "Referenced path does not exist.")
+    try:
+        if exists and not target.exists():
+            raise EvidenceError("invalid_path", "Referenced path does not exist.")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise EvidenceError("invalid_path", "Referenced path could not be inspected.") from exc
     return target
 
 

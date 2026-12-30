@@ -1,24 +1,22 @@
 """Four public tools, routed through action-validated project operations."""
 from __future__ import annotations
 from dataclasses import dataclass
-from jsonschema import Draft202012Validator
 import json
 from pathlib import Path
+from jsonschema import Draft202012Validator
+
+from .services.evidence import EvidenceService
+from .services.evidence_contracts import EvidenceError
 
 DEFINITIONS = json.loads((Path(__file__).resolve().parents[1] / "resources/tools.json").read_text())
 PUBLIC_NAMES = frozenset(item["name"] for item in DEFINITIONS)
 
 def definition(name):
     return next(item for item in DEFINITIONS if item["name"] == name)
-from .services.evidence import EvidenceService
-from .services.evidence_contracts import EvidenceError
 
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
-    @property
-    def read_only(self):
-        return self.name == "ka_research_status"
     def as_dict(self):
         return definition(self.name)
 
@@ -27,9 +25,6 @@ def list_tool_specs():
 
 def tools_list_payload(args=None):
     return {"tools": [spec.as_dict() for spec in list_tool_specs()]}
-
-def public_tool_names(args=None):
-    return set(PUBLIC_NAMES)
 
 def is_tool_registered(name, args=None):
     return name in PUBLIC_NAMES

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
@@ -98,7 +97,3 @@ def redact_payload(value: Any) -> Any:
                 redacted[str(key)] = redact_payload(item)
         return redacted
     return value
-
-
-def dumps_json(payload: dict[str, Any]) -> str:
-    return json.dumps(redact_payload(payload), ensure_ascii=False, indent=2)

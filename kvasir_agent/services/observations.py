@@ -45,8 +45,14 @@ def observations(state, record):
                         result["versions"] = {key: value[:120] for key, value in data["versions"].items()}
                 else:
                     entries = data["entries"]
+                    scope_counts = {"run": 0, "search": 0, "selected_candidate": 0}
+                    for entry in entries:
+                        scope = entry.get("scope")
+                        if scope in scope_counts:
+                            scope_counts[scope] += 1
                     result.update(entries=[{**e, "unit": e["unit"][:80]} for e in entries[:5]],
-                                  omitted_entries=max(0, len(entries) - 5))
+                                  omitted_entries=max(0, len(entries) - 5),
+                                  scope_counts=scope_counts)
             except (EvidenceError, OSError, ValueError, TypeError, KeyError):
                 result = {"status": "unavailable_or_invalid", "path": relative[:160]}
         if kind == "cost":

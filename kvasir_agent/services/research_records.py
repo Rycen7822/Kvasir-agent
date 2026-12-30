@@ -23,7 +23,7 @@ def _canonical_origin(raw: str) -> str:
         return f"arxiv:{m.group(1)}"
     m = _DOI_RE.search(cleaned)
     if m:
-        return f"doi:{m.group(1).rstrip('.,;:)]}>\"\'').lower()}"
+        return "doi:" + m.group(1).rstrip(".,;:)]}>\"'").lower()
     if cleaned.lower().startswith(("http://", "https://")):
         parts = urlsplit(cleaned)
         return urlunsplit(("https", parts.netloc.lower(), parts.path.rstrip("/") or "", parts.query, ""))
@@ -268,6 +268,8 @@ class ResearchRecords:
 
     def inspect(self, record_ids):
         self.ready()
+        from .evidence import EvidenceService
+        service = EvidenceService(str(self.state.project))
         rows, all_issues, memo = [], [], {}
 
         def visit(record_id, revision=None, stack=()):
@@ -291,9 +293,11 @@ class ResearchRecords:
                     failures.extend("dependency:" + reference["record_id"] + ":" + x for x in dep_issues)
                     limitations.extend(dep_limits)
                 for run_id in self._declared_run_ids(document):
-                    from .evidence import EvidenceService
-                    service = EvidenceService(str(self.state.project))
-                    failures.extend("run:" + run_id + ":" + x for x in service.run_issues(self.state.read_run(run_id)))
+                    try:
+                        run_record = self.state.read_run(run_id)
+                        failures.extend("run:" + run_id + ":" + x for x in service.run_issues(run_record))
+                    except EvidenceError as exc:
+                        failures.append(f"run:{run_id}:{exc.kind}")
                 memo[key] = (sorted(set(failures)), sorted(set(limitations)))
                 return memo[key]
             except (EvidenceError, OSError, KeyError, TypeError, ValueError) as exc:

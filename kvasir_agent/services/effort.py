@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Any
 
@@ -164,23 +165,53 @@ def summarize_gestalt_effort(
     }
 
 
+def _coerce_metric(mapping: dict[str, Any] | None, key: str, default: float) -> float:
+    if not isinstance(mapping, dict):
+        return default
+    val = mapping.get(key)
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
 def normalize_test_outcomes(raw: Any) -> dict[str, bool]:
     """Normalize per-test outcomes from {test: bool}, {passed:[...], failed:[...]}, or {tests:{...}}."""
     if not isinstance(raw, dict):
         raise ValueError("Test outcomes payload must be a JSON object.")
     if isinstance(raw.get("tests"), dict):
         raw = raw["tests"]
-    if "passed" in raw or "failed" in raw:
-        out: dict[str, bool] = {}
-        for key, flag in (("failed", False), ("passed", True)):
-            for tid in raw.get(key) or []:
-                if isinstance(tid, str) and tid.strip():
-                    out[tid.strip()] = flag
+    if isinstance(raw.get("passed"), list) or isinstance(raw.get("failed"), list):
+        passed_raw = raw.get("passed")
+        failed_raw = raw.get("failed")
+        if (passed_raw is not None and not isinstance(passed_raw, list)) or (
+            failed_raw is not None and not isinstance(failed_raw, list)
+        ):
+            raise ValueError("Test outcomes 'passed' and 'failed' must be lists.")
+        passed_ids: set[str] = set()
+        failed_ids: set[str] = set()
+        for target_set, items in ((failed_ids, failed_raw or []), (passed_ids, passed_raw or [])):
+            for tid in items:
+                if not isinstance(tid, str) or not tid.strip():
+                    raise ValueError("Test outcome IDs must be non-empty strings.")
+                target_set.add(tid.strip())
+        overlap = passed_ids & failed_ids
+        if overlap:
+            raise ValueError(f"Overlapping test IDs in passed and failed: {sorted(overlap)[:3]}")
+        out = {tid: False for tid in failed_ids}
+        out.update({tid: True for tid in passed_ids})
+        if not out:
+            raise ValueError("Test outcomes payload contains no valid test entries.")
         return out
     out = {}
     for tid, val in raw.items():
         if isinstance(tid, str) and tid.strip() and isinstance(val, bool):
             out[tid.strip()] = val
+    if not out:
+        raise ValueError("Test outcomes payload contains no valid boolean test entries.")
     return out
 
 
@@ -191,8 +222,10 @@ def evaluate_collective_bar(
     effort_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare a team's per-test outcomes against independent Mean@k, Best@k, Union@k, and failure overlap."""
-    if not team_outcomes or not independent_runs:
+    if not isinstance(team_outcomes, dict) or not team_outcomes or not isinstance(independent_runs, list) or not independent_runs:
         raise ValueError("Both team_outcomes and independent_runs must be non-empty.")
+    if any(not isinstance(run, dict) or not run for run in independent_runs):
+        raise ValueError("Each independent run must be a non-empty test outcome mapping.")
     all_tests = sorted(set(team_outcomes) | {tid for run in independent_runs for tid in run})
     total = len(all_tests)
     team_passed = {tid for tid in all_tests if team_outcomes.get(tid) is True}
@@ -210,9 +243,9 @@ def evaluate_collective_bar(
     shared_failures = sorted(team_failed & all_ind_failed)
     shared_failure_overlap = (len(shared_failures) / len(team_failed)) if team_failed else 0.0
 
-    rework_share = float((effort_summary or {}).get("rework_share", 0.0))
-    net_work_share = float((effort_summary or {}).get("net_work_share", 1.0))
-    conflict_rate = float((effort_summary or {}).get("merge_conflict_rate", 0.0))
+    rework_share = _coerce_metric(effort_summary, "rework_share", 0.0)
+    net_work_share = _coerce_metric(effort_summary, "net_work_share", 1.0)
+    conflict_rate = _coerce_metric(effort_summary, "merge_conflict_rate", 0.0)
 
     ceiling_note: str | None = None
     if beats_union:

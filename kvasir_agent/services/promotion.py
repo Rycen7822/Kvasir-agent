@@ -31,16 +31,36 @@ def _meets_gate(value: float, threshold: float, direction: str) -> bool:
     raise ValueError(f"Unsupported gate direction: {direction!r}")
 
 
+def _canonical_gates(raw: Any) -> tuple[tuple[str, Any], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        return (("__raw__", repr(raw)),)
+    items: list[tuple[str, Any]] = []
+    for k, v in sorted(raw.items()):
+        key = str(k)
+        if isinstance(v, bool):
+            items.append((key, ("bool", v)))
+        elif isinstance(v, (int, float)):
+            fv = float(v)
+            items.append((key, round(fv, 12) if math.isfinite(fv) else ("nonfinite", repr(v))))
+        elif v is None:
+            items.append((key, None))
+        else:
+            items.append((key, repr(v)))
+    return tuple(items)
+
+
 def deduplicate_observations(observations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
-    """Deduplicate identical deterministic repeats only when both code digest and output match."""
+    """Deduplicate identical deterministic repeats only when code digest, score, output, and gates match."""
     distinct: list[dict[str, Any]] = []
-    seen: set[tuple[str, float, str]] = set()
+    seen: set[tuple[str, float, str, tuple[tuple[str, Any], ...]]] = set()
     for obs in observations:
         score = _finite(obs["score"], "score")
         code_digest = obs.get("code_digest")
         output_digest = str(obs.get("output_digest") or "")
         if isinstance(code_digest, str) and code_digest:
-            key = (code_digest, round(score, 12), output_digest)
+            key = (code_digest, round(score, 12), output_digest, _canonical_gates(obs.get("gates")))
             if key in seen:
                 continue
             seen.add(key)
@@ -123,7 +143,13 @@ def evaluate_promotion(
         sigma_used: float | None = statistics.stdev(clean_pairs)
     else:
         gain = _directional_delta(cand_mean, inc_mean, direction)
-        sigma = pooled_sd if (pooled_sd is not None and pooled_sd > 0.0) else float(prior_spread or 0.0)
+        sample_sd = pooled_within_sd([cand_scores, inc_scores])
+        if pooled_sd is not None and _finite(pooled_sd, "pooled_sd") > 0.0:
+            sigma = float(pooled_sd)
+        elif sample_sd is not None and sample_sd > 0.0:
+            sigma = sample_sd
+        else:
+            sigma = _finite(prior_spread, "prior_spread") if prior_spread else 0.0
         sigma_used = sigma if sigma > 0.0 else None
         var_c = 0.0 if det_c else (sigma ** 2) / len(cand_scores)
         var_i = 0.0 if det_i else (sigma ** 2) / len(inc_scores)
@@ -134,7 +160,7 @@ def evaluate_promotion(
     clears_se = (gain > min_se_multiple * se) if se > 0.0 else (gain > 0.0)
 
     reliable_gates, regressed_gates = check_gate_regressions(
-        cand_distinct, inc_distinct, must_not_regress_gates
+        [*candidate_obs, *(fresh_obs or [])], incumbent_obs, must_not_regress_gates
     )
 
     fresh_gain: float | None = None

@@ -198,15 +198,19 @@ class EvidenceService:
                     raise EvidenceError("invalid_baseline", "A completed baseline with matching declared settings is required.")
             run_id = "r_" + now().replace("-", "").replace(":", "").split(".")[0] + "_" + uuid4().hex[:12]
             run_dir = state.path(f"runs/{run_id}")
+            reserved_roots = {
+                "run.json", "result.json", "stdout.log", "stderr.log", "worker.log",
+                "overlay_work", "overlay_tmp", "replay_source", "null_control_tmp",
+            }
+            run_dir_resolved = run_dir.resolve()
             for output in [spec["metrics_path"], *spec["outputs"],
                            *[spec[key] for key in ("progress_path", "cost_path") if key in spec]]:
-                if Path(output).is_absolute() or output in {"run.json", "result.json", "stdout.log", "stderr.log", "worker.log"}:
+                if not isinstance(output, str) or not output.strip() or output.endswith("/") or Path(output).is_absolute():
                     raise EvidenceError("invalid_output", "Outputs must be relative run artifacts, not control files.")
-                if Path(output).parts and Path(output).parts[0] in {"overlay_work", "overlay_tmp", "replay_source", "null_control_tmp"}:
-                    raise EvidenceError("invalid_output", "Outputs cannot use reserved staging directories.")
                 target = within(run_dir, output)
-                if target == run_dir:
-                    raise EvidenceError("invalid_output", "Output must name a file.")
+                rel_parts = target.relative_to(run_dir_resolved).parts
+                if not rel_parts or rel_parts[0] in reserved_roots:
+                    raise EvidenceError("invalid_output", "Outputs must be relative run artifacts, not control files or staging dirs.")
             record = {"schema_version": 1, "run_id": run_id, "project_id": state.read_manifest()["project_id"],
                       "status": "starting", "created_at": now(), "idempotency_key": idempotency_key,
                       "spec": spec, "environment": env, "environment_id": env["env_id"],
@@ -401,10 +405,61 @@ class EvidenceService:
         from .research_records import ResearchRecords
         issues, evidence = [], []
         try:
-            doc = read_json(within(self.state.project, claim_map_path, exists=True))
+            claim_map_file = within(self.state.project, claim_map_path, exists=True)
+            doc = read_json(claim_map_file)
         except EvidenceError as exc:
             return [exc.kind], []
-        if not isinstance(doc, dict) or not isinstance(doc.get("claims"), list) or not doc["claims"]:
+        if not isinstance(doc, dict) or not isinstance(doc.get("claims"), list):
+            return ["invalid_claim_map"], []
+        verification = doc.get("verification") if isinstance(doc.get("verification"), dict) else None
+        latest_verdict = (
+            verification.get("latest_final_verdict")
+            if verification and isinstance(verification.get("latest_final_verdict"), dict)
+            else None
+        )
+        honest_inconclusive_verdict_id = (
+            latest_verdict["verdict_id"].strip()
+            if latest_verdict
+            and latest_verdict.get("verdict") == "inconclusive"
+            and isinstance(latest_verdict.get("verdict_id"), str)
+            and latest_verdict["verdict_id"].strip()
+            else None
+        )
+        final_md_text = None
+        for candidate_path in (doc.get("deliverable_path"), doc.get("report_path")):
+            if isinstance(candidate_path, str) and candidate_path.strip():
+                try:
+                    cand_target = within(self.state.project, candidate_path, exists=True)
+                    if cand_target.is_file() and cand_target.stat().st_size <= 2_000_000:
+                        final_md_text = cand_target.read_text(encoding="utf-8", errors="replace")
+                        break
+                except (EvidenceError, OSError):
+                    pass
+        if final_md_text is None:
+            sibling_final = claim_map_file.parent / "final.md"
+            try:
+                if (
+                    not sibling_final.is_symlink()
+                    and sibling_final.is_file()
+                    and sibling_final.resolve().is_relative_to(self.state.project)
+                    and sibling_final.stat().st_size <= 2_000_000
+                ):
+                    final_md_text = sibling_final.read_text(encoding="utf-8", errors="replace")
+            except (OSError, RuntimeError):
+                pass
+        is_partial_claim_map = doc.get("status") != "passed" and (
+            doc.get("partial") is True
+            or doc.get("status") == "partial"
+            or (
+                verification is not None
+                and (
+                    bool(doc.get("editorial_gaps"))
+                    or honest_inconclusive_verdict_id is not None
+                    or (final_md_text is not None and "## Partial result" in final_md_text)
+                )
+            )
+        )
+        if not doc["claims"] and not is_partial_claim_map:
             return ["invalid_claim_map"], []
         for path_key, sha_key in (("deliverable_path", "deliverable_sha256"), ("report_path", "report_sha256")):
             if path_key in doc or sha_key in doc:
@@ -418,6 +473,31 @@ class EvidenceService:
                             issues.append("deliverable_hash_mismatch")
                     except (EvidenceError, OSError):
                         issues.append("deliverable_missing")
+        verified_report_ids: set[str] = set()
+        sibling_reports = claim_map_file.parent / "reports.json"
+        try:
+            if (
+                not sibling_reports.is_symlink()
+                and sibling_reports.is_file()
+                and sibling_reports.resolve().is_relative_to(self.state.project)
+            ):
+                rows = read_json(sibling_reports)
+                if isinstance(rows, list):
+                    doc_run_id = (
+                        doc["run_id"].strip()
+                        if isinstance(doc.get("run_id"), str) and doc["run_id"].strip()
+                        else None
+                    )
+                    verified_report_ids = {
+                        row["report_id"].strip()
+                        for row in rows
+                        if isinstance(row, dict)
+                        and isinstance(row.get("report_id"), str)
+                        and row["report_id"].strip()
+                        and (doc_run_id is None or row.get("run_id") == doc_run_id)
+                    }
+        except (EvidenceError, OSError, RuntimeError):
+            verified_report_ids = set()
         records_svc = ResearchRecords(str(self.state.project))
         run_cache: dict[str, list[str]] = {}
 
@@ -437,11 +517,33 @@ class EvidenceService:
             trust = claim.get("current_trust")
             if trust in {"revoked", "suspended", "stale_dependency"}:
                 issues.append(f"{cid}:untrusted_claim:{trust}")
-            run_ids = [r for r in (claim.get("run_ids") or []) if isinstance(r, str) and r.strip()]
-            record_ids = [r for r in (claim.get("record_ids") or []) if isinstance(r, str) and r.strip()]
-            verdict_id = claim.get("verdict_id") if isinstance(claim.get("verdict_id"), str) and claim.get("verdict_id").strip() else None
-            verdict_ids = [v for v in (claim.get("confirmed_verdict_ids") or []) if isinstance(v, str) and v.strip()]
-            if not (run_ids or record_ids or verdict_id or verdict_ids):
+            raw_run_ids = claim.get("run_ids")
+            raw_record_ids = claim.get("record_ids")
+            raw_verdict_ids = claim.get("confirmed_verdict_ids")
+            if (
+                (raw_run_ids is not None and not isinstance(raw_run_ids, list))
+                or (raw_record_ids is not None and not isinstance(raw_record_ids, list))
+                or (raw_verdict_ids is not None and not isinstance(raw_verdict_ids, list))
+            ):
+                issues.append(f"{cid}:invalid_field_type")
+                evidence.append({"claim_id": cid, "issues": ["invalid_field_type"]})
+                continue
+            run_ids = [r.strip() for r in (raw_run_ids or []) if isinstance(r, str) and r.strip()]
+            record_ids = [r.strip() for r in (raw_record_ids or []) if isinstance(r, str) and r.strip()]
+            verdict_id = claim.get("verdict_id").strip() if isinstance(claim.get("verdict_id"), str) and claim.get("verdict_id").strip() else None
+            verdict_ids = [v.strip() for v in (raw_verdict_ids or []) if isinstance(v, str) and v.strip()]
+            raw_report_id = claim.get("report_id").strip() if isinstance(claim.get("report_id"), str) and claim.get("report_id").strip() else None
+            verified_report_id = (
+                raw_report_id
+                if (raw_report_id and raw_report_id in verified_report_ids and claim.get("status") != "passed")
+                else None
+            )
+            inconclusive_verdict = (
+                honest_inconclusive_verdict_id
+                if (honest_inconclusive_verdict_id and claim.get("status") != "passed")
+                else None
+            )
+            if not (run_ids or record_ids or verdict_id or verdict_ids or verified_report_id or inconclusive_verdict):
                 issues.append(f"{cid}:bare_passed_label_without_evidence")
                 evidence.append({"claim_id": cid, "issues": ["bare_passed_label_without_evidence"]})
                 continue
@@ -450,8 +552,11 @@ class EvidenceService:
                 rec_issues, _ = records_svc.inspect(record_ids)
                 claim_issues.extend(f"record:{x}" for x in rec_issues)
             issues.extend(f"{cid}:{x}" for x in claim_issues)
-            evidence.append({"claim_id": cid, "run_ids": run_ids, "record_ids": record_ids,
-                             "verdict_id": verdict_id, "issues": claim_issues})
+            entry = {"claim_id": cid, "run_ids": run_ids, "record_ids": record_ids,
+                     "verdict_id": verdict_id or inconclusive_verdict, "issues": claim_issues}
+            if verified_report_id:
+                entry["report_id"] = verified_report_id
+            evidence.append(entry)
         for key in ("embedded_receipts", "embedded_run_receipts"):
             raw_receipts = doc.get(key)
             if raw_receipts is None:

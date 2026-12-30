@@ -37,8 +37,9 @@ def validate_relative_keep_path(raw: str) -> Path:
     parts = rel.parts
     if not parts or ".." in parts or parts == (".",):
         raise ValueError(f"Keep path must name a relative file: {raw!r}")
-    if parts[0] in EXCLUDED_NAMES:
-        raise ValueError(f"Keep path enters excluded namespace {parts[0]!r}: {raw!r}")
+    for part in parts:
+        if part in EXCLUDED_NAMES:
+            raise ValueError(f"Keep path enters excluded namespace {part!r}: {raw!r}")
     return Path(*parts)
 
 
@@ -289,6 +290,29 @@ def _extract_git_archive(
             err = stderr_file.read(512).decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"git archive failed (exit {rc}): {err}")
 
+    while True:
+        to_unlink: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(dst_resolved, topdown=True, followlinks=False):
+            dp = Path(dirpath)
+            for name in (*dirnames, *filenames):
+                p = dp / name
+                if not p.is_symlink():
+                    continue
+                try:
+                    resolved = p.resolve()
+                    bad = (
+                        not resolved.is_relative_to(dst_resolved)
+                        or any(part in excludes for part in resolved.relative_to(dst_resolved).parts)
+                    )
+                except (OSError, RuntimeError):
+                    bad = True
+                if bad:
+                    to_unlink.append(p)
+        if not to_unlink:
+            break
+        for p in to_unlink:
+            p.unlink(missing_ok=True)
+
 
 def stage_base_snapshot(
     repo_root: Path,
@@ -345,10 +369,10 @@ def stage_base_snapshot(
                 else:
                     rel_sub = src_root.relative_to(toplevel).as_posix()
                     tree_proc = subprocess.run(
-                        ["git", "-C", str(toplevel), "rev-parse", "--verify", "--quiet", f"{candidate_commit}:{rel_sub}^{{tree}}"],
+                        ["git", "-C", str(toplevel), "cat-file", "-t", f"{candidate_commit}:{rel_sub}"],
                         capture_output=True, text=True, timeout=15, env=env,
                     )
-                    if tree_proc.returncode == 0:
+                    if tree_proc.returncode == 0 and tree_proc.stdout.strip() == "tree":
                         resolved_commit = candidate_commit
                         use_git = True
                     elif base_ref is not None:
