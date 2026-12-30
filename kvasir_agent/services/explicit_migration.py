@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import yaml
 
+from .apparatus import _sha256_file
 from .evidence_contracts import EvidenceError, read_json
 from .research_state import now
 
@@ -175,6 +176,26 @@ class Migration:
             if plan["conflicts"] or current["conflicts"]:
                 raise EvidenceError("migration_conflict", "Migration has unresolved conflicts.")
 
+        def cleanup_superseded_runs():
+            for run in plan["runs"]:
+                source_rel = run["source"]
+                parts = Path(source_rel).parts
+                if (
+                    len(parts) == 3
+                    and parts[0] == "runs"
+                    and parts[2] == "run.json"
+                    and source_rel != run["destination"]
+                ):
+                    archived = self.state.path(plan["path_map"][source_rel])
+                    superseded = self.state.path(source_rel)
+                    if (
+                        archived.is_file()
+                        and superseded.is_file()
+                        and not superseded.is_symlink()
+                        and _sha256_file(superseded) == _sha256_file(archived)
+                    ):
+                        superseded.unlink(missing_ok=True)
+
         done_path = self.state.path(f"{journal_rel}/complete.json")
         pending_path = self.state.path("migrations/pending.json")
         if not done_path.exists() and not pending_path.exists():
@@ -194,7 +215,10 @@ class Migration:
                     pending = read_json(pending_path, limit=50_000_000)
                     if not same_plan(pending["plan"]) or pending.get("manifest") != manifest:
                         raise EvidenceError("migration_pending", "A different migration is pending.")
+                    cleanup_superseded_runs()
                     pending_path.unlink()
+                else:
+                    cleanup_superseded_runs()
                 return {"ok": True, "status": "already_applied", "report_path": str(done_path)}
             resuming = pending_path.exists()
             if resuming:
@@ -244,5 +268,6 @@ class Migration:
                       "run_mappings": plan["runs"], "path_map": plan["path_map"],
                       "legacy_trust": "unverified", "controllers_activated": False}
             self.state.write(f"{journal_rel}/complete.json", report)
+            cleanup_superseded_runs()
             pending_path.unlink()
         return {"ok": True, "status": "applied", "report_path": str(done_path), "runs_migrated": len(plan["runs"])}

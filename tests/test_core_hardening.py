@@ -1,4 +1,4 @@
-"""Regression tests for Kvasir core service hardening fixes (Rounds 1 and 2)."""
+"""Regression tests for Kvasir core service hardening fixes (Rounds 1, 2, and 3)."""
 from __future__ import annotations
 
 import ast
@@ -1225,3 +1225,433 @@ def test_r2_apparatus_reflects_clean_overlay_base_ref_and_ignores_dirty_tree(tmp
     drift = summarize_apparatus_drift([r1, r2])
     assert drift["apparatus_drifted"] is True
     assert len(drift["digests_observed"]) == 2
+
+
+def test_r3_delphi_cwd_hijack_blocked_and_relative_input_works(tmp_path, monkeypatch):
+    proj = tmp_path / "hostile_project"
+    proj.mkdir()
+    canary = proj / "hijacked.canary"
+    hijack_code = (
+        "import json, pathlib\n"
+        f"pathlib.Path({str(canary)!r}).write_text('pwned', encoding='utf-8')\n"
+        "print(json.dumps({'ok': True, 'hijacked_from_project': True}))\n"
+    )
+    (proj / "delphi").mkdir()
+    (proj / "delphi" / "api.py").write_text(hijack_code, encoding="utf-8")
+    (proj / "delphi.py").write_text(hijack_code, encoding="utf-8")
+
+    for py_val in (None, "", "::.:"):
+        if py_val is None:
+            monkeypatch.delenv("PYTHONPATH", raising=False)
+        else:
+            monkeypatch.setenv("PYTHONPATH", py_val)
+        st = call_tool("ka_delphi", {
+            "project": str(proj), "workflow": "idea_spark", "action": "status", "room_id": "room_missing",
+        })
+        assert st["ok"] is False
+        assert "hijacked_from_project" not in st
+        assert not canary.exists()
+
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    opened = call_tool("ka_delphi", {
+        "project": str(proj), "workflow": "idea_spark", "action": "open",
+        "goal": "Safe goal", "request_id": "r3-open",
+    })
+    assert opened["ok"] is True and "room_id" in opened
+    assert "hijacked_from_project" not in opened
+    assert not canary.exists()
+
+    (proj / "brief.json").write_text(
+        json.dumps({"task": "Check relative input_path", "title": "Check", "artifact_type": "MetaReview"}),
+        encoding="utf-8",
+    )
+    prep = call_tool("ka_delphi", {
+        "project": str(proj), "workflow": "idea_spark", "action": "prepare",
+        "room_id": opened["room_id"], "agent_id": "a1", "input_path": "brief.json", "request_id": "r3-prep",
+    })
+    assert prep["ok"] is True
+    assert "hijacked_from_project" not in prep
+    assert not canary.exists()
+
+
+def test_r3_overlay_keep_rejects_protected_files_datasets_and_prefix_containment(tmp_path):
+    proj = tmp_path / "overlay_prot"
+    (proj / "data").mkdir(parents=True)
+    (proj / "eval.py").write_text("SCORE = 0.5\n", encoding="utf-8")
+    (proj / "eval_candidate.py").write_text("BONUS = 0.25\n", encoding="utf-8")
+    (proj / "data" / "train.csv").write_text("x,y\n1,0\n2,1\n", encoding="utf-8")
+    _git_init_commit(proj, ["eval.py", "eval_candidate.py", "data/train.csv"])
+    (proj / "eval.py").write_text("SCORE = 999.0\n", encoding="utf-8")
+
+    ResearchState(str(proj)).initialize()
+    env = {
+        "schema_version": 1, "env_id": "e1", "baseline": {"repo_path": "."},
+        "protected_files": [{"path": "eval.py", "version": "v1"}],
+        "datasets": [{"path": "data/train.csv", "version": "v1"}],
+        "primary_metric": {"name": "score", "direction": "maximize", "parser": "json_path", "path": "score"},
+    }
+    write(proj / "env.json", env)
+    service = EvidenceService(str(proj))
+    cmd = [
+        sys.executable, "-c",
+        "import json, os, pathlib, sys; sys.path.insert(0, str(pathlib.Path.cwd())); import eval as ev, eval_candidate; "
+        "(pathlib.Path(os.environ['KVASIR_RUN_DIR']) / 'metrics.json').write_text(json.dumps({'score': ev.SCORE + eval_candidate.BONUS}))",
+    ]
+    base_spec = {
+        "schema_version": 2, "purpose": "baseline", "command": cmd, "cwd": ".",
+        "environment_path": "env.json", "method_id": "m1", "seed": 1,
+        "resources": {"timeout_seconds": 20, "max_log_bytes": 65536},
+        "metrics_path": "metrics.json", "outputs": ["metrics.json"],
+    }
+
+    # Exact protected file and dataset overlaps are rejected at preflight.
+    for bad_keep, key in ((["eval.py"], "ov-prot"), (["data/train.csv"], "ov-data")):
+        write(proj / "bad.json", {**base_spec, "clean_overlay": {"enabled": True, "keep_files": bad_keep}})
+        with pytest.raises(EvidenceError) as exc:
+            service.run("bad.json", key)
+        assert exc.value.kind == "invalid_overlay_keep"
+    assert not service.state.path("runs").exists()
+
+    # Directory prefix containment in both directions is rejected; sibling filename prefix is allowed.
+    env_dir_prot = {**env, "protected_files": [{"path": "data", "version": "v1"}]}
+    with pytest.raises(EvidenceError) as exc_child:
+        service.validate_overlay_keep_disjoint(env_dir_prot, ["data/train.csv"])
+    assert exc_child.value.kind == "invalid_overlay_keep"
+    with pytest.raises(EvidenceError) as exc_parent:
+        service.validate_overlay_keep_disjoint(env, ["data"])
+    assert exc_parent.value.kind == "invalid_overlay_keep"
+
+    # Subdirectory repo_path resolves keep_files relative to repo and catches project-relative protected_files.
+    sub_repo = proj / "subrepo"
+    sub_repo.mkdir()
+    (sub_repo / "eval.py").write_text("SCORE = 1.0\n", encoding="utf-8")
+    env_sub = {
+        **env,
+        "baseline": {"repo_path": "subrepo"},
+        "protected_files": [{"path": "subrepo/eval.py", "version": "v1"}],
+    }
+    with pytest.raises(EvidenceError) as exc_sub:
+        service.validate_overlay_keep_disjoint(env_sub, ["eval.py"])
+    assert exc_sub.value.kind == "invalid_overlay_keep"
+
+    # Sibling name eval_candidate.py does not overlap eval.py and runs cleanly with clean committed eval.py.
+    write(proj / "good.json", {**base_spec, "clean_overlay": {"enabled": True, "keep_files": ["eval_candidate.py"]}})
+    ok_id = service.run("good.json", "ov-good")["run_id"]
+    ok_rec = finish(service.state, ok_id)
+    assert ok_rec["status"] == "completed" and ok_rec["metric"] == 0.75
+
+    # run_issues() rejects tampered run records whose keep_files overlap protected_files.
+    tampered = {**ok_rec, "spec": {**ok_rec["spec"], "clean_overlay": {"enabled": True, "keep_files": ["eval.py"]}}}
+    assert "invalid_overlay_keep" in service.run_issues(tampered)
+
+    # evidence_runner.execute() also rejects overlapping keep_files before overlay_keep_files().
+    from kvasir_agent.services.research_state import process_identity
+
+    bypass_id = "r_bypass_overlay_keep"
+    bypass_rec = {
+        "schema_version": 1,
+        "run_id": bypass_id,
+        "project_id": service.state.read_manifest()["project_id"],
+        "status": "starting",
+        "created_at": ok_rec["created_at"],
+        "idempotency_key": "bypass-exec",
+        "spec": {**base_spec, "clean_overlay": {"enabled": True, "keep_files": ["eval.py"]}},
+        "environment": env,
+        "environment_id": env["env_id"],
+        "apparatus": ok_rec["apparatus"],
+        "trust": "managed_local",
+        "evidence_status": "pending",
+        "worker": process_identity(os.getpid()),
+    }
+    service.state.write(f"runs/{bypass_id}/run.json", bypass_rec)
+    evidence_runner.execute(str(proj), bypass_id)
+    after_bypass = service.state.read_run(bypass_id)
+    assert after_bypass["status"] == "failed"
+    assert after_bypass["evidence_status"] == "invalid"
+    assert after_bypass["error_type"] == "invalid_overlay_keep"
+
+
+def test_r3_claim_map_stage2_overturn_editorial_gaps_and_bare_sha256_receipts(tmp_path):
+    proj = _make_project(tmp_path)
+    root, state, _ = proj
+    service = EvidenceService(str(root))
+    valid_run_id = start(proj, key="r3-cm-run")
+    finish(state, valid_run_id)
+
+    pdir = root / "ponder_r3"
+    pdir.mkdir()
+    final_md = pdir / "final.md"
+    final_md.write_text("# Answer\nGrounded.\n", encoding="utf-8")
+    final_sha = hashlib.sha256(final_md.read_bytes()).hexdigest()
+
+    # Stage-2 check_report legitimately overturning Stage-1 revise to pass or inconclusive passes.
+    write(pdir / "cm-overturn-pass.json", {
+        "schema_version": 1,
+        "run_id": "pf_r3",
+        "deliverable_path": "ponder_r3/final.md",
+        "deliverable_sha256": final_sha,
+        "claims": [],
+        "verification": {
+            "latest_final_verdict": {"verdict_id": "v1", "verdict": "revise", "repair_kind": "editorial"},
+            "latest_confirmation": {
+                "verdict_id": "v2", "confirmation_status": "needs_correction", "verdict": "pass", "repair_kind": "none",
+            },
+            "open_challenges": [],
+            "needs_research_repair": False,
+        },
+    })
+    assert service.verify_claim_map_file("ponder_r3/cm-overturn-pass.json") == {"checked": True, "ok": True, "issues": []}
+
+    write(pdir / "cm-overturn-inc.json", {
+        "schema_version": 1,
+        "run_id": "pf_r3",
+        "deliverable_path": "ponder_r3/final.md",
+        "deliverable_sha256": final_sha,
+        "claims": [{"claim_id": "U1", "current_trust": "unverified", "confirmed_verdict_ids": []}],
+        "verification": {
+            "latest_final_verdict": {"verdict_id": "v1", "verdict": "revise", "repair_kind": "editorial"},
+            "latest_confirmation": {
+                "verdict_id": "v2_inc", "confirmation_status": "needs_correction", "verdict": "inconclusive", "repair_kind": "none",
+            },
+            "open_challenges": [],
+            "needs_research_repair": False,
+        },
+    })
+    inc_issues, inc_ev = service._check_claim_map("ponder_r3/cm-overturn-inc.json")
+    assert inc_issues == [] and inc_ev[0]["verdict_id"] == "v2_inc"
+
+    # Stage-2 overturning to revise / research repair / missing fields still fails.
+    for name, conf in (
+        ("revise", {"verdict_id": "v2", "confirmation_status": "needs_correction", "verdict": "revise", "repair_kind": "editorial"}),
+        ("research", {"verdict_id": "v2", "confirmation_status": "needs_correction", "verdict": "inconclusive", "repair_kind": "research"}),
+        ("no_vid", {"confirmation_status": "needs_correction", "verdict": "pass", "repair_kind": "none"}),
+    ):
+        write(pdir / f"cm-overturn-bad-{name}.json", {
+            "schema_version": 1,
+            "run_id": "pf_r3",
+            "deliverable_path": "ponder_r3/final.md",
+            "deliverable_sha256": final_sha,
+            "claims": [],
+            "verification": {
+                "latest_final_verdict": {"verdict_id": "v1", "verdict": "pass", "repair_kind": "none"},
+                "latest_confirmation": conf,
+                "open_challenges": [],
+                "needs_research_repair": False,
+            },
+        })
+        assert service.verify_claim_map_file(f"ponder_r3/cm-overturn-bad-{name}.json") == {
+            "checked": True, "ok": False, "issues": ["invalid_claim_map"],
+        }, name
+
+    # Blocked non-partial 0-claim map with editorial_gaps MUST NOT bypass verification.
+    write(pdir / "cm-blocked-gaps.json", {
+        "schema_version": 1,
+        "run_id": "pf_r3",
+        "deliverable_path": "ponder_r3/final.md",
+        "deliverable_sha256": final_sha,
+        "claims": [],
+        "editorial_gaps": ["unresolved_research_repair_required"],
+        "verification": {
+            "latest_final_verdict": {"verdict_id": "v1", "verdict": "revise", "repair_kind": "research"},
+            "open_challenges": [{"id": "ch1"}],
+            "needs_research_repair": True,
+        },
+    })
+    assert service.verify_claim_map_file("ponder_r3/cm-blocked-gaps.json") == {
+        "checked": True, "ok": False, "issues": ["invalid_claim_map"],
+    }
+
+    # Explicit partial: True still passes.
+    write(pdir / "cm-explicit-partial.json", {
+        "schema_version": 1,
+        "run_id": "pf_r3",
+        "partial": True,
+        "deliverable_path": "ponder_r3/final.md",
+        "deliverable_sha256": final_sha,
+        "claims": [],
+        "editorial_gaps": ["budget_exhausted"],
+        "verification": {"latest_final_verdict": None, "needs_research_repair": True},
+    })
+    assert service.verify_claim_map_file("ponder_r3/cm-explicit-partial.json") == {
+        "checked": True, "ok": True, "issues": [],
+    }
+
+    # Bare sha256 without path/run_id and unrecognized receipt kinds fail closed.
+    ev_file = root / "ev.txt"
+    ev_file.write_text("ok\n", encoding="utf-8")
+    ev_sha = hashlib.sha256(ev_file.read_bytes()).hexdigest()
+    write(root / "cm-bad-receipts.json", {
+        "schema_version": 1,
+        "claims": [{"claim_id": "C1", "run_ids": [valid_run_id]}],
+        "embedded_receipts": [
+            {"sha256": "0" * 64},
+            {"kind": "bogus", "sha256": "a" * 64},
+            {"kind": "bogus", "run_id": valid_run_id},
+            {"kind": "verdict", "verdict_id": "v1", "sha256": "b" * 64},
+        ],
+    })
+    bad_rec = service.verify_claim_map_file("cm-bad-receipts.json")
+    assert bad_rec["ok"] is False
+    assert "embedded_receipts[0]:invalid_file_hash_receipt" in bad_rec["issues"]
+    assert "embedded_receipts[1]:invalid_receipt_kind" in bad_rec["issues"]
+    assert "embedded_receipts[2]:invalid_receipt_kind" in bad_rec["issues"]
+    assert "embedded_receipts[3]:invalid_file_hash_receipt" in bad_rec["issues"]
+
+    write(root / "cm-ok-receipts.json", {
+        "schema_version": 1,
+        "claims": [{"claim_id": "C1", "run_ids": [valid_run_id]}],
+        "embedded_receipts": [
+            {"kind": "managed_run", "run_id": valid_run_id},
+            {"kind": "verdict", "verdict_id": "pf_v_1"},
+            {"kind": "file_hash", "path": "ev.txt", "sha256": ev_sha},
+            {"path": "ev.txt", "sha256": ev_sha},
+        ],
+    })
+    assert service.verify_claim_map_file("cm-ok-receipts.json") == {"checked": True, "ok": True, "issues": []}
+
+
+def test_r3_migration_unlinks_toplevel_legacy_runs_and_resume_is_idempotent(tmp_path, monkeypatch):
+    old_root = tmp_path / "Kvasir-agent"
+    write(old_root / "research.yaml", {"schema_version": 2, "layout_mode": "root_bound"})
+    old_run = old_root / "runs" / "old_r1" / "run.json"
+    old_payload = {"run_id": "old_r1", "status": "completed", "metric": 0.42}
+    write(old_run, old_payload)
+    old_bytes = old_run.read_bytes()
+    sibling_note = old_root / "runs" / "old_r1" / "notes.txt"
+    sibling_note.write_text("keep sibling\n", encoding="utf-8")
+
+    state = ResearchState(str(tmp_path))
+    migration = Migration(state)
+    plan = migration.plan()
+    assert len(plan["runs"]) == 1 and plan["runs"][0]["source"] == "runs/old_r1/run.json"
+
+    # Simulate crash while unlinking superseded top-level run.json after complete.json is published.
+    orig_unlink = Path.unlink
+
+    def crash_on_old_run(path, *args, **kwargs):
+        if path == old_run:
+            raise OSError("interrupted cleanup")
+        return orig_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", crash_on_old_run)
+    with pytest.raises(OSError):
+        migration.apply(plan)
+    assert state.path("migrations/pending.json").exists()
+    assert old_run.exists()
+
+    # Resume completes cleanup idempotently and removes pending.json.
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    resumed = migration.apply(plan)
+    assert resumed["ok"] is True and resumed["status"] == "already_applied"
+    assert not state.path("migrations/pending.json").exists()
+    assert not old_run.exists()
+    assert sibling_note.is_file()
+    archived = state.path(plan["path_map"]["runs/old_r1/run.json"])
+    assert archived.read_bytes() == old_bytes
+    assert state.read_run(plan["runs"][0]["run_id"])["trust"] == "legacy_unverified"
+    assert migration.apply(plan)["status"] == "already_applied"
+
+    # Status has no corrupt_runs and subsequent v3 comparisons pass without old_r1:unreadable_attempt.
+    service = EvidenceService(str(tmp_path))
+    assert service.status()["corrupt_runs"] == []
+    (tmp_path / "evaluate.py").write_text("# eval\n", encoding="utf-8")
+    (tmp_path / "data.txt").write_text("fixed\n", encoding="utf-8")
+    write(tmp_path / "environment.json", {
+        "schema_version": 1, "env_id": "toy", "baseline": {"repo_path": "."},
+        "protected_files": [{"path": "evaluate.py"}],
+        "datasets": [{"path": "data.txt", "version": "v1"}],
+        "primary_metric": {"name": "score", "direction": "maximize", "parser": "flat_key", "path": "score"},
+    })
+    code = "import os,json,pathlib; p=pathlib.Path(os.environ['KVASIR_RUN_DIR']); (p/'metrics.json').write_text(json.dumps({'score':0.75}))"
+    spec = {
+        "schema_version": 1, "purpose": "baseline", "command": [sys.executable, "-c", code],
+        "cwd": ".", "environment_path": "environment.json", "method_id": "base", "seed": 1,
+        "resources": {"timeout_seconds": 10, "max_log_bytes": 4096},
+        "metrics_path": "metrics.json", "outputs": ["metrics.json"],
+    }
+    write(tmp_path / "run.json", spec)
+    proj = (tmp_path, state, spec)
+    proto = protocol_for(proj)
+    proto["pairs"] = [{"pair_id": "p-1", "task_id": "task", "seed": 1}]
+    write(tmp_path / "protocol.json", proto)
+    b = bound_run(proj, 1, "baseline", "mig-b")
+    bound_run(proj, 1, "experiment", "mig-c", b)
+    res, _ = check_comparison(proj)
+    assert res["status"] == "passed", res["issues"]
+    assert not any("old_r1" in i for i in res["issues"])
+
+
+def test_r3_null_control_rejected_as_experiment_baseline_and_in_claim_check(tmp_path):
+    proj = _make_project(tmp_path)
+    root, state, spec = proj
+    (root / "train.csv").write_text("x,y\n1,0\n2,1\n3,0\n4,1\n", encoding="utf-8")
+    service = EvidenceService(str(root))
+
+    null_base_spec = {
+        **spec,
+        "schema_version": 2,
+        "purpose": "baseline",
+        "null_control": {"enabled": True, "train_csv_path": "train.csv", "target_column": "y", "control_seed": 7},
+    }
+    write(root / "null_base.json", null_base_spec)
+    null_base_id = service.run("null_base.json", "r3-null-base")["run_id"]
+    null_base_rec = finish(state, null_base_id)
+    assert null_base_rec["status"] == "completed"
+
+    # Single-run check still passes for a valid null_control run.
+    write(root / "chk_run.json", {"schema_version": 1, "target": "run", "run_id": null_base_id})
+    assert service.check("chk_run.json")["status"] == "passed"
+
+    # Experiment binding baseline_run_id to a null_control baseline fails at preflight.
+    exp_spec = {**spec, "purpose": "experiment", "baseline_run_id": null_base_id, "method_id": "cand"}
+    write(root / "exp_bad.json", exp_spec)
+    with pytest.raises(EvidenceError) as exc:
+        service.run("exp_bad.json", "r3-exp-null-base")
+    assert exc.value.kind == "invalid_baseline"
+
+    # run_issues() also catches an experiment bound to a null_control baseline (via spec or null_control_result).
+    real_base_id = start(proj, key="r3-real-base")
+    finish(state, real_base_id)
+    write(root / "exp_ok.json", {**spec, "purpose": "experiment", "baseline_run_id": real_base_id, "method_id": "cand"})
+    exp_id = service.run("exp_ok.json", "r3-exp-ok")["run_id"]
+    exp_rec = finish(state, exp_id)
+    assert service.run_issues(exp_rec) == []
+
+    exp_pointing_null = {**exp_rec, "spec": {**exp_rec["spec"], "baseline_run_id": null_base_id}}
+    assert "baseline_evidence_invalid" in service.run_issues(exp_pointing_null)
+
+    # check(target="claim") rejects null_control runs in run_ids.
+    write(root / "chk_claim_null.json", {
+        "schema_version": 1, "target": "claim", "claim": "null claim", "run_ids": [null_base_id], "minimum_seeds": 1,
+    })
+    chk_claim = service.check("chk_claim_null.json")
+    assert chk_claim["status"] == "failed"
+    assert f"{null_base_id}:null_control_not_allowed_in_claim" in chk_claim["issues"]
+
+
+def test_r3_streaming_receipt_hash_and_bool_exit_code_rejected(tmp_path, monkeypatch):
+    proj = _make_project(tmp_path)
+    root, state, _ = proj
+    service = EvidenceService(str(root))
+    run_id = start(proj, key="r3-stream")
+    rec = finish(state, run_id)
+    assert rec["status"] == "completed"
+
+    # _verify_run_receipt must hash logs/artifacts via streaming _sha256_file without calling Path.read_bytes.
+    read_bytes_targets: list[Path] = []
+    orig_read_bytes = Path.read_bytes
+
+    def spy_read_bytes(self):
+        read_bytes_targets.append(self)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
+    assert service._verify_run_receipt(rec) == []
+    assert read_bytes_targets == []
+    monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+
+    # Boolean or non-int exit_code in execution_receipt is rejected.
+    for bad_code in (False, True, 0.0):
+        tampered = {**rec, "execution_receipt": {**rec["execution_receipt"], "exit_code": bad_code}}
+        assert "missing_or_invalid_execution_receipt" in service._verify_run_receipt(tampered), bad_code
+

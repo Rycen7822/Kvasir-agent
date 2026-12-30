@@ -1,7 +1,6 @@
 """Five research operations over explicit project state and immutable requests."""
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import shutil
@@ -12,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .apparatus import _sha256_file, compute_apparatus_digest
-from .clean_overlay import EXCLUDED_NAMES, verify_regular_keep_files
+from .clean_overlay import EXCLUDED_NAMES, validate_relative_keep_path, verify_regular_keep_files
 from .evidence_contracts import EvidenceError, read_json, validate_document
 from .leakage import audit_leakage_runs
 from .metric import extract_metric_value, validate_metric_result
@@ -22,6 +21,16 @@ from .observations import observations, timestamp
 
 TERMINAL = {"completed", "failed", "cancelled", "timed_out", "interrupted", "imported"}
 _SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
+_KNOWN_RECEIPT_KINDS = {None, "managed_run", "verdict", "file_hash"}
+
+
+def _is_null_control_run(record: dict) -> bool:
+    spec = record.get("spec")
+    null_ctrl = spec.get("null_control") if isinstance(spec, dict) else None
+    return bool(
+        (isinstance(null_ctrl, dict) and null_ctrl.get("enabled"))
+        or isinstance(record.get("null_control_result"), dict)
+    )
 
 
 class EvidenceService:
@@ -133,6 +142,33 @@ class EvidenceService:
                 "runs_path": str(self.state.path("runs")), "invalid_event_lines": bad[:5],
                 "omitted_invalid_lines": max(0, len(bad) - 5)}
 
+    def validate_overlay_keep_disjoint(self, env, keep_files, *, repo=None):
+        repo_root = repo if repo is not None else within(self.state.project, env["baseline"]["repo_path"])
+        protected_paths: set[Path] = set()
+        for item in [*(env.get("protected_files") or []), *(env.get("datasets") or [])]:
+            raw = item["path"]
+            protected_paths.add(within(self.state.project, raw))
+            lexical = Path(os.path.normpath(str(self.state.project / Path(raw))))
+            if lexical.is_relative_to(self.state.project):
+                protected_paths.add(lexical)
+        for raw_keep in keep_files:
+            try:
+                rel_keep = validate_relative_keep_path(raw_keep)
+            except ValueError as exc:
+                raise EvidenceError("invalid_overlay_keep", str(exc)) from exc
+            keep_lexical = repo_root / rel_keep
+            try:
+                keep_resolved = keep_lexical.resolve()
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise EvidenceError("invalid_overlay_keep", f"Keep path could not be resolved: {raw_keep}") from exc
+            for keep_cand in (keep_lexical, keep_resolved):
+                for prot in protected_paths:
+                    if keep_cand.is_relative_to(prot) or prot.is_relative_to(keep_cand):
+                        raise EvidenceError(
+                            "invalid_overlay_keep",
+                            f"clean_overlay.keep_files cannot overlap protected_files or datasets: {raw_keep}",
+                        )
+
     def run(self, spec_path, idempotency_key):
         self.ready()
         spec = self.document(spec_path, "run")
@@ -182,6 +218,7 @@ class EvidenceService:
                     verify_regular_keep_files(repo, overlay["keep_files"])
                 except ValueError as exc:
                     raise EvidenceError("invalid_overlay_keep", str(exc)) from exc
+                self.validate_overlay_keep_disjoint(env, overlay["keep_files"], repo=repo)
                 base_ref = overlay.get("base_ref")
                 if base_ref is not None and (base_ref.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._/~^-]{1,128}", base_ref)):
                     raise EvidenceError("invalid_overlay_base_ref", "Invalid clean_overlay.base_ref.")
@@ -199,6 +236,7 @@ class EvidenceService:
             if spec["purpose"] == "experiment":
                 baseline = state.read_run(spec["baseline_run_id"])
                 if (baseline.get("spec", {}).get("purpose") != "baseline"
+                        or _is_null_control_run(baseline)
                         or self.run_issues(baseline)
                         or environment_settings(baseline["environment"]) != environment_settings(env)):
                     raise EvidenceError("invalid_baseline", "A completed baseline with matching declared settings is required.")
@@ -289,11 +327,24 @@ class EvidenceService:
             self.validate_run_inputs(record)
         except EvidenceError as exc:
             issues.append(exc.kind)
+        overlay = spec.get("clean_overlay")
+        if isinstance(overlay, dict) and overlay.get("enabled"):
+            keep_files = list(overlay.get("keep_files") or [])
+            overlay_res = record.get("clean_overlay_result")
+            if isinstance(overlay_res, dict) and isinstance(overlay_res.get("keep_files"), list):
+                for kf in overlay_res["keep_files"]:
+                    if kf not in keep_files:
+                        keep_files.append(kf)
+            try:
+                self.validate_overlay_keep_disjoint(env, keep_files)
+            except EvidenceError as exc:
+                issues.append(exc.kind)
         if spec.get("purpose") == "experiment":
             try:
                 baseline = self.state.read_run(spec.get("baseline_run_id"))
                 baseline_spec = baseline.get("spec")
                 if (not isinstance(baseline_spec, dict) or baseline_spec.get("purpose") != "baseline"
+                        or _is_null_control_run(baseline)
                         or self.run_issues(baseline)
                         or environment_settings(baseline["environment"]) != environment_settings(env)):
                     issues.append("baseline_evidence_invalid")
@@ -384,7 +435,14 @@ class EvidenceService:
         issues = list(self.run_issues(record))
         run_dir = self.state.path(f"runs/{record['run_id']}")
         receipt = record.get("execution_receipt")
-        if not isinstance(receipt, dict) or receipt.get("exit_code") != 0 or receipt.get("timed_out"):
+        exit_code = receipt.get("exit_code") if isinstance(receipt, dict) else None
+        if (
+            not isinstance(receipt, dict)
+            or isinstance(exit_code, bool)
+            or not isinstance(exit_code, int)
+            or exit_code != 0
+            or receipt.get("timed_out")
+        ):
             issues.append("missing_or_invalid_execution_receipt")
         else:
             for log_name, key in (("stdout.log", "stdout_sha256"), ("stderr.log", "stderr_sha256")):
@@ -392,8 +450,12 @@ class EvidenceService:
                 log_path = run_dir / log_name
                 if expected is None or not log_path.is_file():
                     issues.append("receipt_log_missing:" + log_name)
-                elif hashlib.sha256(log_path.read_bytes()).hexdigest() != expected:
-                    issues.append("receipt_log_hash_mismatch:" + log_name)
+                else:
+                    try:
+                        if _sha256_file(log_path)[0] != expected:
+                            issues.append("receipt_log_hash_mismatch:" + log_name)
+                    except OSError:
+                        issues.append("receipt_log_missing:" + log_name)
         for artifact in record.get("artifacts", []):
             expected = artifact.get("sha256")
             if not isinstance(expected, str) or len(expected) != 64:
@@ -401,7 +463,7 @@ class EvidenceService:
                 continue
             try:
                 p = within(run_dir, artifact["path"], exists=True)
-                if hashlib.sha256(p.read_bytes()).hexdigest() != expected:
+                if _sha256_file(p)[0] != expected:
                     issues.append("artifact_hash_mismatch:" + artifact["path"])
             except (EvidenceError, OSError):
                 issues.append("artifact_unavailable")
@@ -442,38 +504,39 @@ class EvidenceService:
             if isinstance(open_challenges, list)
             else (open_challenges is not None)
         )
-        latest_verdict_id = (
-            latest_verdict["verdict_id"].strip()
-            if latest_verdict
-            and isinstance(latest_verdict.get("verdict_id"), str)
-            and latest_verdict["verdict_id"].strip()
-            else None
-        )
-        latest_verdict_val = (
-            latest_verdict.get("verdict").strip().lower()
-            if latest_verdict and isinstance(latest_verdict.get("verdict"), str)
-            else None
-        )
         confirmation_needs_correction = bool(
             latest_confirmation
             and latest_confirmation.get("confirmation_status") == "needs_correction"
         )
+        effective = latest_confirmation if confirmation_needs_correction else latest_verdict
+        effective_verdict_id = (
+            effective["verdict_id"].strip()
+            if effective
+            and isinstance(effective.get("verdict_id"), str)
+            and effective["verdict_id"].strip()
+            else None
+        )
+        effective_verdict_val = (
+            effective.get("verdict").strip().lower()
+            if effective and isinstance(effective.get("verdict"), str)
+            else None
+        )
         has_clean_verdict = bool(
             verification is not None
             and latest_verdict is not None
-            and latest_verdict_id
-            and latest_verdict.get("repair_kind") in {None, "none"}
+            and effective is not None
+            and effective_verdict_id
+            and effective.get("repair_kind") in {None, "none"}
             and not verification.get("needs_research_repair")
-            and not confirmation_needs_correction
             and not has_open_challenges
         )
         honest_inconclusive_verdict_id = (
-            latest_verdict_id
-            if has_clean_verdict and latest_verdict_val == "inconclusive"
+            effective_verdict_id
+            if has_clean_verdict and effective_verdict_val == "inconclusive"
             else None
         )
         has_verified_final_verdict = bool(
-            has_clean_verdict and latest_verdict_val in {"pass", "inconclusive"}
+            has_clean_verdict and effective_verdict_val in {"pass", "inconclusive"}
         )
         final_md_text = None
         for candidate_path in (doc.get("deliverable_path"), doc.get("report_path")):
@@ -503,8 +566,7 @@ class EvidenceService:
             or (
                 verification is not None
                 and (
-                    bool(doc.get("editorial_gaps"))
-                    or honest_inconclusive_verdict_id is not None
+                    honest_inconclusive_verdict_id is not None
                     or (final_md_text is not None and "## Partial result" in final_md_text)
                 )
             )
@@ -668,6 +730,9 @@ class EvidenceService:
                     issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
                     continue
                 kind = item.get("kind")
+                if kind not in _KNOWN_RECEIPT_KINDS:
+                    issues.append(f"{key}[{idx}]:invalid_receipt_kind")
+                    continue
                 raw_rid = item.get("run_id")
                 rid = raw_rid.strip() if isinstance(raw_rid, str) and raw_rid.strip() else None
                 raw_vid = item.get("verdict_id")
@@ -676,7 +741,8 @@ class EvidenceService:
                 has_valid_sha = isinstance(raw_sha, str) and bool(_SHA256_RE.fullmatch(raw_sha))
                 raw_path = item.get("path")
                 has_path = "path" in item and raw_path is not None
-                if kind == "file_hash" or (has_path and raw_sha is not None):
+                is_file_hash = kind == "file_hash" or (raw_sha is not None and (has_path or rid is None))
+                if is_file_hash:
                     if not isinstance(raw_path, str) or not raw_path.strip() or not has_valid_sha:
                         issues.append(f"{key}[{idx}]:invalid_file_hash_receipt")
                     else:
@@ -692,15 +758,15 @@ class EvidenceService:
                     issues.append(f"{key}[{idx}]:invalid_receipt_sha256")
                 if rid is not None:
                     issues.extend(f"{key}[{idx}]:{rid}:{x}" for x in check_run(rid))
+                elif raw_rid is not None:
+                    issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
                 elif kind == "managed_run":
                     issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
                 elif kind == "verdict":
                     if not has_valid_vid:
                         issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
-                elif kind != "file_hash":
-                    if raw_vid is not None and not has_valid_vid:
-                        issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
-                    elif not has_valid_vid and not has_valid_sha:
+                elif not is_file_hash:
+                    if not has_valid_vid:
                         issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
         return sorted(set(issues)), evidence
 
@@ -761,6 +827,8 @@ class EvidenceService:
                     record = self.state.read_run(run_id)
                     records.append(record)
                     failures = self.run_issues(record)
+                    if spec["target"] == "claim" and _is_null_control_run(record):
+                        failures = sorted(set(failures + ["null_control_not_allowed_in_claim"]))
                     if not failures:
                         valid_records.append(record)
                     issues.extend(f"{run_id}:{issue}" for issue in failures)

@@ -89,11 +89,13 @@ def call_delphi(args: dict) -> dict:
     except ValueError as exc:
         return {"ok": False, "error_type": "invalid_arguments", "error": str(exc)}
     root = Path(__file__).resolve().parents[2]
+    extra_py = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and Path(p) != Path(".")]
     env = {**os.environ, "DELPHI_HOME": str(project / ".kvasir" / "delphi"),
-           "PYTHONPATH": str(root) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+           "PYTHONPATH": os.pathsep.join([str(root), *extra_py]),
            "PYTHONDONTWRITEBYTECODE": "1"}
+    cmd = [sys.executable, *(["-P"] if sys.version_info >= (3, 11) else []), str(root / "delphi" / "api.py")]
     try:
-        proc = subprocess.run([sys.executable, "-m", "delphi.api"],
+        proc = subprocess.run(cmd,
                               input=json.dumps({**args, "project": str(project)}),
                               cwd=project, env=env, capture_output=True, text=True, timeout=60)
         if proc.returncode:

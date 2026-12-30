@@ -10,7 +10,7 @@ import signal
 import subprocess
 import time
 
-from .apparatus import compute_apparatus_digest
+from .apparatus import _sha256_file, compute_apparatus_digest
 from .clean_overlay import (
     chmod_tree_readonly,
     force_rmtree,
@@ -161,6 +161,7 @@ def execute(project, run_id):
                         raise EvidenceError("invalid_overlay_cwd", "Run cwd must reside inside baseline.repo_path.")
                     rel_cwd = exec_cwd.relative_to(repo)
                     keep_files = list(clean_overlay["keep_files"])
+                    service.validate_overlay_keep_disjoint(env, keep_files, repo=repo)
                     overlay_work = run_dir / "overlay_work"
                     overlay_tmp = run_dir / "overlay_tmp"
                     overlay_tmp.mkdir(parents=True, exist_ok=True)
@@ -310,11 +311,11 @@ def execute(project, run_id):
                     path = within(run_dir, output, exists=True)
                     if not path.is_file():
                         raise EvidenceError("artifact_unavailable", "Declared output is not a file.")
-                    raw_bytes = path.read_bytes()
+                    digest, size_bytes = _sha256_file(path)
                     record["artifacts"].append({
                         "path": output,
-                        "size_bytes": len(raw_bytes),
-                        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                        "size_bytes": size_bytes,
+                        "sha256": digest,
                     })
                 stdout_path = state.path(f"runs/{run_id}/stdout.log")
                 stderr_path = state.path(f"runs/{run_id}/stderr.log")
@@ -322,8 +323,8 @@ def execute(project, run_id):
                     "command": list(spec["command"]),
                     "exit_code": process.returncode if process else None,
                     "timed_out": forced == "timed_out",
-                    "stdout_sha256": hashlib.sha256(stdout_path.read_bytes()).hexdigest() if stdout_path.is_file() else None,
-                    "stderr_sha256": hashlib.sha256(stderr_path.read_bytes()).hexdigest() if stderr_path.is_file() else None,
+                    "stdout_sha256": _sha256_file(stdout_path)[0] if stdout_path.is_file() else None,
+                    "stderr_sha256": _sha256_file(stderr_path)[0] if stderr_path.is_file() else None,
                     "logs_truncated": bool(record.get("logs_truncated", False)),
                 }
                 metric = extract_metric_value(read_json(within(run_dir, spec["metrics_path"], exists=True)), env["primary_metric"])
