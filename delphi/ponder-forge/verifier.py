@@ -1,5 +1,6 @@
 """Prepare Frontier's whole-answer verification, local arbitration, and Stage-2 report checking."""
 from __future__ import annotations
+import json
 try:
     from .claims import _report_verifier_mode, partition_report_origins, sha256_text
     from .planner import require_active_run
@@ -84,6 +85,11 @@ def verify_run(store, run_id: str, args: dict, *, allocation_ids: list[str] | No
             raise ValueError("first_report_id must reference a final Stage-1 verifier report")
         name = "report_checker"
         draft_sha = sha256_text(draft)
+        first_raw = json.loads(first_task.get("raw_json") or "{}") if first_task else {}
+        first_frozen = first_raw.get("frozen_inputs")
+        first_draft_sha = first_frozen.get("draft_sha256") if isinstance(first_frozen, dict) else None
+        if first_draft_sha and first_draft_sha != draft_sha:
+            raise ValueError("check_report draft does not match Stage-1 verifier's frozen draft")
         first_body = report_content(first_report)
         first_sha = sha256_text(first_body)
         frozen_inputs = {
@@ -109,4 +115,5 @@ def verify_run(store, run_id: str, args: dict, *, allocation_ids: list[str] | No
                     "frozen_inputs": frozen_inputs, "verifier_mode": mode}]},
         allocation_ids=allocation_ids,
         expand_attachments=False,
+        _allow_verifier_fields=True,
     )

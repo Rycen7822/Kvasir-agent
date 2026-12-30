@@ -12,6 +12,7 @@ from collections.abc import Callable
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -826,15 +827,32 @@ def _filter_embedded_receipts(
             exit_code = item.get("exit_code")
             raw_rid = item.get("run_id")
             rid = raw_rid.strip() if isinstance(raw_rid, str) else ""
+            raw_ev = item.get("evidence_status")
+            ev_clean = raw_ev.strip() if isinstance(raw_ev, str) else ""
+            raw_stdout = item.get("stdout_sha256")
+            raw_artifact = item.get("artifact_sha256")
+            metric = item.get("metric")
+            stdout_ok = raw_stdout is None or (isinstance(raw_stdout, str) and bool(_HEX_64_RE.fullmatch(raw_stdout)))
+            artifact_ok = raw_artifact is None or (isinstance(raw_artifact, str) and bool(_HEX_64_RE.fullmatch(raw_artifact)))
+            metric_ok = metric is None or (
+                not isinstance(metric, bool) and isinstance(metric, (int, float)) and math.isfinite(metric)
+            )
+            stdout_sha = raw_stdout.lower() if isinstance(raw_stdout, str) and stdout_ok else None
+            artifact_sha = raw_artifact.lower() if isinstance(raw_artifact, str) and artifact_ok else None
             if (
                 rid
-                and isinstance(item.get("evidence_status"), str)
-                and item["evidence_status"].strip()
+                and ev_clean in {"recorded", "verified"}
                 and item.get("status") == "completed"
+                and isinstance(exit_code, int)
                 and not isinstance(exit_code, bool)
                 and exit_code == 0
-                and (item.get("stdout_sha256") or item.get("artifact_sha256") or item.get("metric") is not None)
+                and stdout_ok
+                and artifact_ok
+                and metric_ok
+                and (stdout_sha is not None or artifact_sha is not None or metric is not None)
             ):
+                canonical_ev = ev_clean
+                canonical_metric = metric
                 if project_resolved is not None and (project_resolved / "Kvasir-agent" / "research.yaml").is_file():
                     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", rid):
                         warn(f"Dropped invalid managed_run embedded_receipt[{idx}]: invalid run_id")
@@ -850,21 +868,73 @@ def _filter_embedded_receipts(
                             if isinstance(rec_exec, dict)
                             else (run_rec.get("exit_code") if isinstance(run_rec, dict) else None)
                         )
+                        rec_ev = run_rec.get("evidence_status") if isinstance(run_rec, dict) else None
                         if (
                             not isinstance(run_rec, dict)
                             or run_rec.get("run_id") != rid
                             or run_rec.get("status") != "completed"
-                            or run_rec.get("evidence_status") not in {"recorded", "verified"}
+                            or rec_ev not in {"recorded", "verified"}
+                            or ev_clean != rec_ev
                             or isinstance(rec_exit, bool)
+                            or not isinstance(rec_exit, int)
                             or rec_exit != 0
                             or (isinstance(rec_exec, dict) and rec_exec.get("timed_out"))
                         ):
                             raise ValueError("unbacked managed_run")
-                        entry = dict(item)
+                        rec_stdout = rec_exec.get("stdout_sha256") if isinstance(rec_exec, dict) else None
+                        if stdout_sha is not None and (not isinstance(rec_stdout, str) or rec_stdout.lower() != stdout_sha):
+                            raise ValueError("stdout_sha256 mismatch")
+                        if artifact_sha is not None:
+                            rec_artifacts = run_rec.get("artifacts")
+                            rec_art_shas = {
+                                art["sha256"].lower()
+                                for art in (rec_artifacts if isinstance(rec_artifacts, list) else [])
+                                if isinstance(art, dict)
+                                and isinstance(art.get("sha256"), str)
+                                and _HEX_64_RE.fullmatch(art["sha256"])
+                            }
+                            if artifact_sha not in rec_art_shas:
+                                raise ValueError("artifact_sha256 mismatch")
+                        if metric is not None:
+                            rec_metric = run_rec.get("metric")
+                            if (
+                                isinstance(rec_metric, bool)
+                                or not isinstance(rec_metric, (int, float))
+                                or not math.isfinite(rec_metric)
+                                or metric != rec_metric
+                            ):
+                                raise ValueError("metric mismatch")
+                            canonical_metric = rec_metric
+                        canonical_ev = rec_ev
+                        entry = {
+                            "kind": "managed_run",
+                            "run_id": rid,
+                            "status": "completed",
+                            "evidence_status": canonical_ev,
+                            "exit_code": 0,
+                        }
+                        if stdout_sha is not None:
+                            entry["stdout_sha256"] = stdout_sha
+                        if artifact_sha is not None:
+                            entry["artifact_sha256"] = artifact_sha
+                        if canonical_metric is not None:
+                            entry["metric"] = canonical_metric
                     except (OSError, ValueError):
                         warn(f"Dropped unbacked managed_run embedded_receipt[{idx}]: {rid}")
                 else:
-                    entry = dict(item)
+                    entry = {
+                        "kind": "managed_run",
+                        "run_id": rid,
+                        "status": "completed",
+                        "evidence_status": canonical_ev,
+                        "exit_code": 0,
+                    }
+                    if stdout_sha is not None:
+                        entry["stdout_sha256"] = stdout_sha
+                    if artifact_sha is not None:
+                        entry["artifact_sha256"] = artifact_sha
+                    if canonical_metric is not None:
+                        entry["metric"] = canonical_metric
             else:
                 warn(f"Dropped invalid managed_run embedded_receipt[{idx}]: incomplete execution receipt")
         elif kind == "file_hash":

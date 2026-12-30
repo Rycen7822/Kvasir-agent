@@ -72,6 +72,7 @@ def prepare_delegations(
     *,
     allocation_ids: list[str] | None = None,
     expand_attachments: bool = True,
+    _allow_verifier_fields: bool = False,
 ) -> dict:
     with store.connect(immediate=payload is not None) as conn:
         run = require_active_run(store, run_id, conn=conn)
@@ -91,6 +92,8 @@ def prepare_delegations(
             for item in items:
                 if not isinstance(item, dict):
                     raise ValueError("each assignment must be an object")
+                if not _allow_verifier_fields and ("verifier_mode" in item or "frozen_inputs" in item):
+                    raise ValueError("verifier_mode and frozen_inputs are internal to verify_run")
                 name, prompt, role = item.get("agent"), item.get("prompt"), item.get("system_prompt", "")
                 if not isinstance(name, str) or not name.strip():
                     raise ValueError("assignment requires an agent name")
@@ -103,10 +106,6 @@ def prepare_delegations(
                 ids = item.get("task_ids", [])
                 if not isinstance(ids, list) or any(not isinstance(x, str) or x not in board for x in ids):
                     raise ValueError("assignment task_ids must belong to this run's board")
-                if expand_attachments:
-                    prompt, frozen_attachments = _attach_reports(store, run_id, prompt, conn=conn)
-                else:
-                    frozen_attachments = []
                 frozen_inputs = item.get("frozen_inputs")
                 if frozen_inputs is not None and not isinstance(frozen_inputs, dict):
                     raise ValueError("frozen_inputs must be a JSON object")
@@ -114,6 +113,10 @@ def prepare_delegations(
                 if verifier_mode is not None and verifier_mode not in {"final", "local", "check_report"}:
                     raise ValueError("verifier_mode must be final, local, or check_report")
                 is_verifier = verifier_mode is not None or _is_verifier_role(name)
+                if expand_attachments and not is_verifier:
+                    prompt, frozen_attachments = _attach_reports(store, run_id, prompt, conn=conn)
+                else:
+                    frozen_attachments = []
                 task_held = held_manifest if (held_manifest and not is_verifier) else []
                 if task_held:
                     prompt += _format_held_sources_manifest(task_held)

@@ -1499,21 +1499,63 @@ def test_r3_workflow_base_helpers_cli_runtime_errors_safepath_and_quarantine(tmp
     assert "supersedes" not in by_id["C_batch_bad"]
     assert by_id["C_good_ana"]["supersedes"] == ["C_ana"]
 
-    # 4. _filter_embedded_receipts drops unbacked managed_run in Kvasir-initialized projects, keeps valid & uninitialized.
+    # 4. _filter_embedded_receipts validates managed_run schema & cross-checks Kvasir run.json fields canonically.
     kproj = tmp_path / "kvasir_filter_proj"
     (kproj / "Kvasir-agent" / "runs" / "r_valid_1").mkdir(parents=True)
     (kproj / "Kvasir-agent" / "research.yaml").write_text("schema_version: 3\n", encoding="utf-8")
+    real_stdout_sha = "a" * 64
+    real_art_sha = "b" * 64
     (kproj / "Kvasir-agent" / "runs" / "r_valid_1" / "run.json").write_text(
-        json.dumps({"run_id": "r_valid_1", "status": "completed", "evidence_status": "recorded", "execution_receipt": {"exit_code": 0, "timed_out": False}}),
+        json.dumps({
+            "run_id": "r_valid_1",
+            "status": "completed",
+            "evidence_status": "recorded",
+            "metric": 0.5,
+            "execution_receipt": {"exit_code": 0, "timed_out": False, "stdout_sha256": real_stdout_sha},
+            "artifacts": [{"path": "metrics.json", "sha256": real_art_sha}],
+        }),
         encoding="utf-8",
     )
     raw_receipts = [
         {"kind": "managed_run", "run_id": "r_hallucinated_999", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": 0.99},
-        {"kind": "managed_run", "run_id": "r_valid_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": 0.5},
+        {"kind": "managed_run", "run_id": "r_valid_1", "status": "completed", "evidence_status": "verified", "exit_code": 0, "metric": 0.5},
+        {"kind": "managed_run", "run_id": "r_valid_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": 999.9},
+        {"kind": "managed_run", "run_id": "r_valid_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "stdout_sha256": "FORGED_NOT_HEX"},
+        {"kind": "managed_run", "run_id": "r_valid_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "stdout_sha256": "c" * 64},
+        {"kind": "managed_run", "run_id": "r_valid_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "artifact_sha256": "d" * 64},
+        {"kind": "managed_run", "run_id": "r_valid_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": True},
+        {"kind": "managed_run", "run_id": "r_valid_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": float("nan")},
+        {"kind": "managed_run", "run_id": "r_valid_1", "status": "completed", "evidence_status": "approved", "exit_code": 0, "metric": 0.5},
+        {
+            "kind": "managed_run", "run_id": "r_valid_1", "status": "completed",
+            "evidence_status": "recorded", "exit_code": 0, "metric": 0.5,
+            "stdout_sha256": real_stdout_sha.upper(), "artifact_sha256": real_art_sha.upper(),
+            "forged_extra": "strip_me",
+        },
     ]
     kept_kvasir = mod._filter_embedded_receipts(raw_receipts, valid_verdict_ids=set(), project=kproj)
-    assert [r["run_id"] for r in kept_kvasir] == ["r_valid_1"]
+    assert kept_kvasir == [{
+        "kind": "managed_run",
+        "run_id": "r_valid_1",
+        "status": "completed",
+        "evidence_status": "recorded",
+        "exit_code": 0,
+        "stdout_sha256": real_stdout_sha,
+        "artifact_sha256": real_art_sha,
+        "metric": 0.5,
+    }]
     uninit = tmp_path / "uninit_filter_proj"
     uninit.mkdir()
-    kept_uninit = mod._filter_embedded_receipts(raw_receipts, valid_verdict_ids=set(), project=uninit)
-    assert [r["run_id"] for r in kept_uninit] == ["r_hallucinated_999", "r_valid_1"]
+    uninit_receipts = [
+        {"kind": "managed_run", "run_id": "r_bad_ev", "status": "completed", "evidence_status": "bogus", "exit_code": 0, "metric": 0.5},
+        {"kind": "managed_run", "run_id": "r_bad_hex", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "stdout_sha256": "not-hex"},
+        {"kind": "managed_run", "run_id": "r_bad_bool", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": False},
+        {"kind": "managed_run", "run_id": "r_bad_inf", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": float("inf")},
+        {"kind": "managed_run", "run_id": "r_ok_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": 0.99, "extra": "drop"},
+        {"kind": "managed_run", "run_id": "r_ok_2", "status": "completed", "evidence_status": "verified", "exit_code": 0, "stdout_sha256": real_stdout_sha.upper()},
+    ]
+    kept_uninit = mod._filter_embedded_receipts(uninit_receipts, valid_verdict_ids=set(), project=uninit)
+    assert kept_uninit == [
+        {"kind": "managed_run", "run_id": "r_ok_1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": 0.99},
+        {"kind": "managed_run", "run_id": "r_ok_2", "status": "completed", "evidence_status": "verified", "exit_code": 0, "stdout_sha256": real_stdout_sha},
+    ]

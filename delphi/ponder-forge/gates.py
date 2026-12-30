@@ -54,8 +54,11 @@ def evaluate_gate(store, run_id: str, *, draft: str | None = None, trust: dict |
             blockers.append("inconclusive_needs_research")
         elif conf_overturn and effective_verdict not in {"pass", "inconclusive"}:
             blockers.append("check_report_needs_correction")
-        if draft is not None and latest_final.get("draft_sha256"):
-            if sha256_text(draft) != latest_final["draft_sha256"]:
+        if draft is not None:
+            draft_sha = sha256_text(draft)
+            final_sha = latest_final.get("draft_sha256")
+            conf_sha = latest_conf.get("draft_sha256") if conf_overturn else None
+            if (final_sha and draft_sha != final_sha) or (conf_sha and draft_sha != conf_sha):
                 blockers.append("draft_changed_after_verification")
 
     return {

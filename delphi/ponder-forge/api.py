@@ -50,6 +50,10 @@ def validate(args: dict, payload: dict) -> None:
         check_fields(payload, {"tasks"}, {"tasks"})
         if not isinstance(payload["tasks"], list) or not 1 <= len(payload["tasks"]) <= 20:
             raise ValueError("prepare requires 1 to 20 assignments")
+        for item in payload["tasks"]:
+            if not isinstance(item, dict):
+                raise ValueError("each assignment must be an object")
+            check_fields(item, {"agent", "system_prompt", "prompt", "task_ids"}, {"agent", "prompt"})
     elif action == "verify":
         check_fields(payload, {"mode", "draft_path", "conflict", "report_ids", "task_ids", "first_report_id"})
         mode = payload.get("mode", "final")

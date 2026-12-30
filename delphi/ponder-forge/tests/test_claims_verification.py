@@ -1415,3 +1415,376 @@ def test_r3_verifier_firewall_retired_superseder_double_check_managed_run_and_js
     err_res = pf_api._verify_claim_map(str(kproj), str(draft_file))
     assert err_res["checked"] is False and err_res["ok"] is False
     assert err_res["issues"] == ["simulated verify io failure"]
+
+
+def test_r4_check_report_binding_prepare_firewall_managed_run_crosscheck_and_chained_retire(
+    state, run, tmp_path, monkeypatch
+):
+    import time
+
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from delphi.api import dispatch_call
+    from kvasir_agent.services.evidence import EvidenceService
+    from kvasir_agent.services.research_state import ResearchState
+
+    # 1. check-report-draft-swap-bypass: verify_run, record_verdict, and evaluate_gate binding.
+    rid = run["run_id"]
+    _resolve_board(state, rid)
+    draft_a = "# Answer A\nOriginal broken claim.\n"
+    draft_b = "# Answer B\nSwapped different draft.\n"
+    fv1 = verify_run(state, rid, {"mode": "final", "draft": draft_a})["assignments"][0]
+    fv1_rep = ingest_report(state, {"run_id": rid, "task_id": fv1["task_id"], "content": "Revise: research needed."})
+    v1 = record_verdict(state, rid, {
+        "verifier_mode": "final", "verifier_task_id": fv1["task_id"],
+        "verdict": "revise", "repair_kind": "research", "rationale": "Draft A has gap.",
+        "findings": [{"scope": "draft", "severity": "gap", "reason": "Missing derivation"}],
+    })
+
+    with pytest.raises(ValueError, match="does not match Stage-1 verifier's frozen draft"):
+        verify_run(state, rid, {"mode": "check_report", "draft": draft_b, "first_report_id": fv1_rep["report_id"]})
+
+    with pytest.raises(ValueError, match="does not match Stage-1 verdict's draft_sha256"):
+        record_verdict(state, rid, {
+            "verifier_mode": "check_report",
+            "confirmation_of": v1["verdict_id"],
+            "confirmation_status": "needs_correction",
+            "verdict": "pass",
+            "repair_kind": "none",
+            "draft_sha256": sha256_text(draft_b),
+            "rationale": "Attempted draft swap on check_report.",
+        })
+
+    fv2 = verify_run(state, rid, {"mode": "final", "draft": draft_a})["assignments"][0]
+    fv2_rep = ingest_report(state, {"run_id": rid, "task_id": fv2["task_id"], "content": "Second final review."})
+    chk_for_fv2 = verify_run(state, rid, {"mode": "check_report", "draft": draft_a, "first_report_id": fv2_rep["report_id"]})["assignments"][0]
+    with pytest.raises(ValueError, match="different Stage-1 verifier task"):
+        record_verdict(state, rid, {
+            "verifier_mode": "check_report",
+            "verifier_task_id": chk_for_fv2["task_id"],
+            "confirmation_of": v1["verdict_id"],
+            "confirmation_status": "needs_correction",
+            "verdict": "pass",
+            "repair_kind": "none",
+            "rationale": "Wrong Stage-1 task binding.",
+        })
+
+    run_gate = state.create_run("Gate overturn draft check", "general_research")
+    rid_g = run_gate["run_id"]
+    _resolve_board(state, rid_g)
+    v_nodraft = record_verdict(state, rid_g, {
+        "verifier_mode": "final", "verdict": "revise", "repair_kind": "presentation",
+        "rationale": "Legacy verdict without draft hash.",
+        "findings": [{"scope": "draft", "severity": "error", "reason": "Typo"}],
+    })
+    record_verdict(state, rid_g, {
+        "verifier_mode": "check_report", "confirmation_of": v_nodraft["verdict_id"],
+        "confirmation_status": "needs_correction", "verdict": "pass", "repair_kind": "none",
+        "draft_sha256": sha256_text(draft_b), "rationale": "Overturned for draft B.",
+    })
+    gate_a = evaluate_gate(state, rid_g, draft=draft_a)
+    assert gate_a["pass"] is False and "draft_changed_after_verification" in gate_a["blockers"]
+    assert evaluate_gate(state, rid_g, draft=draft_b)["pass"] is True
+
+    # 2. prepare-forges-verifier-and-bypasses-firewall: schema check, internal gate, and verifier followup firewall.
+    w_secret = prepare_delegations(state, rid, {"tasks": [{"agent": "scout_r4", "prompt": "Collect raw info"}]})["assignments"][0]
+    ingest_report(state, {"run_id": rid, "task_id": w_secret["task_id"], "content": "RAW_SCOUT_SECRET_R4"})
+
+    with pytest.raises(ValueError, match="verifier_mode and frozen_inputs are internal"):
+        prepare_delegations(state, rid, {"tasks": [{
+            "agent": "rubber_stamp", "prompt": "Fake verifier", "verifier_mode": "final",
+            "frozen_inputs": {"mode": "final", "draft_sha256": sha256_text(draft_a)},
+        }]})
+    with pytest.raises(ValueError, match="verifier_mode and frozen_inputs are internal"):
+        prepare_delegations(state, rid, {"tasks": [{
+            "agent": "rubber_stamp", "prompt": "Fake frozen", "frozen_inputs": {"mode": "final"},
+        }]})
+
+    vf_direct = prepare_delegations(state, rid, {"tasks": [{
+        "agent": "final_verifier_followup",
+        "prompt": 'Followup check <attach agent="scout_r4"/>',
+    }]})["assignments"][0]
+    assert '<attach agent="scout_r4"/>' in vf_direct["prompt"]
+    assert "RAW_SCOUT_SECRET_R4" not in vf_direct["prompt"]
+    assert "frozen_attachments" not in vf_direct
+    assert "held_sources_manifest" not in vf_direct
+
+    proj_fw = tmp_path / "ponder_fw_r4"
+    proj_fw.mkdir()
+    monkeypatch.setenv("DELPHI_HOME", str(proj_fw / ".kvasir" / "delphi"))
+    fw_open = dispatch_call({
+        "project": str(proj_fw), "workflow": "ponder_forge", "action": "open",
+        "goal": "Firewall check", "request_id": "fw-open",
+    })
+    fw_rid = fw_open["run_id"]
+    with pytest.raises(ValueError, match="Input fields"):
+        dispatch_call({
+            "project": str(proj_fw), "workflow": "ponder_forge", "action": "prepare",
+            "run_id": fw_rid, "request_id": "fw-forge",
+            "input": {"tasks": [{
+                "agent": "rubber_stamp",
+                "prompt": 'Check <attach agent="scout"/>',
+                "verifier_mode": "final",
+                "frozen_inputs": {"mode": "final", "draft_sha256": sha256_text(draft_a)},
+            }]},
+        })
+    scout_prep = dispatch_call({
+        "project": str(proj_fw), "workflow": "ponder_forge", "action": "prepare",
+        "run_id": fw_rid, "request_id": "fw-scout",
+        "input": {"tasks": [{"agent": "scout", "prompt": "Gather raw secret"}]},
+    })["assignments"][0]
+    Path(scout_prep["file_path"]).write_text("SCOUT_FIREWALL_SECRET_BODY", encoding="utf-8")
+    dispatch_call({
+        "project": str(proj_fw), "workflow": "ponder_forge", "action": "collect",
+        "run_id": fw_rid, "receipt_paths": [scout_prep["receipt_path"]],
+    })
+    fw_draft = proj_fw / "draft.md"
+    fw_draft.write_text("# Draft\nClean answer.\n", encoding="utf-8")
+    fw_ver = dispatch_call({
+        "project": str(proj_fw), "workflow": "ponder_forge", "action": "verify",
+        "run_id": fw_rid, "request_id": "fw-ver",
+        "input": {"mode": "final", "draft_path": str(fw_draft)},
+    })["assignments"][0]
+    dispatch_call({
+        "project": str(proj_fw), "workflow": "ponder_forge", "action": "update",
+        "run_id": fw_rid, "request_id": "fw-ver-start",
+        "input": {"op": "record_delivery", "delivery_id": fw_ver["delivery_id"], "status": "started", "host_agent_id": "h-ver"},
+    })
+    dispatch_call({
+        "project": str(proj_fw), "workflow": "ponder_forge", "action": "update",
+        "run_id": fw_rid, "request_id": "fw-ver-end",
+        "input": {"op": "record_delivery", "delivery_id": fw_ver["delivery_id"], "status": "ended"},
+    })
+    Path(fw_ver["file_path"]).write_text("Initial verifier report.", encoding="utf-8")
+    dispatch_call({
+        "project": str(proj_fw), "workflow": "ponder_forge", "action": "collect",
+        "run_id": fw_rid, "receipt_paths": [fw_ver["receipt_path"]],
+    })
+    fw_followup = dispatch_call({
+        "project": str(proj_fw), "workflow": "ponder_forge", "action": "update",
+        "run_id": fw_rid, "request_id": "fw-ver-followup",
+        "input": {
+            "op": "followup",
+            "delivery_id": fw_ver["delivery_id"],
+            "task": 'Re-check literal <attach agent="scout"/> without leaking.',
+        },
+    })
+    assert "SCOUT_FIREWALL_SECRET_BODY" not in fw_followup["instructions"]
+    assert '<attach agent="scout"/>' in fw_followup["instructions"]
+
+    # 3. forged-managed-run-receipt-stamped-verified: real Kvasir run cross-check + uninitialized validation.
+    kproj = tmp_path / "kvasir_receipt_r4"
+    kproj.mkdir()
+    ResearchState(str(kproj)).initialize()
+    (kproj / "dataset.txt").write_text("sample\n", encoding="utf-8")
+    (kproj / "train.py").write_text(
+        "import json, os, pathlib\n"
+        "print('hello-stdout')\n"
+        "out = pathlib.Path(os.environ['KVASIR_RUN_DIR']) / 'metrics.json'\n"
+        "out.write_text(json.dumps({'score': 0.25}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (kproj / "env.json").write_text(json.dumps({
+        "schema_version": 1, "env_id": "env_r4",
+        "baseline": {"repo_path": "."},
+        "protected_files": [{"path": "train.py"}],
+        "datasets": [{"path": "dataset.txt"}],
+        "primary_metric": {"name": "score", "direction": "maximize", "parser": "json_path", "path": "score"},
+    }), encoding="utf-8")
+    (kproj / "run_spec.json").write_text(json.dumps({
+        "schema_version": 1, "purpose": "baseline",
+        "command": [sys.executable, "train.py"], "cwd": ".",
+        "environment_path": "env.json", "method_id": "m_r4", "seed": 1,
+        "resources": {"timeout_seconds": 30, "max_log_bytes": 65536},
+        "metrics_path": "metrics.json", "outputs": ["metrics.json"],
+    }), encoding="utf-8")
+    ev_svc = EvidenceService(str(kproj))
+    real_rid = ev_svc.run("run_spec.json", "r4-managed-key")["run_id"]
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        run_rec = ev_svc.state.read_run(real_rid)
+        if run_rec["status"] == "completed":
+            break
+        time.sleep(0.05)
+    assert run_rec["status"] == "completed" and run_rec["evidence_status"] == "recorded"
+    real_stdout_sha = run_rec["execution_receipt"]["stdout_sha256"]
+    real_art_sha = run_rec["artifacts"][0]["sha256"]
+
+    monkeypatch.setenv("DELPHI_HOME", str(kproj / ".kvasir" / "delphi"))
+    k_open = dispatch_call({
+        "project": str(kproj), "workflow": "ponder_forge", "action": "open",
+        "goal": "Managed run receipt cross-check", "request_id": "k-open",
+    })
+    k_rid = k_open["run_id"]
+    k_draft = kproj / "final_draft.md"
+    k_draft.write_text("# Answer\nScore is 0.25.\n", encoding="utf-8")
+    k_ver = dispatch_call({
+        "project": str(kproj), "workflow": "ponder_forge", "action": "verify",
+        "run_id": k_rid, "request_id": "k-ver",
+        "input": {"mode": "final", "draft_path": str(k_draft)},
+    })["assignments"][0]
+    dispatch_call({
+        "project": str(kproj), "workflow": "ponder_forge", "action": "update",
+        "run_id": k_rid, "request_id": "k-verdict",
+        "input": {
+            "op": "record_verdict", "verifier_mode": "final", "verifier_task_id": k_ver["task_id"],
+            "verdict": "pass", "repair_kind": "none", "rationale": "Verified managed run score.",
+        },
+    })
+
+    forged_cases = [
+        {"kind": "managed_run", "run_id": real_rid, "status": "completed", "evidence_status": "verified", "exit_code": 0, "metric": 0.25},
+        {"kind": "managed_run", "run_id": real_rid, "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": 999.9},
+        {"kind": "managed_run", "run_id": real_rid, "status": "completed", "evidence_status": "recorded", "exit_code": 0, "stdout_sha256": "FORGED_NOT_EVEN_HEX"},
+        {"kind": "managed_run", "run_id": real_rid, "status": "completed", "evidence_status": "recorded", "exit_code": 0, "stdout_sha256": "0" * 64},
+        {"kind": "managed_run", "run_id": real_rid, "status": "completed", "evidence_status": "recorded", "exit_code": 0, "artifact_sha256": "f" * 64},
+        {"kind": "managed_run", "run_id": real_rid, "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": True},
+        {"kind": "managed_run", "run_id": real_rid, "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": "0.25"},
+    ]
+    for bad_receipt in forged_cases:
+        with pytest.raises(ValueError):
+            dispatch_call({
+                "project": str(kproj), "workflow": "ponder_forge", "action": "finish",
+                "run_id": k_rid, "file_path": str(k_draft),
+                "input": {"embedded_receipts": [bad_receipt]},
+            })
+
+    good_finish = dispatch_call({
+        "project": str(kproj), "workflow": "ponder_forge", "action": "finish",
+        "run_id": k_rid, "file_path": str(k_draft),
+        "input": {"embedded_receipts": [{
+            "kind": "managed_run", "run_id": real_rid, "status": "completed",
+            "evidence_status": "recorded", "exit_code": 0, "metric": 0.25,
+            "stdout_sha256": real_stdout_sha.upper(), "artifact_sha256": real_art_sha.upper(),
+            "forged_note": "must_be_stripped",
+        }]},
+    })
+    assert good_finish["claim_map_verification"] == {"checked": True, "ok": True, "issues": []}
+    k_cmap = json.loads(Path(good_finish["claim_map_path"]).read_text(encoding="utf-8"))
+    assert k_cmap["embedded_receipts"] == [{
+        "kind": "managed_run",
+        "run_id": real_rid,
+        "status": "completed",
+        "evidence_status": "recorded",
+        "exit_code": 0,
+        "stdout_sha256": real_stdout_sha,
+        "artifact_sha256": real_art_sha,
+        "metric": 0.25,
+        "verified": True,
+    }]
+
+    uninit_proj = tmp_path / "uninit_r4"
+    uninit_proj.mkdir()
+    run_u = state.create_run("Uninit receipt check", "general_research")
+    rid_u = run_u["run_id"]
+    _resolve_board(state, rid_u)
+    for bad_uninit in (
+        {"kind": "managed_run", "run_id": "r1", "status": "completed", "evidence_status": "custom", "exit_code": 0, "metric": 0.5},
+        {"kind": "managed_run", "run_id": "r1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "stdout_sha256": "BAD"},
+        {"kind": "managed_run", "run_id": "r1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "artifact_sha256": "BAD"},
+        {"kind": "managed_run", "run_id": "r1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": True},
+        {"kind": "managed_run", "run_id": "r1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": float("nan")},
+        {"kind": "managed_run", "run_id": "r1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": float("inf")},
+        {"kind": "managed_run", "run_id": "r1", "status": "completed", "evidence_status": "recorded", "exit_code": 0, "metric": "0.5"},
+    ):
+        with pytest.raises(ValueError):
+            render_final_report(state, rid_u, "# U\nOk.\n", project=uninit_proj, embedded_receipts=[bad_uninit])
+    u_fin = render_final_report(
+        state, rid_u, "# U\nOk.\n", project=uninit_proj,
+        embedded_receipts=[{
+            "kind": "managed_run", "run_id": "r1", "status": "completed",
+            "evidence_status": "recorded", "exit_code": 0, "metric": 0.5, "extra_field": "drop",
+        }],
+    )
+    u_cmap = json.loads(Path(u_fin["claim_map_path"]).read_text(encoding="utf-8"))
+    assert u_cmap["embedded_receipts"] == [{
+        "kind": "managed_run", "run_id": "r1", "status": "completed",
+        "evidence_status": "recorded", "exit_code": 0, "metric": 0.5, "verified": True,
+    }]
+
+    # 4. chained-retire-resurrects-and-locks-claims: chained supersession, quarantine, and post-resurrection retire.
+    run_c = state.create_run("Chained retire check", "general_research")
+    rid_c = run_c["run_id"]
+    _resolve_board(state, rid_c)
+    register_claims(state, rid_c, {"claims": [
+        {"claim_id": "C1", "statement": "Revoked claim 1.", "evidence_kind": "analytical"},
+        {"claim_id": "C2", "statement": "Supersedes C1.", "evidence_kind": "analytical", "supersedes": ["C1"]},
+        {"claim_id": "C3", "statement": "Final replacement C3.", "evidence_kind": "analytical"},
+        {"claim_id": "A1", "statement": "Retire chain 1.", "evidence_kind": "analytical"},
+        {"claim_id": "A2", "statement": "Retire chain 2.", "evidence_kind": "analytical"},
+        {"claim_id": "A3", "statement": "Retire chain 3.", "evidence_kind": "analytical"},
+    ]})
+    fv_c = verify_run(state, rid_c, {"mode": "final", "draft": "# Chain\nC3 and A3."})["assignments"][0]
+    record_verdict(state, rid_c, {
+        "verifier_mode": "final", "verifier_task_id": fv_c["task_id"],
+        "verdict": "revise", "repair_kind": "presentation", "rationale": "C1 fails; C3 and A3 verified.",
+        "confirmed_claim_ids": ["C3", "A3"],
+        "findings": [{"scope": "record", "severity": "error", "target_claim_id": "C1", "reason": "Bad step in C1"}],
+    })
+    retire_claims(state, rid_c, {"claim_ids": ["C2"], "reason": "Replaced by C3", "superseded_by": "C3"})
+    retire_claims(state, rid_c, {"claim_ids": ["A1"], "reason": "Replaced by A2", "superseded_by": "A2"})
+    retire_claims(state, rid_c, {"claim_ids": ["A2"], "reason": "Replaced by A3", "superseded_by": "A3"})
+    trust_c = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_c)["claims"]}
+    assert trust_c["C1"]["active"] is False and trust_c["C1"]["superseded_by"] == ["C2"]
+    assert trust_c["C2"]["retired"] is True and trust_c["C2"]["active"] is False
+    assert trust_c["C3"]["active"] is True
+    assert trust_c["A1"]["retired"] is True and trust_c["A1"]["active"] is False
+    assert trust_c["A2"]["retired"] is True and trust_c["A2"]["active"] is False
+    assert trust_c["A3"]["active"] is True
+    fv_c2 = verify_run(state, rid_c, {"mode": "final", "draft": "# Chain\nC3 and A3 only."})["assignments"][0]
+    record_verdict(state, rid_c, {
+        "verifier_mode": "final", "verifier_task_id": fv_c2["task_id"],
+        "verdict": "pass", "repair_kind": "none", "rationale": "All active claims confirmed.",
+        "confirmed_claim_ids": ["C3", "A3"],
+    })
+    assert evaluate_gate(state, rid_c, draft="# Chain\nC3 and A3 only.")["pass"] is True
+
+    # Non-transitive quarantine across chain: analytical -> retrieved -> empirical must NOT suppress analytical.
+    register_claims(state, rid_c, {"claims": [
+        {"claim_id": "Q1", "statement": "Analytical theorem Q1.", "evidence_kind": "analytical"},
+        {"claim_id": "Q2", "statement": "Retrieved bridge Q2.", "evidence_kind": "retrieved", "supersedes": ["Q1"]},
+        {"claim_id": "Q3", "statement": "Empirical terminus Q3.", "evidence_kind": "empirical"},
+    ]})
+    retire_claims(state, rid_c, {"claim_ids": ["Q2"], "reason": "Replaced by Q3", "superseded_by": "Q3"})
+    trust_q = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_c)["claims"]}
+    assert trust_q["Q2"]["retired"] is True and trust_q["Q2"]["active"] is False
+    assert trust_q["Q1"]["active"] is True and trust_q["Q1"]["superseded_by"] == []
+
+    # Resurrected claim can be cleanly retired or re-superseded without permanent parameter-mismatch lock.
+    run_r = state.create_run("Resurrection unlock check", "general_research")
+    rid_r = run_r["run_id"]
+    _resolve_board(state, rid_r)
+    register_claims(state, rid_r, {"claims": [
+        {"claim_id": "R1", "statement": "Initial R1.", "evidence_kind": "analytical"},
+        {"claim_id": "R2", "statement": "Temp R2.", "evidence_kind": "analytical"},
+        {"claim_id": "R3", "statement": "Replacement R3.", "evidence_kind": "analytical"},
+        {"claim_id": "B1", "statement": "Chain B1.", "evidence_kind": "analytical"},
+        {"claim_id": "B2", "statement": "Chain B2.", "evidence_kind": "analytical"},
+        {"claim_id": "B3", "statement": "Chain B3.", "evidence_kind": "analytical"},
+    ]})
+    retire_claims(state, rid_r, {"claim_ids": ["R1"], "reason": "Replaced by R2", "superseded_by": "R2"})
+    retire_claims(state, rid_r, {"claim_ids": ["R2"], "reason": "Drop R2"})
+    trust_res = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_r)["claims"]}
+    assert trust_res["R1"]["retired"] is False and trust_res["R1"]["active"] is True
+    retire_claims(state, rid_r, {"claim_ids": ["R1"], "reason": "Re-superseded by R3", "superseded_by": "R3"})
+    trust_re = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_r)["claims"]}
+    assert trust_re["R1"]["retired"] is True and trust_re["R1"]["superseded_by"] == ["R3"]
+    with pytest.raises(ValueError, match="already retired with different parameters"):
+        retire_claims(state, rid_r, {"claim_ids": ["R1"], "reason": "Conflicting reason"})
+
+    # Bare retraction of chain terminus B3 resurrects B2 (leaving B1 retired by active B2); dropping B2 resurrects B1.
+    retire_claims(state, rid_r, {"claim_ids": ["B1"], "reason": "By B2", "superseded_by": "B2"})
+    retire_claims(state, rid_r, {"claim_ids": ["B2"], "reason": "By B3", "superseded_by": "B3"})
+    retire_claims(state, rid_r, {"claim_ids": ["B3"], "reason": "Drop B3"})
+    trust_b = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_r)["claims"]}
+    assert trust_b["B3"]["retired"] is True and trust_b["B3"]["active"] is False
+    assert trust_b["B2"]["retired"] is False and trust_b["B2"]["active"] is True
+    assert trust_b["B1"]["retired"] is True and trust_b["B1"]["active"] is False
+    retire_claims(state, rid_r, {"claim_ids": ["B2"], "reason": "Drop B2 too"})
+    trust_b2 = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_r)["claims"]}
+    assert trust_b2["B2"]["retired"] is True and trust_b2["B2"]["active"] is False
+    assert trust_b2["B1"]["retired"] is False and trust_b2["B1"]["active"] is True
+    retire_claims(state, rid_r, {"claim_ids": ["B1"], "reason": "Clean bare retract B1"})
+    trust_b3 = {c["claim_id"]: c for c in evaluate_claim_trust(state, rid_r)["claims"]}
+    assert trust_b3["B1"]["retired"] is True and trust_b3["B1"]["active"] is False and trust_b3["B1"]["superseded_by"] == []

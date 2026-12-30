@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -776,7 +777,7 @@ def retire_claims(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]
         to_insert: list[str] = []
         for cid in claim_ids:
             existing_ret = already_retired.get(cid)
-            if existing_ret is not None:
+            if by_id[cid].get("retired") and existing_ret is not None:
                 raw_ret = json.loads(existing_ret.get("raw_json") or "{}")
                 if existing_ret["rationale"] != reason or raw_ret.get("superseded_by") != superseded_by:
                     raise ValueError(f"claim already retired with different parameters: {cid}")
@@ -965,6 +966,7 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
         verifier_task_id = payload.get("verifier_task_id")
         reviewer_role = verifier_mode + "_verifier"
         draft_sha256 = payload.get("draft_sha256")
+        task_raw: dict[str, Any] = {}
         if verifier_task_id is not None:
             task = store.get_task(verifier_task_id, conn=conn)
             if not task or task["run_id"] != run_id:
@@ -1080,8 +1082,14 @@ def record_verdict(store, run_id: str, payload: dict[str, Any]) -> dict[str, Any
                     )
                 if prior_verdict == "pass" and blocking_findings:
                     raise ValueError("confirmation_status=confirmed for a passing Stage-1 verdict cannot carry blocking findings")
+            prior_draft_sha = prior_raw.get("draft_sha256")
+            if draft_sha256 and prior_draft_sha and draft_sha256 != prior_draft_sha:
+                raise ValueError("check_report draft_sha256 does not match Stage-1 verdict's draft_sha256")
+            frozen_first_tid = (task_raw.get("frozen_inputs") or {}).get("first_verifier_task_id")
+            if frozen_first_tid and frozen_first_tid != prior.get("reviewer_task_id"):
+                raise ValueError("check_report task was prepared for a different Stage-1 verifier task")
             if not draft_sha256:
-                draft_sha256 = prior_raw.get("draft_sha256")
+                draft_sha256 = prior_draft_sha
 
         target_report_ids = payload.get("target_report_ids", [])
         if not isinstance(target_report_ids, list):
@@ -1269,6 +1277,19 @@ def evaluate_claim_trust(store, run_id: str, *, conn=None) -> dict[str, Any]:
             "active": True,
         }
 
+    bare_retired: set[str] = {
+        cid for cid, ret_info in retirements.items()
+        if cid in derived and not ret_info.get("superseded_by")
+    }
+    supersedes_rev: dict[str, list[str]] = {}
+    for new_cid, new_entry in derived.items():
+        for old_cid in new_entry.get("supersedes") or []:
+            if (
+                old_cid in derived
+                and _supersession_quarantine_error(derived[old_cid]["evidence_kind"], new_entry["evidence_kind"]) is None
+            ):
+                supersedes_rev.setdefault(old_cid, []).append(new_cid)
+
     effective_retired: set[str] = {
         cid
         for cid, ret_info in retirements.items()
@@ -1284,6 +1305,60 @@ def evaluate_claim_trust(store, run_id: str, *, conn=None) -> dict[str, Any]:
             )
         )
     }
+    blocked_trust = {"revoked", "suspended", "stale_dependency"}
+
+    def _reaches_target(
+        start_cid: str,
+        first_hop: str,
+        retired_set: set[str],
+        targets: set[str],
+    ) -> bool:
+        if start_cid not in derived or first_hop not in derived:
+            return False
+        start_kind = derived[start_cid]["evidence_kind"]
+        if _supersession_quarantine_error(start_kind, derived[first_hop]["evidence_kind"]) is not None:
+            return False
+        visited = {start_cid}
+        stack = [first_hop]
+        while stack:
+            node = stack.pop()
+            if node in visited:
+                continue
+            visited.add(node)
+            node_kind = derived[node]["evidence_kind"]
+            if node in targets and _supersession_quarantine_error(start_kind, node_kind) is None:
+                return True
+            if node in retired_set:
+                nxt = retirements[node].get("superseded_by")
+                if (
+                    nxt
+                    and nxt in derived
+                    and nxt not in visited
+                    and _supersession_quarantine_error(node_kind, derived[nxt]["evidence_kind"]) is None
+                ):
+                    stack.append(nxt)
+            for nxt in supersedes_rev.get(node, ()):
+                if nxt not in visited:
+                    stack.append(nxt)
+        return False
+
+    def _active_termini(retired_set: set[str]) -> set[str]:
+        candidates = {
+            cid for cid in derived
+            if cid not in retired_set and derived[cid]["current_trust"] not in blocked_trust
+        }
+        active_set = {
+            cid for cid in candidates
+            if not any(_reaches_target(cid, nxt, retired_set, candidates - {cid}) for nxt in supersedes_rev.get(cid, ()))
+        }
+        while True:
+            added = {
+                cid for cid in candidates - active_set
+                if not any(_reaches_target(cid, nxt, retired_set, active_set) for nxt in supersedes_rev.get(cid, ()))
+            }
+            if not added:
+                return active_set
+            active_set |= added
 
     while True:
         for cid, entry in derived.items():
@@ -1300,7 +1375,7 @@ def evaluate_claim_trust(store, run_id: str, *, conn=None) -> dict[str, Any]:
                     dep = derived.get(dep_id)
                     if dep is None:
                         blockers.append(f"missing:{dep_id}")
-                    elif dep["current_trust"] in {"revoked", "suspended", "stale_dependency"}:
+                    elif dep["current_trust"] in blocked_trust:
                         blockers.append(f"{dep['current_trust']}:{dep_id}")
                     elif dep_id in effective_retired:
                         blockers.append(f"retired:{dep_id}")
@@ -1314,26 +1389,26 @@ def evaluate_claim_trust(store, run_id: str, *, conn=None) -> dict[str, Any]:
                     entry["current_trust"] = "stale_dependency"
                     entry["blocked_by"] = blockers
                     changed = True
+        active_termini = _active_termini(effective_retired)
         next_effective: set[str] = set()
+        deferred_drops: set[str] = set()
         for cid in effective_retired:
             sup_by = retirements[cid].get("superseded_by")
-            if not sup_by or (
-                sup_by in derived
-                and sup_by not in effective_retired
-                and derived[sup_by]["current_trust"] not in {"revoked", "suspended", "stale_dependency"}
-                and _supersession_quarantine_error(derived[cid]["evidence_kind"], derived[sup_by]["evidence_kind"]) is None
-            ):
+            if not sup_by or _reaches_target(cid, sup_by, effective_retired, active_termini):
                 next_effective.add(cid)
+            elif sup_by in effective_retired and sup_by not in bare_retired:
+                deferred_drops.add(cid)
+        if next_effective | deferred_drops != effective_retired:
+            next_effective |= deferred_drops
         if next_effective == effective_retired:
             break
         effective_retired = next_effective
 
+    final_active = _active_termini(effective_retired)
     superseded_by_map: dict[str, list[str]] = {}
     for new_cid, new_entry in derived.items():
-        if new_cid in effective_retired or new_entry["current_trust"] in {"revoked", "suspended", "stale_dependency"}:
-            continue
         for old_cid in new_entry.get("supersedes") or []:
-            if old_cid in derived and _supersession_quarantine_error(derived[old_cid]["evidence_kind"], new_entry["evidence_kind"]) is None:
+            if _reaches_target(old_cid, new_cid, effective_retired, final_active):
                 superseded_by_map.setdefault(old_cid, []).append(new_cid)
     for cid in effective_retired:
         sup_by = retirements[cid].get("superseded_by")
@@ -1464,19 +1539,38 @@ def validate_embedded_receipts(
             rid = item.get("run_id")
             ev_status = item.get("evidence_status")
             exit_code = item.get("exit_code")
+            ev_clean = ev_status.strip() if isinstance(ev_status, str) else ""
             if (
                 not isinstance(rid, str)
                 or not rid.strip()
-                or not isinstance(ev_status, str)
-                or not ev_status.strip()
+                or ev_clean not in {"recorded", "verified"}
                 or item.get("status") != "completed"
                 or isinstance(exit_code, bool)
+                or not isinstance(exit_code, int)
                 or exit_code != 0
             ):
                 raise ValueError(f"embedded_receipts[{index}] lacks completed managed_run execution evidence")
-            if not (item.get("stdout_sha256") or item.get("artifact_sha256") or item.get("metric") is not None):
+            raw_stdout = item.get("stdout_sha256")
+            stdout_sha: str | None = None
+            if raw_stdout is not None:
+                if not isinstance(raw_stdout, str) or not _HEX_64_RE.fullmatch(raw_stdout):
+                    raise ValueError(f"embedded_receipts[{index}] managed_run stdout_sha256 must be 64-char hex")
+                stdout_sha = raw_stdout.lower()
+            raw_artifact = item.get("artifact_sha256")
+            artifact_sha: str | None = None
+            if raw_artifact is not None:
+                if not isinstance(raw_artifact, str) or not _HEX_64_RE.fullmatch(raw_artifact):
+                    raise ValueError(f"embedded_receipts[{index}] managed_run artifact_sha256 must be 64-char hex")
+                artifact_sha = raw_artifact.lower()
+            metric = item.get("metric")
+            if metric is not None:
+                if isinstance(metric, bool) or not isinstance(metric, (int, float)) or not math.isfinite(metric):
+                    raise ValueError(f"embedded_receipts[{index}] managed_run metric must be a finite number")
+            if stdout_sha is None and artifact_sha is None and metric is None:
                 raise ValueError(f"embedded_receipts[{index}] bare status without metric or hash receipt is rejected")
             rid_clean = rid.strip()
+            canonical_ev = ev_clean
+            canonical_metric = metric
             if kvasir_initialized:
                 from kvasir_agent.services.evidence import EvidenceService
                 from kvasir_agent.services.research_state import EvidenceError
@@ -1494,7 +1588,58 @@ def validate_embedded_receipts(
                     raise ValueError(
                         f"embedded_receipts[{index}] managed_run '{rid_clean}' failed Kvasir verification: {', '.join(run_issues)}"
                     )
-            validated.append({**item, "run_id": rid_clean, "evidence_status": ev_status.strip(), "verified": True})
+                rec_ev = run_record.get("evidence_status")
+                if not isinstance(rec_ev, str) or rec_ev not in {"recorded", "verified"} or ev_clean != rec_ev:
+                    raise ValueError(
+                        f"embedded_receipts[{index}] managed_run '{rid_clean}' evidence_status does not match Kvasir record"
+                    )
+                canonical_ev = rec_ev
+                rec_exec = run_record.get("execution_receipt")
+                rec_stdout = rec_exec.get("stdout_sha256") if isinstance(rec_exec, dict) else None
+                if stdout_sha is not None and (not isinstance(rec_stdout, str) or rec_stdout.lower() != stdout_sha):
+                    raise ValueError(
+                        f"embedded_receipts[{index}] managed_run '{rid_clean}' stdout_sha256 does not match Kvasir record"
+                    )
+                if artifact_sha is not None:
+                    rec_artifacts = run_record.get("artifacts")
+                    rec_art_shas = {
+                        art["sha256"].lower()
+                        for art in (rec_artifacts if isinstance(rec_artifacts, list) else [])
+                        if isinstance(art, dict)
+                        and isinstance(art.get("sha256"), str)
+                        and _HEX_64_RE.fullmatch(art["sha256"])
+                    }
+                    if artifact_sha not in rec_art_shas:
+                        raise ValueError(
+                            f"embedded_receipts[{index}] managed_run '{rid_clean}' artifact_sha256 does not match Kvasir record"
+                        )
+                if metric is not None:
+                    rec_metric = run_record.get("metric")
+                    if (
+                        isinstance(rec_metric, bool)
+                        or not isinstance(rec_metric, (int, float))
+                        or not math.isfinite(rec_metric)
+                        or metric != rec_metric
+                    ):
+                        raise ValueError(
+                            f"embedded_receipts[{index}] managed_run '{rid_clean}' metric does not match Kvasir record"
+                        )
+                    canonical_metric = rec_metric
+            canonical_entry: dict[str, Any] = {
+                "kind": "managed_run",
+                "run_id": rid_clean,
+                "status": "completed",
+                "evidence_status": canonical_ev,
+                "exit_code": 0,
+                "verified": True,
+            }
+            if stdout_sha is not None:
+                canonical_entry["stdout_sha256"] = stdout_sha
+            if artifact_sha is not None:
+                canonical_entry["artifact_sha256"] = artifact_sha
+            if canonical_metric is not None:
+                canonical_entry["metric"] = canonical_metric
+            validated.append(canonical_entry)
         elif kind == "file_hash":
             path_str, expected_sha = item.get("path"), item.get("sha256")
             if not isinstance(path_str, str) or not isinstance(expected_sha, str) or not _HEX_64_RE.fullmatch(expected_sha):
