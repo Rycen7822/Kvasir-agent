@@ -270,7 +270,7 @@ class ResearchRecords:
 
     def inspect(self, record_ids):
         self.ready()
-        from .evidence import EvidenceService
+        from .evidence import EvidenceService, _is_null_control_run, _result_origin_kind
         service = EvidenceService(str(self.state.project))
         rows, all_issues, memo = [], [], {}
 
@@ -294,10 +294,21 @@ class ResearchRecords:
                     dep_issues, dep_limits = visit(reference["record_id"], reference["revision"], (*stack, key))
                     failures.extend("dependency:" + reference["record_id"] + ":" + x for x in dep_issues)
                     limitations.extend(dep_limits)
+                independent_claim_runs: set[str] = set()
+                if document["kind"] == "claim":
+                    meta = document["metadata"]
+                    independent_claim_runs.update(meta.get("independent_validation_run_ids") or [])
+                    if meta.get("status") == "supported":
+                        independent_claim_runs.update(document.get("run_ids") or [])
                 for run_id in self._declared_run_ids(document):
                     try:
                         run_record = self.state.read_run(run_id)
                         failures.extend("run:" + run_id + ":" + x for x in service.run_issues(run_record))
+                        if run_id in independent_claim_runs:
+                            if _is_null_control_run(run_record):
+                                failures.append(f"run:{run_id}:null_control_not_allowed_in_claim")
+                            if _result_origin_kind(run_record.get("spec")) in {"replayed", "cached"}:
+                                failures.append(f"run:{run_id}:reused_result_not_independent")
                     except EvidenceError as exc:
                         failures.append(f"run:{run_id}:{exc.kind}")
                 memo[key] = (sorted(set(failures)), sorted(set(limitations)))

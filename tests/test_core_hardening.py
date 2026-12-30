@@ -1,4 +1,4 @@
-"""Regression tests for Kvasir core service hardening fixes (Rounds 1, 2, 3, and 4)."""
+"""Regression tests for Kvasir core service hardening fixes (Rounds 1-5)."""
 from __future__ import annotations
 
 import ast
@@ -1786,4 +1786,338 @@ def test_r4_claim_check_rejects_replayed_and_cached_runs(tmp_path):
     assert mixed["status"] == "failed"
     assert f"{cached_id}:reused_result_not_independent" in mixed["issues"]
     assert "insufficient_observed_seeds" in mixed["issues"]
+
+
+def test_r5_claim_map_crosschecks_managed_run_receipt_fields(tmp_path):
+    proj = _make_project(tmp_path)
+    root, state, _ = proj
+    service = EvidenceService(str(root))
+    run_id = start(proj, key="r5-cm-run")
+    rec = finish(state, run_id)
+    assert rec["status"] == "completed" and rec["evidence_status"] == "recorded"
+    real_stdout = rec["execution_receipt"]["stdout_sha256"]
+    real_art = rec["artifacts"][0]["sha256"]
+    real_metric = rec["metric"]
+
+    # Minimal stubs, Ponder-Forge full receipt (uppercase hex), AGY receipt, and Pi receipt() all pass.
+    write(root / "cm-valid.json", {
+        "schema_version": 1,
+        "claims": [{"claim_id": "C1", "run_ids": [run_id]}],
+        "embedded_receipts": [
+            {"run_id": run_id},
+            {"kind": "managed_run", "run_id": run_id},
+            {
+                "kind": "managed_run",
+                "run_id": run_id,
+                "status": "completed",
+                "evidence_status": "recorded",
+                "exit_code": 0,
+                "stdout_sha256": real_stdout.upper(),
+                "artifact_sha256": real_art.upper(),
+                "metric": real_metric,
+            },
+        ],
+        "embedded_run_receipts": [
+            {"key": "c1-r1", "run_id": run_id, "run_status": "completed", "evidence_status": "recorded"},
+            service.receipt(rec),
+        ],
+    })
+    assert service.verify_claim_map_file("cm-valid.json") == {"checked": True, "ok": True, "issues": []}
+    write(root / "chk-valid.json", {"schema_version": 2, "target": "claim_map", "claim_map_path": "cm-valid.json"})
+    chk_ok = service.check("chk-valid.json")
+    assert chk_ok["status"] == "passed"
+
+    # Forged managed-run fields on both embedded_receipts and embedded_run_receipts fail closed.
+    write(root / "cm-forged.json", {
+        "schema_version": 1,
+        "claims": [{"claim_id": "C1", "run_ids": [run_id]}],
+        "embedded_receipts": [
+            {
+                "kind": "managed_run",
+                "run_id": run_id,
+                "status": "failed",
+                "exit_code": 99,
+                "evidence_status": "verified",
+                "metric": 999.9,
+                "stdout_sha256": "FORGED_NOT_EVEN_HEX",
+                "artifact_sha256": "ALSO_FORGED",
+            },
+            {
+                "kind": "managed_run",
+                "run_id": run_id,
+                "exit_code": False,
+                "metric": True,
+                "stdout_sha256": "0" * 64,
+                "artifact_sha256": "f" * 64,
+            },
+            {
+                "kind": "managed_run",
+                "run_id": run_id,
+                "exit_code": 0.0,
+                "metric": None,
+                "evidence_status": None,
+            },
+        ],
+        "embedded_run_receipts": [
+            {"key": "c1-r1", "run_id": run_id, "run_status": "failed", "evidence_status": "verified"},
+        ],
+    })
+    forged = service.verify_claim_map_file("cm-forged.json")
+    assert forged["ok"] is False
+    expected = {
+        f"embedded_receipts[0]:{run_id}:receipt_field_mismatch:status",
+        f"embedded_receipts[0]:{run_id}:receipt_field_mismatch:exit_code",
+        f"embedded_receipts[0]:{run_id}:receipt_field_mismatch:evidence_status",
+        f"embedded_receipts[0]:{run_id}:receipt_field_mismatch:metric",
+        f"embedded_receipts[0]:{run_id}:receipt_field_mismatch:stdout_sha256",
+        f"embedded_receipts[0]:{run_id}:receipt_field_mismatch:artifact_sha256",
+        f"embedded_receipts[1]:{run_id}:receipt_field_mismatch:exit_code",
+        f"embedded_receipts[1]:{run_id}:receipt_field_mismatch:metric",
+        f"embedded_receipts[1]:{run_id}:receipt_field_mismatch:stdout_sha256",
+        f"embedded_receipts[1]:{run_id}:receipt_field_mismatch:artifact_sha256",
+        f"embedded_receipts[2]:{run_id}:receipt_field_mismatch:exit_code",
+        f"embedded_receipts[2]:{run_id}:receipt_field_mismatch:metric",
+        f"embedded_receipts[2]:{run_id}:receipt_field_mismatch:evidence_status",
+        f"embedded_run_receipts[0]:{run_id}:receipt_field_mismatch:run_status",
+        f"embedded_run_receipts[0]:{run_id}:receipt_field_mismatch:evidence_status",
+    }
+    assert expected <= set(forged["issues"])
+
+    write(root / "chk-forged.json", {"schema_version": 2, "target": "claim_map", "claim_map_path": "cm-forged.json"})
+    chk_bad = service.check("chk-forged.json")
+    rep_bad = json.loads(Path(chk_bad["report_path"]).read_text(encoding="utf-8"))
+    assert chk_bad["status"] == "failed"
+    assert rep_bad["assessment"]["integrity"] == "failed"
+    assert expected <= set(rep_bad["issues"])
+
+    # Non-finite metric rejected directly even when JSON allows NaN/Inf via _managed_run_field_mismatches.
+    for bad_m in (float("nan"), float("inf"), float("-inf"), "0.75"):
+        assert "metric" in service._managed_run_field_mismatches({"run_id": run_id, "metric": bad_m}, rec)
+
+    # When on-disk run.json has evidence_status="verified", both "verified" and receipt()'s "recorded" pass.
+    verified_rec = {**rec, "evidence_status": "verified"}
+    state.write(f"runs/{run_id}/run.json", verified_rec)
+    write(root / "cm-verified-run.json", {
+        "schema_version": 1,
+        "claims": [{"claim_id": "C1", "run_ids": [run_id]}],
+        "embedded_receipts": [
+            {"kind": "managed_run", "run_id": run_id, "status": "completed", "evidence_status": "verified", "exit_code": 0},
+            {"kind": "managed_run", "run_id": run_id, "status": "completed", "evidence_status": "recorded", "exit_code": 0},
+        ],
+        "embedded_run_receipts": [
+            service.receipt(verified_rec),
+            {"key": "c1-r1", "run_id": run_id, "run_status": "completed", "evidence_status": "recorded"},
+        ],
+    })
+    assert service.verify_claim_map_file("cm-verified-run.json") == {"checked": True, "ok": True, "issues": []}
+
+
+def test_r5_research_claim_rejects_null_and_reused_runs_in_inspect_and_check(tmp_path):
+    proj = _make_project(tmp_path)
+    root, state, spec = proj
+    (root / "train.csv").write_text("x,y\n1,0\n2,1\n3,0\n4,1\n", encoding="utf-8")
+    (root / "note.md").write_text("# Note\nDetails.\n", encoding="utf-8")
+    service = EvidenceService(str(root))
+    records = ResearchRecords(str(root))
+
+    fresh_id = start(proj, key="r5-rr-fresh")
+    assert finish(state, fresh_id)["status"] == "completed"
+
+    v2 = {**spec, "schema_version": 2}
+    write(root / "null_run.json", {
+        **v2, "seed": 2,
+        "null_control": {"enabled": True, "train_csv_path": "train.csv", "target_column": "y", "control_seed": 7},
+    })
+    null_id = service.run("null_run.json", "r5-rr-null")["run_id"]
+    assert finish(state, null_id)["status"] == "completed"
+
+    write(root / "cached_run.json", {**v2, "seed": 3, "result_origin": {"kind": "cached"}})
+    cached_id = service.run("cached_run.json", "r5-rr-cached")["run_id"]
+    assert finish(state, cached_id)["status"] == "completed"
+
+    write(root / "replayed_run.json", {
+        **v2, "seed": 4, "result_origin": {"kind": "replayed", "source_run_id": fresh_id},
+    })
+    replayed_id = service.run("replayed_run.json", "r5-rr-replayed")["run_id"]
+    assert finish(state, replayed_id)["status"] == "completed"
+
+    def _reg(doc: dict) -> None:
+        p = root / f"{doc['record_id']}.json"
+        write(p, doc)
+        records.register(p.name)
+
+    def _claim(rid: str, status: str, run_ids: list[str], indep: list[str] | None = None, scope: str | None = None) -> dict:
+        meta: dict = {"statement": f"Claim {rid}", "limitations": "None.", "status": status}
+        if scope:
+            meta["scope_relation"] = scope
+        if indep is not None:
+            meta["independent_validation_run_ids"] = indep
+        return {
+            "schema_version": 1, "record_id": rid, "kind": "claim", "title": rid,
+            "content": {"path": "note.md"}, "dependencies": [], "run_ids": run_ids, "metadata": meta,
+        }
+
+    # Supported claims citing null_control, cached, or replayed runs in run_ids or independent_validation_run_ids fail.
+    _reg(_claim("cl-sup-null", "supported", [null_id]))
+    _reg(_claim("cl-sup-cached", "supported", [cached_id]))
+    _reg(_claim("cl-sup-replayed", "supported", [replayed_id]))
+    _reg(_claim("cl-indep-null", "supported", [fresh_id], indep=[null_id], scope="narrowed_requires_independent_test"))
+    _reg(_claim("cl-indep-cached", "supported", [fresh_id], indep=[cached_id], scope="narrowed_requires_independent_test"))
+    _reg(_claim("cl-indep-replayed", "supported", [fresh_id], indep=[replayed_id], scope="narrowed_requires_independent_test"))
+    _reg(_claim("cl-prop-indep-null", "proposal", [], indep=[null_id]))
+
+    for rec_id, expected_issue in (
+        ("cl-sup-null", f"cl-sup-null:run:{null_id}:null_control_not_allowed_in_claim"),
+        ("cl-sup-cached", f"cl-sup-cached:run:{cached_id}:reused_result_not_independent"),
+        ("cl-sup-replayed", f"cl-sup-replayed:run:{replayed_id}:reused_result_not_independent"),
+        ("cl-indep-null", f"cl-indep-null:run:{null_id}:null_control_not_allowed_in_claim"),
+        ("cl-indep-cached", f"cl-indep-cached:run:{cached_id}:reused_result_not_independent"),
+        ("cl-indep-replayed", f"cl-indep-replayed:run:{replayed_id}:reused_result_not_independent"),
+        ("cl-prop-indep-null", f"cl-prop-indep-null:run:{null_id}:null_control_not_allowed_in_claim"),
+    ):
+        issues, rows = records.inspect([rec_id])
+        assert expected_issue in issues, (rec_id, issues)
+        assert rows[0]["status"] == "stale_or_invalid"
+        chk_path = root / f"chk-{rec_id}.json"
+        write(chk_path, {"schema_version": 2, "target": "research", "record_ids": [rec_id]})
+        res = service.check(chk_path.name)
+        assert res["status"] == "failed" and expected_issue in res["issues"]
+
+    # Claim-map binding record_ids also propagates the failure.
+    write(root / "cm-bad-rec.json", {
+        "schema_version": 1, "claims": [{"claim_id": "C1", "record_ids": ["cl-indep-null"]}],
+    })
+    cm_bad = service.verify_claim_map_file("cm-bad-rec.json")
+    assert cm_bad["ok"] is False
+    assert f"C1:record:cl-indep-null:run:{null_id}:null_control_not_allowed_in_claim" in cm_bad["issues"]
+
+    # Contradicted claims, negative_result records, and supported claims with fresh runs remain valid.
+    _reg(_claim("cl-contradicted", "contradicted", [null_id, cached_id, replayed_id]))
+    _reg(_claim("cl-sup-fresh", "supported", [fresh_id], indep=[fresh_id], scope="narrowed_requires_independent_test"))
+    _reg({
+        "schema_version": 1, "record_id": "neg-ok", "kind": "negative_result", "title": "neg-ok",
+        "content": {"path": "note.md"}, "dependencies": [], "run_ids": [null_id, cached_id, replayed_id],
+        "metadata": {"observation": "Failed null check.", "scope": "toy", "explanation": "Leakage."},
+    })
+    for ok_id in ("cl-contradicted", "cl-sup-fresh", "neg-ok"):
+        issues, rows = records.inspect([ok_id])
+        assert issues == [], (ok_id, issues)
+        assert rows[0]["status"] == "checked"
+
+
+def test_r5_replay_source_and_experiment_baseline_reject_invalid_upstream_runs(tmp_path):
+    proj = _make_project(tmp_path)
+    root, state, spec = proj
+    (root / "train.csv").write_text("x,y\n1,0\n2,1\n3,0\n4,1\n", encoding="utf-8")
+    service = EvidenceService(str(root))
+
+    fresh_base_id = start(proj, key="r5-up-fresh-base")
+    assert finish(state, fresh_base_id)["status"] == "completed"
+
+    v2 = {**spec, "schema_version": 2}
+    write(root / "null_base.json", {
+        **v2, "seed": 2,
+        "null_control": {"enabled": True, "train_csv_path": "train.csv", "target_column": "y", "control_seed": 7},
+    })
+    null_base_id = service.run("null_base.json", "r5-up-null-base")["run_id"]
+    assert finish(state, null_base_id)["status"] == "completed"
+
+    write(root / "cached_base.json", {**v2, "seed": 3, "result_origin": {"kind": "cached"}})
+    cached_base_id = service.run("cached_base.json", "r5-up-cached-base")["run_id"]
+    assert finish(state, cached_base_id)["status"] == "completed"
+
+    write(root / "replayed_base.json", {
+        **v2, "seed": 4, "result_origin": {"kind": "replayed", "source_run_id": fresh_base_id},
+    })
+    replayed_base_id = service.run("replayed_base.json", "r5-up-replayed-base")["run_id"]
+    assert finish(state, replayed_base_id)["status"] == "completed"
+
+    # (a) Replayed run rejects null_control, cached, and chained replayed source_run_id.
+    for label, bad_src in (("null", null_base_id), ("cached", cached_base_id), ("chained", replayed_base_id)):
+        write(root / f"rep_from_{label}.json", {
+            **v2, "seed": 10, "result_origin": {"kind": "replayed", "source_run_id": bad_src},
+        })
+        with pytest.raises(EvidenceError) as exc:
+            service.run(f"rep_from_{label}.json", f"r5-rep-from-{label}")
+        assert exc.value.kind == "invalid_replay_source", label
+
+    # (b) Experiment rejects cached baseline (for fresh, v1, and replayed experiments) and rejects replayed baseline for non-replayed experiments.
+    for label, exp_spec in (
+        ("fresh_vs_cached", {**v2, "purpose": "experiment", "method_id": "cand", "baseline_run_id": cached_base_id, "result_origin": {"kind": "fresh"}}),
+        ("v1_vs_cached", {**spec, "purpose": "experiment", "method_id": "cand", "baseline_run_id": cached_base_id}),
+        ("replayed_vs_cached", {**v2, "purpose": "experiment", "method_id": "cand", "baseline_run_id": cached_base_id, "result_origin": {"kind": "replayed", "source_run_id": fresh_base_id}}),
+        ("fresh_vs_replayed", {**v2, "purpose": "experiment", "method_id": "cand", "baseline_run_id": replayed_base_id, "result_origin": {"kind": "fresh"}}),
+        ("v1_vs_replayed", {**spec, "purpose": "experiment", "method_id": "cand", "baseline_run_id": replayed_base_id}),
+    ):
+        write(root / f"exp_{label}.json", exp_spec)
+        with pytest.raises(EvidenceError) as exc:
+            service.run(f"exp_{label}.json", f"r5-exp-{label}")
+        assert exc.value.kind == "invalid_baseline", label
+
+    # Paired replay screening (both baseline and experiment are replayed) remains allowed.
+    write(root / "exp_paired_replay.json", {
+        **v2, "purpose": "experiment", "method_id": "cand", "baseline_run_id": replayed_base_id,
+        "result_origin": {"kind": "replayed", "source_run_id": fresh_base_id},
+    })
+    paired_rep_id = service.run("exp_paired_replay.json", "r5-exp-paired-replay")["run_id"]
+    paired_rep_rec = finish(state, paired_rep_id)
+    assert paired_rep_rec["status"] == "completed"
+    assert service.run_issues(paired_rep_rec) == []
+
+    # run_issues() and check(target="claim") catch tampered fresh experiments pointing at cached or replayed baselines.
+    write(root / "exp_fresh_ok.json", {
+        **v2, "purpose": "experiment", "method_id": "cand", "baseline_run_id": fresh_base_id,
+        "result_origin": {"kind": "fresh"},
+    })
+    fresh_exp_id = service.run("exp_fresh_ok.json", "r5-exp-fresh-ok")["run_id"]
+    fresh_exp_rec = finish(state, fresh_exp_id)
+    assert service.run_issues(fresh_exp_rec) == []
+
+    for bad_base in (cached_base_id, replayed_base_id):
+        tampered = {**fresh_exp_rec, "spec": {**fresh_exp_rec["spec"], "baseline_run_id": bad_base}}
+        assert "baseline_evidence_invalid" in service.run_issues(tampered)
+        state.write(f"runs/{fresh_exp_id}/run.json", tampered)
+        write(root / f"chk_claim_{bad_base}.json", {
+            "schema_version": 1, "target": "claim", "claim": "bad base", "run_ids": [fresh_exp_id], "minimum_seeds": 1,
+        })
+        chk = service.check(f"chk_claim_{bad_base}.json")
+        assert chk["status"] == "failed"
+        assert f"{fresh_exp_id}:baseline_evidence_invalid" in chk["issues"]
+
+
+def test_r5_validate_environment_ignores_inherited_git_dir(tmp_path, monkeypatch):
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    (repo_a / "evaluate.py").write_text("# eval a\n", encoding="utf-8")
+    (repo_a / "data.txt").write_text("data a\n", encoding="utf-8")
+    commit_a = _git_init_commit(repo_a, ["evaluate.py", "data.txt"])
+
+    (repo_b / "other.txt").write_text("repo b\n", encoding="utf-8")
+    commit_b = _git_init_commit(repo_b, ["other.txt"])
+    assert commit_a != commit_b
+
+    ResearchState(str(repo_a)).initialize()
+    service = EvidenceService(str(repo_a))
+    env_a = {
+        "schema_version": 1, "env_id": "toy",
+        "baseline": {"repo_path": ".", "commit": commit_a},
+        "protected_files": [{"path": "evaluate.py"}],
+        "datasets": [{"path": "data.txt", "version": "v1"}],
+        "primary_metric": {"name": "score", "direction": "maximize", "parser": "flat_key", "path": "score"},
+    }
+
+    monkeypatch.setenv("GIT_DIR", str(repo_b / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo_b))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(repo_b / ".git" / "index"))
+
+    res = service.validate_environment(env_a)
+    assert res["ok"] is True and res["environment_id"] == "toy"
+
+    env_wrong = {**env_a, "baseline": {"repo_path": ".", "commit": commit_b}}
+    with pytest.raises(EvidenceError) as exc:
+        service.validate_environment(env_wrong)
+    assert exc.value.kind == "baseline_mismatch"
+
 

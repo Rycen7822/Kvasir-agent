@@ -1,6 +1,7 @@
 """Five research operations over explicit project state and immutable requests."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -11,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .apparatus import _sha256_file, compute_apparatus_digest
-from .clean_overlay import EXCLUDED_NAMES, validate_relative_keep_path, verify_regular_keep_files
+from .clean_overlay import EXCLUDED_NAMES, _git_env, validate_relative_keep_path, verify_regular_keep_files
 from .evidence_contracts import EvidenceError, read_json, validate_document
 from .leakage import audit_leakage_runs
 from .metric import extract_metric_value, validate_metric_result
@@ -31,6 +32,11 @@ def _is_null_control_run(record: dict) -> bool:
         (isinstance(null_ctrl, dict) and null_ctrl.get("enabled"))
         or isinstance(record.get("null_control_result"), dict)
     )
+
+
+def _result_origin_kind(spec) -> str | None:
+    origin = spec.get("result_origin") if isinstance(spec, dict) else None
+    return origin.get("kind") if isinstance(origin, dict) else None
 
 
 class EvidenceService:
@@ -55,7 +61,7 @@ class EvidenceService:
         if commit:
             try:
                 result = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
-                                        capture_output=True, text=True, timeout=10)
+                                        capture_output=True, text=True, timeout=10, env=_git_env())
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise EvidenceError("baseline_unavailable", "Baseline commit could not be inspected.") from exc
             if result.returncode or result.stdout.strip() != commit:
@@ -205,8 +211,11 @@ class EvidenceService:
                 src_rec = state.read_run(src_id)
                 if self.run_issues(src_rec):
                     raise EvidenceError("invalid_replay_source", "Replay source_run_id must be a completed valid run.")
-                if (src_rec.get("spec", {}).get("result_origin") or {}).get("kind") == "replayed":
-                    raise EvidenceError("invalid_replay_source", "Chained replay from a replayed source_run_id is forbidden.")
+                if _is_null_control_run(src_rec) or _result_origin_kind(src_rec.get("spec")) in {"replayed", "cached"}:
+                    raise EvidenceError(
+                        "invalid_replay_source",
+                        "Replay source_run_id cannot be a null_control, replayed, or cached run.",
+                    )
             overlay = spec.get("clean_overlay")
             if isinstance(overlay, dict) and overlay.get("enabled"):
                 repo = within(state.project, env["baseline"]["repo_path"], exists=True)
@@ -235,8 +244,12 @@ class EvidenceService:
                     raise EvidenceError("input_unavailable", "null_control.train_csv_path is not a file.")
             if spec["purpose"] == "experiment":
                 baseline = state.read_run(spec["baseline_run_id"])
+                baseline_origin = _result_origin_kind(baseline.get("spec"))
+                exp_origin = _result_origin_kind(spec)
                 if (baseline.get("spec", {}).get("purpose") != "baseline"
                         or _is_null_control_run(baseline)
+                        or baseline_origin == "cached"
+                        or (baseline_origin == "replayed" and exp_origin != "replayed")
                         or self.run_issues(baseline)
                         or environment_settings(baseline["environment"]) != environment_settings(env)):
                     raise EvidenceError("invalid_baseline", "A completed baseline with matching declared settings is required.")
@@ -343,8 +356,12 @@ class EvidenceService:
             try:
                 baseline = self.state.read_run(spec.get("baseline_run_id"))
                 baseline_spec = baseline.get("spec")
+                baseline_origin = _result_origin_kind(baseline_spec)
+                exp_origin = _result_origin_kind(spec)
                 if (not isinstance(baseline_spec, dict) or baseline_spec.get("purpose") != "baseline"
                         or _is_null_control_run(baseline)
+                        or baseline_origin == "cached"
+                        or (baseline_origin == "replayed" and exp_origin != "replayed")
                         or self.run_issues(baseline)
                         or environment_settings(baseline["environment"]) != environment_settings(env)):
                     issues.append("baseline_evidence_invalid")
@@ -622,6 +639,7 @@ class EvidenceService:
             verified_report_ids = set()
         records_svc = ResearchRecords(str(self.state.project))
         run_cache: dict[str, list[str]] = {}
+        run_records: dict[str, dict | None] = {}
 
         doc_cycle_id = doc["cycle_id"].strip() if isinstance(doc.get("cycle_id"), str) and doc["cycle_id"].strip() else None
 
@@ -641,8 +659,11 @@ class EvidenceService:
         def check_run(rid: str) -> list[str]:
             if rid not in run_cache:
                 try:
-                    run_cache[rid] = self._verify_run_receipt(self.state.read_run(rid))
+                    rec = self.state.read_run(rid)
+                    run_records[rid] = rec
+                    run_cache[rid] = self._verify_run_receipt(rec)
                 except EvidenceError as exc:
+                    run_records[rid] = None
                     run_cache[rid] = [exc.kind]
             return run_cache[rid]
 
@@ -757,7 +778,14 @@ class EvidenceService:
                 elif raw_sha is not None and not has_valid_sha:
                     issues.append(f"{key}[{idx}]:invalid_receipt_sha256")
                 if rid is not None:
-                    issues.extend(f"{key}[{idx}]:{rid}:{x}" for x in check_run(rid))
+                    run_errs = check_run(rid)
+                    if run_errs:
+                        issues.extend(f"{key}[{idx}]:{rid}:{x}" for x in run_errs)
+                    elif (run_record := run_records.get(rid)) is not None:
+                        issues.extend(
+                            f"{key}[{idx}]:{rid}:receipt_field_mismatch:{field}"
+                            for field in self._managed_run_field_mismatches(item, run_record)
+                        )
                 elif raw_rid is not None:
                     issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
                 elif kind == "managed_run":
@@ -769,6 +797,60 @@ class EvidenceService:
                     if not has_valid_vid:
                         issues.append(f"{key}[{idx}]:bare_passed_label_without_evidence")
         return sorted(set(issues)), evidence
+
+    @staticmethod
+    def _managed_run_field_mismatches(item: dict, run_record: dict) -> list[str]:
+        mismatches: list[str] = []
+        if "status" in item and item["status"] != "completed":
+            mismatches.append("status")
+        if "run_status" in item and item["run_status"] != "completed":
+            mismatches.append("run_status")
+        if "exit_code" in item:
+            ec = item["exit_code"]
+            if isinstance(ec, bool) or not isinstance(ec, int) or ec != 0:
+                mismatches.append("exit_code")
+        if "evidence_status" in item:
+            ev = item["evidence_status"]
+            rec_ev = run_record.get("evidence_status")
+            allowed_ev = {"recorded", "verified"} if rec_ev == "verified" else (
+                {"recorded"} if rec_ev == "recorded" else set()
+            )
+            if not isinstance(ev, str) or ev not in allowed_ev:
+                mismatches.append("evidence_status")
+        if "stdout_sha256" in item:
+            s_sha = item["stdout_sha256"]
+            rec_exec = run_record.get("execution_receipt")
+            rec_stdout = rec_exec.get("stdout_sha256") if isinstance(rec_exec, dict) else None
+            if (
+                not isinstance(s_sha, str)
+                or not _SHA256_RE.fullmatch(s_sha)
+                or not isinstance(rec_stdout, str)
+                or s_sha.lower() != rec_stdout.lower()
+            ):
+                mismatches.append("stdout_sha256")
+        if "artifact_sha256" in item:
+            a_sha = item["artifact_sha256"]
+            rec_art_shas = {
+                a["sha256"].lower()
+                for a in run_record.get("artifacts", [])
+                if isinstance(a, dict) and isinstance(a.get("sha256"), str) and _SHA256_RE.fullmatch(a["sha256"])
+            }
+            if not isinstance(a_sha, str) or not _SHA256_RE.fullmatch(a_sha) or a_sha.lower() not in rec_art_shas:
+                mismatches.append("artifact_sha256")
+        if "metric" in item:
+            m_val = item["metric"]
+            rec_metric = run_record.get("metric")
+            if (
+                isinstance(m_val, bool)
+                or not isinstance(m_val, (int, float))
+                or not math.isfinite(m_val)
+                or isinstance(rec_metric, bool)
+                or not isinstance(rec_metric, (int, float))
+                or not math.isfinite(rec_metric)
+                or m_val != rec_metric
+            ):
+                mismatches.append("metric")
+        return mismatches
 
     def verify_claim_map_file(self, claim_map_path):
         issues, _ = self._check_claim_map(str(claim_map_path))
@@ -830,9 +912,7 @@ class EvidenceService:
                     if spec["target"] == "claim":
                         if _is_null_control_run(record):
                             failures = sorted(set(failures + ["null_control_not_allowed_in_claim"]))
-                        rec_spec = record.get("spec")
-                        origin = rec_spec.get("result_origin") if isinstance(rec_spec, dict) else None
-                        if isinstance(origin, dict) and origin.get("kind") in {"replayed", "cached"}:
+                        if _result_origin_kind(record.get("spec")) in {"replayed", "cached"}:
                             failures = sorted(set(failures + ["reused_result_not_independent"]))
                     if not failures:
                         valid_records.append(record)
