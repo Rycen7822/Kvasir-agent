@@ -9,10 +9,33 @@ inside AGY's isolated `run_workflow` Python) and tests:
 """
 from __future__ import annotations
 
-import json
+import importlib.util
 import math
+from pathlib import Path
 import sys
 from typing import Any
+
+
+def _load_common() -> Any:
+    key = "_gestalt_work_workflow_common"
+    cached = sys.modules.get(key)
+    if cached is not None:
+        return cached
+    path = Path(__file__).resolve().with_name("_workflow_common.py")
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load _workflow_common.py from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+    return mod
+
+
+_common = _load_common()
 
 
 __all__ = [
@@ -295,30 +318,7 @@ def build_stretch_hint_prompt(
     )
 
 
-def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
-    if not isinstance(raw_text, str) or "{" not in raw_text:
-        return None
-    stripped = raw_text.strip()
-    if stripped.startswith("{") and stripped.endswith("}"):
-        try:
-            direct = json.loads(stripped)
-            if isinstance(direct, dict):
-                return direct
-        except ValueError:
-            pass
-    starts = [idx for idx, ch in enumerate(raw_text) if ch == "{"]
-    ends = [idx for idx, ch in enumerate(raw_text) if ch == "}"]
-    for start in reversed(starts):
-        for end in reversed(ends):
-            if end <= start:
-                break
-            try:
-                parsed = json.loads(raw_text[start : end + 1])
-            except ValueError:
-                continue
-            if isinstance(parsed, dict):
-                return parsed
-    return None
+_extract_json_dict = _common.extract_json_object
 
 
 def parse_stretch_hint(

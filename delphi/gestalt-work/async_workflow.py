@@ -7,6 +7,7 @@ Main Agent for final code integration and `finish`.
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import importlib.util
 import json
@@ -36,6 +37,7 @@ def _load_common() -> Any:
 
 _common = _load_common()
 _base = _common._base
+_POLICY_PATH = Path(__file__).resolve().with_name("policy.md")
 
 ASYNC_WORKER_SCHEMA = _base.schema_obj(
     {"status": _base.schema_enum(("completed", "partial", "blocked")), "file_path": _base.SCHEMA_STR, "summary": _base.SCHEMA_STR, "body": _base.SCHEMA_STR},
@@ -62,6 +64,32 @@ def _worker_task_override(args: dict[str, Any], agent_id: str, index: int) -> st
     return val.strip() if isinstance(val, str) and val.strip() else None
 
 
+def _reconcile_prepared_instructions(
+    existing: dict[str, Any],
+    *,
+    goal: str,
+    project: Path,
+    run_id: str,
+    task_override: str | None,
+) -> str:
+    policy = _POLICY_PATH.read_text(encoding="utf-8") if _POLICY_PATH.is_file() else ""
+    receipt_path = str(existing.get("receipt_path") or "")
+    worker_dir = Path(receipt_path).parent if receipt_path else Path(str(existing.get("file_path") or "")).parent
+    call_json = worker_dir / "call.json"
+    cli_hint = f"\nFallback CLI call JSON: {call_json}\n" if call_json.is_file() else ""
+    task_line = f"\nCurrent focused contribution: {task_override}\n" if task_override else ""
+    return (
+        f"# Gestalt-Work: {existing['agent_id']}\n\nOriginal task:\n{goal}\n\n"
+        f"{policy}\n"
+        f"Run ID: {run_id}\n"
+        f"Shared source project: {project}\n"
+        f"Private workspace: {existing.get('workspace', '')}\n"
+        f"Scratch notes: {existing.get('scratch', '')}\n"
+        f"Complete contribution: {existing.get('file_path', '')}\n"
+        f"{cli_hint}{task_line}"
+    )
+
+
 def _build_worker_prompt(prep: dict[str, Any]) -> str:
     return (
         f"{prep['instructions']}\n"
@@ -74,11 +102,12 @@ def _build_worker_prompt(prep: dict[str, Any]) -> str:
 
 
 def _fallback_body(result: Any, agent_id: str) -> str:
+    data = _base.as_dict(result)
+    if isinstance(data.get("body"), str) and data["body"].strip():
+        return data["body"].rstrip() + "\n"
+    if isinstance(data.get("summary"), str) and data["summary"].strip():
+        return f"# {agent_id} Contribution (Recovered from Final Reply)\n\n{data['summary'].strip()}\n"
     if isinstance(result, dict):
-        if isinstance(result.get("body"), str) and result["body"].strip():
-            return result["body"].rstrip() + "\n"
-        if isinstance(result.get("summary"), str) and result["summary"].strip():
-            return f"# {agent_id} Contribution (Recovered from Final Reply)\n\n{result['summary'].strip()}\n"
         return f"# {agent_id} Contribution (Recovered)\n\n```json\n{json.dumps(result, indent=2, ensure_ascii=False)}\n```\n"
     text = str(result or "").strip()
     return f"{text}\n" if text else f"# {agent_id} Contribution (Recovered)\n\nWorker finished without a written file or text body.\n"
@@ -123,56 +152,139 @@ async def run_async_workflow(
         if initial.get("status") != "active":
             raise RuntimeError(f"Run {run_id} is not active (status={initial.get('status')!r})")
 
-        existing_by_id = {str(w["agent_id"]): w for w in (initial.get("workers") or []) if isinstance(w, dict) and w.get("agent_id")}
+        init_index = _common.load_index_json(initial.get("index_path"))
+        init_run_meta = init_index.get("run") if isinstance(init_index.get("run"), dict) else {}
+        init_goal = str(init_run_meta.get("goal") or initial.get("goal") or "")
+        init_workers = init_index.get("workers") if isinstance(init_index.get("workers"), list) else (initial.get("workers") or [])
+        existing_by_id = {str(w["agent_id"]): w for w in init_workers if isinstance(w, dict) and w.get("agent_id")}
         prepared: list[dict[str, Any]] = []
         prior_records: list[dict[str, Any]] = []
         for idx in range(int(initial.get("worker_count") or 2)):
             agent_id = f"worker-{idx + 1}"
             existing = existing_by_id.get(agent_id)
-            if existing and existing.get("status") in {"ended", "failed", "cancelled", "not_started"}:
-                prior_records.append(_worker_record(agent_id, str(existing["status"]), existing, summary="Previously terminated before workflow run."))
-                continue
-            prep = await bridge.prepare_worker(agent_id, task=_worker_task_override(args, agent_id, idx))
+            task_override = _worker_task_override(args, agent_id, idx)
+            if existing:
+                w_status = str(existing.get("status") or "")
+                if w_status in {"ended", "failed", "cancelled", "not_started"}:
+                    prior_records.append(_worker_record(agent_id, w_status, existing, summary="Previously terminated before workflow run."))
+                    continue
+                if w_status == "prepared":
+                    prepared.append(
+                        {
+                            **existing,
+                            "instructions": _reconcile_prepared_instructions(
+                                existing,
+                                goal=init_goal,
+                                project=project,
+                                run_id=run_id,
+                                task_override=task_override,
+                            ),
+                        }
+                    )
+                    continue
+                if w_status == "running":
+                    if _base.has_nonempty_file(existing.get("file_path")):
+                        await bridge.record(agent_id, "ended")
+                        await bridge.release_abandoned(agent_id)
+                        prior_records.append(
+                            _worker_record(agent_id, "ended", existing, summary="Recovered deliverable from previously running worker.")
+                        )
+                    else:
+                        await bridge.record(agent_id, "failed")
+                        await bridge.release_abandoned(agent_id)
+                        prior_records.append(
+                            _worker_record(agent_id, "failed", existing, summary="Reconciled abandoned running worker from prior interrupted run.")
+                        )
+                    continue
+            prep = await bridge.prepare_worker(agent_id, task=task_override)
             if not prep.get("ok"):
                 raise RuntimeError(f"prepare({agent_id}) failed: {prep.get('error')}")
             prepared.append(prep)
 
-        log(f"Prepared {len(prepared)} async_collaboration worker(s) for {run_id} (skipped {len(prior_records)} terminal)")
+        log(f"Prepared {len(prepared)} async_collaboration worker(s) for {run_id} (reused/skipped {len(prior_records)} prior)")
 
         async def _run_worker(prep: dict[str, Any]) -> dict[str, Any]:
             agent_id, file_path = str(prep["agent_id"]), str(prep["file_path"])
-            rec = await bridge.record(agent_id, "started", host_agent_id=f"wf:{conversation_id}:{step_index}:{agent_id}"[:1024])
-            if not rec.get("ok"):
-                await bridge.record(agent_id, "not_started")
-                return _worker_record(agent_id, "not_started", prep, error=str(rec.get("error") or "record(started) failed")[:300])
-
+            started = False
+            terminal_status: str | None = None
             fallback_written = False
             try:
+                rec = await bridge.record(agent_id, "started", host_agent_id=f"wf:{conversation_id}:{step_index}:{agent_id}"[:1024])
+                if not rec.get("ok"):
+                    terminal_status = "not_started"
+                    return _worker_record(agent_id, "not_started", prep, error=str(rec.get("error") or "record(started) failed")[:300])
+                started = True
                 worker_out = await _base.await_agent_handle(
                     agent(prompt=_build_worker_prompt(prep), schema=ASYNC_WORKER_SCHEMA, role=f"Gestalt {agent_id}", type_name="self", workspace="inherit", model=model)
                 )
-                if _base.ensure_delivery_file(file_path, worker_out, fallback_text=_fallback_body(worker_out, agent_id)):
+                parsed_out = _base.as_dict(worker_out)
+                if _base.ensure_delivery_file(file_path, parsed_out, fallback_text=_fallback_body(parsed_out, agent_id)):
                     fallback_written = True
                     log(f"[{agent_id}] wrote write-failure fallback deliverable to {file_path}")
-                await bridge.record(agent_id, "ended")
-                await bridge.release_abandoned(agent_id)
-                is_dict = isinstance(worker_out, dict)
+                terminal_status = "ended"
                 return _worker_record(
                     agent_id,
                     "ended",
                     prep,
                     fallback_written=fallback_written,
-                    summary=str(worker_out.get("summary") or "").strip() if is_dict else str(worker_out or "").strip()[:300],
-                    worker_status=str(worker_out.get("status") or "completed") if is_dict else "completed",
+                    summary=str(parsed_out.get("summary") or "").strip()[:300],
+                    worker_status=str(parsed_out.get("status") or "completed"),
                 )
+            except asyncio.CancelledError:
+                terminal_status = "cancelled" if started else "not_started"
+                raise
             except Exception as exc:
-                await bridge.record(agent_id, "failed")
-                await bridge.release_abandoned(agent_id)
+                terminal_status = "failed" if started else "not_started"
                 log(f"[{agent_id}] failed: {exc}")
-                return _worker_record(agent_id, "failed", prep, fallback_written=fallback_written, error=str(exc)[:300])
+                return _worker_record(agent_id, terminal_status, prep, fallback_written=fallback_written, error=str(exc)[:300])
+            finally:
+                final_st = terminal_status or ("failed" if started else "not_started")
+                try:
+                    rec_end = await bridge.record(agent_id, final_st)
+                    if not rec_end.get("ok") and final_st == "not_started":
+                        await bridge.record(agent_id, "cancelled")
+                        await bridge.release_abandoned(agent_id)
+                    elif started:
+                        await bridge.release_abandoned(agent_id)
+                except Exception as cleanup_exc:
+                    log(f"[{agent_id}] cleanup warning: {cleanup_exc}")
 
         phase("Collaborate")
-        worker_records = prior_records + await _base.run_parallel(parallel, prepared, _run_worker)
+        if parallel is not None:
+            try:
+                worker_records = prior_records + await _base.run_parallel(parallel, prepared, _run_worker)
+            except asyncio.CancelledError:
+                try:
+                    st_cancel = await bridge.status()
+                    if st_cancel.get("ok"):
+                        by_id = {
+                            str(w["agent_id"]): w
+                            for w in (st_cancel.get("workers") or [])
+                            if isinstance(w, dict) and w.get("agent_id")
+                        }
+                        for prep_item in prepared:
+                            aid = str(prep_item["agent_id"])
+                            w_st = str((by_id.get(aid) or {}).get("status") or "")
+                            if w_st == "running":
+                                await bridge.record(aid, "cancelled")
+                                await bridge.release_abandoned(aid)
+                            elif w_st == "prepared":
+                                await bridge.record(aid, "not_started")
+                            elif w_st in {"cancelled", "failed", "ended"}:
+                                await bridge.release_abandoned(aid)
+                except Exception as cancel_exc:
+                    log(f"Cancellation cleanup warning: {cancel_exc}")
+                raise
+        else:
+            worker_tasks = [asyncio.create_task(_run_worker(p)) for p in prepared]
+            try:
+                worker_records = prior_records + list(await asyncio.gather(*worker_tasks))
+            except BaseException:
+                for task in worker_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*worker_tasks, return_exceptions=True)
+                raise
 
         phase("Collect")
         refreshed = await _common.cleanup_unfinished_workers(bridge, await bridge.status(), release_abandoned=True)
@@ -199,16 +311,21 @@ async def run_async_workflow(
             if (d := deliveries_by_agent.get(rec["agent_id"])) and d.get("success")
         ]
 
-        tasks = [t for t in (post_status.get("tasks") or []) if isinstance(t, dict)]
-        completed_tasks = [{k: t.get(k) for k in ("task_id", "title", "owner")} for t in tasks if t.get("state") == "completed"]
-        open_tasks = [{k: t.get(k) for k in ("task_id", "title", "state", "owner")} for t in tasks if t.get("state") != "completed"]
+        index_data = _common.load_index_json(post_status.get("index_path") or initial.get("index_path"))
+        raw_tasks = index_data.get("tasks") if isinstance(index_data.get("tasks"), list) else (post_status.get("tasks") or [])
+        tasks = [t for t in raw_tasks if isinstance(t, dict)]
+        completed_tasks = [{k: t.get(k) for k in ("task_id", "title", "owner")} for t in tasks if t.get("state") == "done"]
+        open_tasks = [{k: t.get(k) for k in ("task_id", "title", "state", "owner")} for t in tasks if t.get("state") != "done"]
+        run_meta = index_data.get("run") if isinstance(index_data.get("run"), dict) else {}
+        goal_text = str(run_meta.get("goal") or init_goal or post_status.get("goal") or "")
+        publications = index_data.get("publications") if isinstance(index_data.get("publications"), list) else (post_status.get("publications") or [])
 
         handoff: dict[str, Any] = {
             "ok": bool(collection.get("ok", True)) and bool(collection.get("success", True)) and all(r["status"] == "ended" for r in worker_records),
             "mode": "async_collaboration",
             "run_id": run_id,
             "project": str(project),
-            "goal": str(post_status.get("goal") or initial.get("goal") or ""),
+            "goal": goal_text,
             "workers": worker_records,
             "collection": {
                 "ok": bool(collection.get("ok", True)),
@@ -218,7 +335,7 @@ async def run_async_workflow(
             "deliverables": deliverables,
             "completed_tasks": completed_tasks,
             "open_tasks": open_tasks,
-            "publication_count": len(post_status.get("publications") or []),
+            "publication_count": len(publications),
             "next_step": (
                 "Review collected deliverables, integrate approved edits into the shared project workspace, "
                 "and call ka_delphi(workflow='gestalt_work', action='finish', ...) with your final report."

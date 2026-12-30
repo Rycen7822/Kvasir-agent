@@ -12,6 +12,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shlex
+import sqlite3
 import sys
 import tempfile
 import time
@@ -44,11 +45,9 @@ _referee = _common.load_sibling_module(__file__, "_gestalt_work_referee", "refer
 MAX_CONSECUTIVE_FAILURES = _common.MAX_CONSECUTIVE_FAILURES
 DEFAULT_STAGGER_SLICE_SECONDS = _common.DEFAULT_STAGGER_SLICE_SECONDS
 DEFAULT_PAUSE_POLL_SECONDS = _common.DEFAULT_PAUSE_POLL_SECONDS
-_atomic_write_text = _common.atomic_write_text
 _append_jsonl = _common.append_jsonl
 _load_index_json = _common.load_index_json
 _initial_slot_generations = _common.initial_slot_generations
-_resolve_python_bin = _common.resolve_python_bin
 
 
 WORKER_RETIRE_SCHEMA: dict[str, Any] = {
@@ -626,11 +625,84 @@ def render_hard_final_md(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _find_worker_row(status_view: dict[str, Any], agent_id: str) -> dict[str, Any] | None:
+def _find_worker_row(
+    status_view: dict[str, Any],
+    agent_id: str,
+    index_data: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     for worker in status_view.get("workers") or []:
-        if worker.get("agent_id") == agent_id:
+        if isinstance(worker, dict) and worker.get("agent_id") == agent_id:
             return worker
+    if isinstance(index_data, dict):
+        for worker in index_data.get("workers") or []:
+            if isinstance(worker, dict) and worker.get("agent_id") == agent_id:
+                return worker
     return None
+
+
+def _agent_made_commit_progress(post: dict[str, Any], agent_id: str) -> bool:
+    if not post.get("ok"):
+        return False
+    for ev in post.get("events") or []:
+        if (
+            isinstance(ev, dict)
+            and ev.get("kind") == "code_merged"
+            and (ev.get("actor") == agent_id or ev.get("agent_id") == agent_id)
+        ):
+            return True
+    git_prog = post.get("git_progress")
+    if isinstance(git_prog, dict):
+        for commit in git_prog.get("recent_commits") or []:
+            if isinstance(commit, dict) and commit.get("author") == agent_id:
+                return True
+    return False
+
+
+def _persist_worker_retired_reason(
+    state_dir: Path,
+    run_id: str,
+    agent_id: str,
+    reason: str,
+) -> None:
+    db_path = state_dir / "gestalt-work" / "state.sqlite3"
+    if not db_path.is_file():
+        return
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(db_path, timeout=30.0, isolation_level=None)
+        conn.execute("begin immediate")
+        conn.execute(
+            "update workers set retired_reason=? where run_id=? and agent_id=?",
+            (reason, run_id, agent_id),
+        )
+        conn.execute("commit")
+    except (sqlite3.Error, OSError):
+        if conn is not None:
+            try:
+                conn.execute("rollback")
+            except sqlite3.Error:
+                pass
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _format_referee_event(ev: dict[str, Any]) -> str:
+    kind = str(ev.get("kind") or "event")
+    if kind == "verify_failed":
+        detail = (
+            f"returncode={ev.get('returncode')} timed_out={bool(ev.get('timed_out'))} "
+            f"task={ev.get('task_id') or '-'}"
+        )
+    elif kind == "merge_needs_rebase":
+        conflicts = ", ".join(str(x) for x in (ev.get("conflicting_files") or [])[:6]) or "none"
+        overlaps = ", ".join(str(x) for x in (ev.get("overlapping_files") or [])[:6]) or "none"
+        detail = f"conflicts=[{conflicts}] overlap=[{overlaps}] task={ev.get('task_id') or '-'}"
+    elif kind == "code_merged":
+        detail = f"commit={str(ev.get('commit') or '-')[:12]} task={ev.get('task_id') or '-'}"
+    else:
+        detail = str(ev.get("summary") or ev.get("title") or ev.get("task_id") or "")
+    return f"- [{kind}] {_referee.sanitize_snippet(detail, max_chars=180)}"
 
 
 def _build_referee_activity_digest(
@@ -646,7 +718,8 @@ def _build_referee_activity_digest(
     lines: list[str] = []
     phase_now = str(live_status.get("phase", "exploring"))
     gen_stats = live_status.get("generation_stats") or {}
-    worker_row = _find_worker_row(live_status, agent_id) or {}
+    index_data = _load_index_json(live_status.get("index_path"))
+    worker_row = _find_worker_row(live_status, agent_id, index_data) or {}
     worker_done = int(worker_row.get("tasks_completed", 0))
     ready_ids = live_status.get("ready_task_ids") or []
     open_sugs = live_status.get("open_suggestions") or []
@@ -671,7 +744,6 @@ def _build_referee_activity_digest(
     else:
         lines.append("Claimed task: (none)")
 
-    index_data = _load_index_json(live_status.get("index_path"))
     pubs = [
         pub
         for pub in (index_data.get("publications") or [])
@@ -683,21 +755,24 @@ def _build_referee_activity_digest(
             summary = _referee.sanitize_snippet(str(pub.get("summary") or ""), max_chars=200)
             lines.append(f"- [{pub.get('kind', 'NOTE')}] task=`{pub.get('task_id') or '-'}`: {summary}")
     else:
-        events = [
-            ev
-            for ev in (live_status.get("events") or [])
-            if isinstance(ev, dict) and ev.get("actor") == agent_id
-        ]
-        if events:
-            lines.append(f"Recent board events by `{agent_id}` ({len(events)}):")
-            for ev in events[-6:]:
-                summary = _referee.sanitize_snippet(
-                    str(ev.get("summary") or ev.get("title") or ev.get("task_id") or ""),
-                    max_chars=180,
-                )
-                lines.append(f"- [{ev.get('kind', 'event')}] {summary}")
-        else:
-            lines.append(f"Recent publications by `{agent_id}`: (none)")
+        lines.append(f"Recent publications by `{agent_id}`: (none)")
+
+    events = [
+        ev
+        for ev in (live_status.get("events") or [])
+        if isinstance(ev, dict) and ev.get("actor") == agent_id
+    ]
+    if events:
+        vf_count = sum(1 for ev in events if ev.get("kind") == "verify_failed")
+        mr_count = sum(1 for ev in events if ev.get("kind") == "merge_needs_rebase")
+        loop_note = (
+            f" (verify_failed={vf_count}, merge_needs_rebase={mr_count})"
+            if (vf_count or mr_count)
+            else ""
+        )
+        lines.append(f"Recent board events by `{agent_id}` ({len(events)}){loop_note}:")
+        for ev in events[-8:]:
+            lines.append(_format_referee_event(ev))
 
     if live_git and live_git.get("ok"):
         commit_count = int(live_git.get("commit_count", 0))
@@ -719,7 +794,7 @@ def _compute_actionable_demand(
     status_view: dict[str, Any],
     *,
     has_active_peers: bool,
-    any_gen_started: bool,
+    bootstrap_done: bool,
 ) -> tuple[int, int, int]:
     """Return (actionable_demand, ready_count, orphaned_suggestion_count)."""
     gen_stats = status_view.get("generation_stats") or {}
@@ -752,7 +827,7 @@ def _compute_actionable_demand(
 
     if total_tasks == 0:
         no_live_peers = not has_active_peers and int(gen_stats.get("active_slots", 0)) == 0
-        demand = 1 if (not any_gen_started and no_live_peers) else orphaned_suggestions
+        demand = 1 if (not bootstrap_done and no_live_peers) else orphaned_suggestions
         return demand, ready_count, orphaned_suggestions
     return ready_count + orphaned_suggestions, ready_count, orphaned_suggestions
 
@@ -837,7 +912,8 @@ async def run_hard_workflow(
         referee_interval_seconds = int(config.get("referee_interval_seconds", _referee.DEFAULT_REFEREE_INTERVAL_SECONDS))
         plateau_threshold = int(config.get("plateau_threshold", _referee.DEFAULT_PLATEAU_THRESHOLD))
         worker_home_isolation = bool(config.get("worker_home_isolation", True))
-        initial_gen_by_slot = _initial_slot_generations(init_status.get("workers") or [])
+        init_workers = init_index.get("workers") or init_status.get("workers") or []
+        initial_gen_by_slot = _initial_slot_generations(init_workers)
         effective_wake_poll = (
             float(wake_poll_seconds)
             if wake_poll_seconds is not None and wake_poll_seconds > 0
@@ -846,9 +922,18 @@ async def run_hard_workflow(
         dispatch_lock = asyncio.Lock()
         wake_state: dict[str, Any] = {"event": asyncio.Event()}
         active_agent_by_slot: dict[int, str] = {}
+        init_gen_stats = init_status.get("generation_stats") or {}
+        init_total_tasks = int(init_gen_stats.get("completed_tasks", 0)) + int(init_gen_stats.get("open_tasks", 0))
+        had_clean_prior_gen = any(
+            isinstance(w, dict)
+            and str(w.get("status") or "") == "ended"
+            and str(w.get("retired_reason") or "") not in {"blocked", "handoff", "plateau_reset"}
+            for w in init_workers
+        )
         fleet_state: dict[str, Any] = {
-            "any_gen_started": bool(initial_gen_by_slot),
+            "bootstrap_done": bool(had_clean_prior_gen or init_total_tasks > 0),
             "base_slots_alive": starting_workers,
+            "blocked_exits": 0,
         }
 
         def _notify_wake() -> None:
@@ -866,10 +951,11 @@ async def run_hard_workflow(
             try:
                 return await _run_slot_loop(slot_idx, is_reserve)
             finally:
-                if not is_reserve:
-                    async with dispatch_lock:
+                async with dispatch_lock:
+                    active_agent_by_slot.pop(slot_idx, None)
+                    if not is_reserve:
                         fleet_state["base_slots_alive"] = max(0, int(fleet_state["base_slots_alive"]) - 1)
-                        _notify_wake()
+                    _notify_wake()
 
         async def _run_slot_loop(slot_idx: int, is_reserve: bool) -> dict[str, Any]:
             if not is_reserve:
@@ -888,22 +974,25 @@ async def run_hard_workflow(
             failed_generations = 0
             referee_resets = 0
             consecutive_failures = 0
+            dispatch_failures = 0
             consecutive_blocked = 0
-            last_blocked_progress: tuple[int, int] | None = None
+            last_blocked_completed: int | None = None
             slot_consecutive_stalls = 0
             stop_reason = "completed"
 
             while True:
                 wait_event: asyncio.Event | None = None
                 sleep_seconds: float | None = None
+                recheck_now = False
                 claimed_ticket: dict[str, Any] | None = None
+                prep: dict[str, Any] | None = None
 
                 async with dispatch_lock:
                     st = await bridge.status()
                     if not st.get("ok"):
-                        consecutive_failures += 1
-                        log(f"[slot {slot_idx}] status read failed ({consecutive_failures}): {st.get('error')}")
-                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        dispatch_failures += 1
+                        log(f"[slot {slot_idx}] status read failed ({dispatch_failures}): {st.get('error')}")
+                        if dispatch_failures >= MAX_CONSECUTIVE_FAILURES:
                             stop_reason = "status_error"
                             break
                         sleep_seconds = min(pause_poll_seconds, 2.0)
@@ -916,6 +1005,7 @@ async def run_hard_workflow(
                             stop_reason = cur_phase
                             break
                         if cur_phase == "paused":
+                            dispatch_failures = 0
                             sleep_seconds = pause_poll_seconds
                         else:
                             gen_stats = st.get("generation_stats") or {}
@@ -923,32 +1013,86 @@ async def run_hard_workflow(
                                 stop_reason = "budget_exhausted"
                                 break
 
+                            total_tasks_now = int(gen_stats.get("completed_tasks", 0)) + int(
+                                gen_stats.get("open_tasks", 0)
+                            )
+                            if total_tasks_now > 0:
+                                fleet_state["bootstrap_done"] = True
+
                             demand, _, _ = _compute_actionable_demand(
                                 st,
                                 has_active_peers=bool(active_agent_by_slot),
-                                any_gen_started=bool(fleet_state["any_gen_started"]),
+                                bootstrap_done=bool(fleet_state["bootstrap_done"]),
                             )
                             effective_demand = max(0, demand - _count_unclaimed_active_slots(st, active_agent_by_slot))
                             open_recruit_count = int(gen_stats.get("open_recruit_count", 0))
-                            peers_running = bool(active_agent_by_slot) or int(gen_stats.get("active_slots", 0)) > 0
+                            active_slots_db = int(gen_stats.get("active_slots", 0))
+                            peers_running = bool(active_agent_by_slot) or active_slots_db > 0
                             next_agent_id = f"s{slot_idx}-g{gen + 1}"
 
-                            should_claim_recruit = open_recruit_count > 0 and (is_reserve or effective_demand == 0)
+                            should_claim_recruit = open_recruit_count > 0 and active_slots_db < worker_count
                             if should_claim_recruit:
                                 rec_claim = await bridge.claim_recruit(next_agent_id)
-                                if rec_claim.get("ok") and rec_claim.get("claimed"):
+                                if not rec_claim.get("ok"):
+                                    dispatch_failures += 1
+                                    log(
+                                        f"[slot {slot_idx}] claim_recruit failed ({dispatch_failures}): "
+                                        f"{rec_claim.get('error')}"
+                                    )
+                                    if dispatch_failures >= MAX_CONSECUTIVE_FAILURES:
+                                        stop_reason = "recruit_error"
+                                        break
+                                    sleep_seconds = min(pause_poll_seconds, 2.0)
+                                elif rec_claim.get("claimed"):
+                                    dispatch_failures = 0
                                     claimed_ticket = rec_claim.get("ticket")
+                                    prep = await bridge.prepare(next_agent_id, followup_of=prev_agent_id)
+                                    if not prep.get("ok"):
+                                        log(
+                                            f"[slot {slot_idx}] prepare({next_agent_id}) stopped gracefully: "
+                                            f"{prep.get('error')}"
+                                        )
+                                        stop_reason = "prepare_stopped"
+                                        break
                                     active_agent_by_slot[slot_idx] = next_agent_id
-                                    fleet_state["any_gen_started"] = True
-                                elif not peers_running and demand == 0:
+                                elif (
+                                    not peers_running
+                                    and demand == 0
+                                    and (
+                                        not is_reserve
+                                        or int(fleet_state["base_slots_alive"]) == 0
+                                        or bool(fleet_state["bootstrap_done"])
+                                    )
+                                ):
                                     stop_reason = "quiescent"
                                     _notify_wake()
                                     break
+                                elif (
+                                    not is_reserve
+                                    and effective_demand > 0
+                                    and int(
+                                        ((rec_claim.get("view") or {}).get("generation_stats") or {}).get(
+                                            "open_recruit_count", 1
+                                        )
+                                    )
+                                    == 0
+                                ):
+                                    dispatch_failures = 0
+                                    recheck_now = True
                                 else:
+                                    dispatch_failures = 0
                                     wait_event = wake_state["event"]
-                            elif not is_reserve and effective_demand > 0:
+                            elif not is_reserve and effective_demand > 0 and active_slots_db < worker_count:
+                                dispatch_failures = 0
+                                prep = await bridge.prepare(next_agent_id, followup_of=prev_agent_id)
+                                if not prep.get("ok"):
+                                    log(
+                                        f"[slot {slot_idx}] prepare({next_agent_id}) stopped gracefully: "
+                                        f"{prep.get('error')}"
+                                    )
+                                    stop_reason = "prepare_stopped"
+                                    break
                                 active_agent_by_slot[slot_idx] = next_agent_id
-                                fleet_state["any_gen_started"] = True
                             elif (
                                 not peers_running
                                 and open_recruit_count == 0
@@ -956,8 +1100,10 @@ async def run_hard_workflow(
                                     (not is_reserve and demand == 0)
                                     or (
                                         is_reserve
-                                        and bool(fleet_state["any_gen_started"])
-                                        and (demand == 0 or int(fleet_state["base_slots_alive"]) == 0)
+                                        and (
+                                            int(fleet_state["base_slots_alive"]) == 0
+                                            or (bool(fleet_state["bootstrap_done"]) and demand == 0)
+                                        )
                                     )
                                 )
                             ):
@@ -965,8 +1111,11 @@ async def run_hard_workflow(
                                 _notify_wake()
                                 break
                             else:
+                                dispatch_failures = 0
                                 wait_event = wake_state["event"]
 
+                if recheck_now:
+                    continue
                 if sleep_seconds is not None:
                     await asyncio.sleep(sleep_seconds)
                     continue
@@ -976,6 +1125,8 @@ async def run_hard_workflow(
                     except asyncio.TimeoutError:
                         pass
                     continue
+                if prep is None:
+                    continue
 
                 gen += 1
                 agent_id = f"s{slot_idx}-g{gen}"
@@ -984,7 +1135,6 @@ async def run_hard_workflow(
                 worktree_created = False
                 had_exception = False
                 referee_triggered_reset = False
-                referee_reset_reason: str | None = None
                 outcome = "failed"
                 done_ids: list[str] = []
                 commits: list[str] = []
@@ -994,19 +1144,9 @@ async def run_hard_workflow(
                     gen_start_commits = max(gen_start_commits, int(st["git_progress"].get("commit_count", 0)))
                 isolated_home_root = project / ".work" / "gestalt-work" / run_id / "homes" / agent_id
                 isolated_home: Any | None = None
-                worker_task: asyncio.Task[Any] | None = None
-                watchdog_task: asyncio.Task[Any] | None = None
-
-                prep = await bridge.prepare(agent_id, followup_of=prev_agent_id)
-                if not prep.get("ok"):
-                    await _release_slot(slot_idx)
-                    log(f"[slot {slot_idx}] prepare({agent_id}) stopped gracefully: {prep.get('error')}")
-                    stop_reason = "prepare_stopped"
-                    break
-
-                repo_dir = str(prep["workspace"])
 
                 try:
+                    repo_dir = str(prep["workspace"])
                     if workspace_mode == "git":
                         wt = await bridge.worktree_create(agent_id)
                         if not wt.get("ok"):
@@ -1046,170 +1186,113 @@ async def run_hard_workflow(
                         model=model,
                     )
 
-                    worker_task = asyncio.create_task(_common.await_agent_handle(worker_agent))
+                    referee_events_path = run_dir / "workers" / agent_id / "referee_events.jsonl"
+                    first_check_delay = _referee.min_elapsed_before_referee(
+                        referee_interval_seconds, slot_consecutive_stalls
+                    )
 
-                    if referee_enabled and referee_interval_seconds > 0:
-                        referee_events_path = run_dir / "workers" / agent_id / "referee_events.jsonl"
-                        first_check_delay = _referee.min_elapsed_before_referee(
-                            referee_interval_seconds, slot_consecutive_stalls
+                    async def _check_hard_referee(check_idx: int, elapsed_now: float) -> dict[str, Any] | None:
+                        live_status = await bridge.status()
+                        if not live_status.get("ok"):
+                            log(
+                                f"[{agent_id}] plateau referee status read failed "
+                                f"(check #{check_idx}, ignored): {live_status.get('error')}"
+                            )
+                            return None
+                        live_git: dict[str, Any] | None = None
+                        if workspace_mode == "git":
+                            git_resp = await bridge.git_status()
+                            if git_resp.get("ok"):
+                                live_git = git_resp
+                        digest = _build_referee_activity_digest(
+                            agent_id=agent_id,
+                            elapsed_seconds=elapsed_now,
+                            consecutive_stalls=slot_consecutive_stalls,
+                            live_status=live_status,
+                            live_git=live_git,
+                            gen_start_commits=gen_start_commits,
                         )
+                        ref_prompt = _referee.build_two_gate_referee_prompt(
+                            mode="hard",
+                            goal=run_goal,
+                            elapsed_seconds=elapsed_now,
+                            activity_digest=digest,
+                            consecutive_stalls=slot_consecutive_stalls,
+                        )
+                        ref_agent = agent(
+                            prompt=ref_prompt,
+                            schema=_referee.REFEREE_VERDICT_SCHEMA,
+                            role=f"Gestalt Referee S{slot_idx}·G{gen}",
+                            type_name="research",
+                            workspace="inherit",
+                            model=model,
+                        )
+                        raw_verdict = await _common.await_agent_handle(ref_agent)
+                        verdict = _referee.parse_referee_verdict(
+                            raw_verdict,
+                            threshold=plateau_threshold,
+                        )
+                        _append_jsonl(
+                            referee_events_path,
+                            {
+                                "timestamp_ns": time.time_ns(),
+                                "run_id": run_id,
+                                "agent_id": agent_id,
+                                "slot": slot_idx,
+                                "generation": gen,
+                                "check_index": check_idx,
+                                "elapsed_seconds": round(elapsed_now, 3),
+                                "consecutive_stalls": slot_consecutive_stalls,
+                                "plateau_score": verdict["plateau_score"],
+                                "threshold": verdict["threshold"],
+                                "decision": verdict["decision"],
+                                "should_reset": verdict["should_reset"],
+                                "reason": verdict["reason"],
+                            },
+                        )
+                        if verdict["should_reset"]:
+                            verdict = {
+                                **verdict,
+                                "reset_reason": f"{verdict['plateau_score']}/{verdict['threshold']}: {verdict['reason']}",
+                            }
+                        return verdict
 
-                        async def _sleep_check(duration: float) -> None:
-                            if duration <= 0:
-                                return
-                            if referee_poll_slice_seconds is None or referee_poll_slice_seconds <= 0:
-                                await asyncio.sleep(duration)
-                                return
-                            deadline = time.monotonic() + duration
-                            while worker_task is not None and not worker_task.done():
-                                remaining = deadline - time.monotonic()
-                                if remaining <= 0:
-                                    break
-                                await asyncio.sleep(min(remaining, referee_poll_slice_seconds))
-
-                        async def _referee_watchdog() -> None:
-                            nonlocal referee_reset_reason
-                            check_idx = 0
-                            while worker_task is not None and not worker_task.done():
-                                if check_idx == 0:
-                                    wait_for = max(0.0, first_check_delay - (time.monotonic() - started_at))
-                                else:
-                                    wait_for = float(referee_interval_seconds)
-                                await _sleep_check(wait_for)
-                                if worker_task.done():
-                                    break
-                                check_idx += 1
-                                try:
-                                    live_status = await bridge.status()
-                                    if not live_status.get("ok"):
-                                        log(
-                                            f"[{agent_id}] plateau referee status read failed "
-                                            f"(check #{check_idx}, ignored): {live_status.get('error')}"
-                                        )
-                                        continue
-                                    live_git: dict[str, Any] | None = None
-                                    if workspace_mode == "git":
-                                        git_resp = await bridge.git_status()
-                                        if git_resp.get("ok"):
-                                            live_git = git_resp
-                                    if worker_task.done():
-                                        break
-                                    elapsed_now = time.monotonic() - started_at
-                                    digest = _build_referee_activity_digest(
-                                        agent_id=agent_id,
-                                        elapsed_seconds=elapsed_now,
-                                        consecutive_stalls=slot_consecutive_stalls,
-                                        live_status=live_status,
-                                        live_git=live_git,
-                                        gen_start_commits=gen_start_commits,
-                                    )
-                                    ref_prompt = _referee.build_two_gate_referee_prompt(
-                                        mode="hard",
-                                        goal=run_goal,
-                                        elapsed_seconds=elapsed_now,
-                                        activity_digest=digest,
-                                        consecutive_stalls=slot_consecutive_stalls,
-                                    )
-                                    ref_agent = agent(
-                                        prompt=ref_prompt,
-                                        schema=_referee.REFEREE_VERDICT_SCHEMA,
-                                        role=f"Gestalt Referee S{slot_idx}·G{gen}",
-                                        type_name="research",
-                                        workspace="inherit",
-                                        model=model,
-                                    )
-                                    raw_verdict = await ref_agent
-                                    verdict = _referee.parse_referee_verdict(
-                                        raw_verdict,
-                                        threshold=plateau_threshold,
-                                    )
-                                    _append_jsonl(
-                                        referee_events_path,
-                                        {
-                                            "timestamp_ns": time.time_ns(),
-                                            "run_id": run_id,
-                                            "agent_id": agent_id,
-                                            "slot": slot_idx,
-                                            "generation": gen,
-                                            "check_index": check_idx,
-                                            "elapsed_seconds": round(elapsed_now, 3),
-                                            "consecutive_stalls": slot_consecutive_stalls,
-                                            "plateau_score": verdict["plateau_score"],
-                                            "threshold": verdict["threshold"],
-                                            "decision": verdict["decision"],
-                                            "should_reset": verdict["should_reset"],
-                                            "reason": verdict["reason"],
-                                        },
-                                    )
-                                    if verdict["should_reset"] and not worker_task.done():
-                                        referee_reset_reason = (
-                                            f"{verdict['plateau_score']}/{verdict['threshold']}: {verdict['reason']}"
-                                        )
-                                        log(
-                                            f"[{agent_id}] plateau referee triggered RESET "
-                                            f"({verdict['plateau_score']}/{verdict['threshold']}): {verdict['reason']}"
-                                        )
-                                        worker_task.cancel()
-                                        break
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception as ref_exc:
-                                    log(
-                                        f"[{agent_id}] plateau referee check #{check_idx} failed "
-                                        f"(ignored): {str(ref_exc)[:200]}"
-                                    )
-
-                        watchdog_task = asyncio.create_task(_referee_watchdog())
-
-                    try:
-                        res = await worker_task
-                    finally:
-                        if watchdog_task is not None:
-                            if not watchdog_task.done():
-                                watchdog_task.cancel()
-                            try:
-                                await watchdog_task
-                            except asyncio.CancelledError:
-                                pass
-                            except Exception as wd_exc:
-                                log(
-                                    f"[{agent_id}] plateau referee watchdog exited with error "
-                                    f"(ignored): {str(wd_exc)[:200]}"
-                                )
-                        if worker_task is not None and not worker_task.done():
-                            worker_task.cancel()
-                            try:
-                                await worker_task
-                            except BaseException:
-                                pass
-
-                    worker_conv_id = getattr(worker_agent, "conversation_id", None)
-                    if isinstance(res, dict):
-                        outcome = str(res.get("outcome") or "completed_slice")
-                        done_ids = [str(x) for x in (res.get("completed_task_ids") or []) if isinstance(x, str)]
-                        commits = [str(x) for x in (res.get("merged_commits") or []) if isinstance(x, str)]
-                    else:
-                        outcome, done_ids, commits = "completed_slice", [], []
-
-                    terminal_status = "ended"
-                    log(
-                        f"[{agent_id}] ended outcome={outcome} tasks={len(done_ids)} "
-                        f"commits={len(commits)} conv={worker_conv_id or '-'}"
+                    res, reset_reason = await _common.run_monitored_worker(
+                        worker_agent,
+                        started_at=started_at,
+                        referee_enabled=referee_enabled,
+                        referee_interval_seconds=float(referee_interval_seconds),
+                        first_check_delay=first_check_delay,
+                        check_referee=_check_hard_referee,
+                        poll_slice_seconds=referee_poll_slice_seconds,
+                        log=log,
+                        label=agent_id,
                     )
-                except asyncio.CancelledError:
-                    current_task = asyncio.current_task()
-                    externally_cancelled = bool(
-                        current_task is not None and getattr(current_task, "cancelling", lambda: 0)() > 0
-                    )
-                    if referee_reset_reason is not None and not externally_cancelled:
+
+                    if reset_reason is not None:
                         referee_triggered_reset = True
                         outcome = "referee_reset"
                         terminal_status = "cancelled" if started else "not_started"
+                        log(f"[{agent_id}] plateau referee triggered RESET ({reset_reason})")
                     else:
-                        had_exception = True
-                        failed_generations += 1
-                        terminal_status = "cancelled" if started else "not_started"
-                        raise
+                        worker_conv_id = getattr(worker_agent, "conversation_id", None)
+                        if isinstance(res, dict):
+                            outcome = str(res.get("outcome") or "completed_slice")
+                            done_ids = [str(x) for x in (res.get("completed_task_ids") or []) if isinstance(x, str)]
+                            commits = [str(x) for x in (res.get("merged_commits") or []) if isinstance(x, str)]
+                        else:
+                            outcome, done_ids, commits = "completed_slice", [], []
+
+                        terminal_status = "ended"
+                        log(
+                            f"[{agent_id}] ended outcome={outcome} tasks={len(done_ids)} "
+                            f"commits={len(commits)} conv={worker_conv_id or '-'}"
+                        )
+                except asyncio.CancelledError:
+                    had_exception = True
+                    failed_generations += 1
+                    terminal_status = "cancelled" if started else "not_started"
+                    raise
                 except Exception as exc:
                     had_exception = True
                     failed_generations += 1
@@ -1218,6 +1301,8 @@ async def run_hard_workflow(
                 finally:
                     try:
                         await bridge.record(agent_id, terminal_status or ("failed" if started else "not_started"))
+                        if referee_triggered_reset and started:
+                            _persist_worker_retired_reason(state_dir, run_id, agent_id, "plateau_reset")
                         if started:
                             rel = await bridge.release_abandoned(agent_id)
                             if rel.get("ok") and rel.get("released_task_ids"):
@@ -1239,12 +1324,23 @@ async def run_hard_workflow(
                     prev_agent_id = agent_id
 
                 post = await bridge.status()
-                worker_row = _find_worker_row(post, agent_id) if post.get("ok") else None
+                post_index = _load_index_json(post.get("index_path")) if post.get("ok") else {}
+                worker_row = _find_worker_row(post, agent_id, post_index) if post.get("ok") else None
                 db_tasks_completed = int((worker_row or {}).get("tasks_completed", 0))
                 post_gen_stats = (post.get("generation_stats") or {}) if post.get("ok") else {}
-                post_commits = int(post_gen_stats.get("merged_commits", gen_start_commits))
                 post_completed_total = int(post_gen_stats.get("completed_tasks", 0))
-                made_commit_progress = post_commits > gen_start_commits or len(commits) > 0
+                post_total_tasks = post_completed_total + int(post_gen_stats.get("open_tasks", 0))
+                made_commit_progress = _agent_made_commit_progress(post, agent_id)
+
+                clean_bootstrap_exit = (
+                    not had_exception
+                    and not referee_triggered_reset
+                    and outcome not in {"blocked", "handoff"}
+                )
+                if post_total_tasks > 0 or clean_bootstrap_exit:
+                    async with dispatch_lock:
+                        fleet_state["bootstrap_done"] = True
+                        _notify_wake()
 
                 if referee_triggered_reset:
                     referee_resets += 1
@@ -1272,19 +1368,21 @@ async def run_hard_workflow(
                             break
                 else:
                     consecutive_failures = 0
+                    if outcome == "blocked":
+                        async with dispatch_lock:
+                            fleet_state["blocked_exits"] = int(fleet_state["blocked_exits"]) + 1
                     if db_tasks_completed > 0 or made_commit_progress:
                         consecutive_blocked = 0
-                        last_blocked_progress = (post_completed_total, post_commits)
+                        last_blocked_completed = post_completed_total
                         if db_tasks_completed > 0:
                             slot_consecutive_stalls = 0
                     else:
                         if outcome == "blocked":
-                            cur_progress = (post_completed_total, post_commits)
-                            if last_blocked_progress is not None and cur_progress != last_blocked_progress:
+                            if last_blocked_completed is not None and post_completed_total != last_blocked_completed:
                                 consecutive_blocked = 1
                             else:
                                 consecutive_blocked += 1
-                            last_blocked_progress = cur_progress
+                            last_blocked_completed = post_completed_total
                             if consecutive_blocked >= MAX_CONSECUTIVE_FAILURES:
                                 log(
                                     f"[slot {slot_idx}] closing slot after {consecutive_blocked} "
@@ -1298,7 +1396,7 @@ async def run_hard_workflow(
                             _compute_actionable_demand(
                                 post,
                                 has_active_peers=bool(active_agent_by_slot),
-                                any_gen_started=True,
+                                bootstrap_done=bool(fleet_state["bootstrap_done"]),
                             )
                             if post.get("ok")
                             else (0, 0, 0)
@@ -1331,28 +1429,18 @@ async def run_hard_workflow(
             f"referee={referee_enabled}({referee_interval_seconds}s@{plateau_threshold}) "
             f"home_isolation={worker_home_isolation}"
         )
-        raw_results = await asyncio.gather(
-            *[slot_loop(i) for i in range(1, worker_count + 1)],
-            return_exceptions=True,
+        slot_results = await _common.gather_slot_results(
+            [slot_loop(i) for i in range(1, worker_count + 1)],
+            error_factory=lambda idx, err: _slot_result(
+                idx, failed_generations=1, stop_reason="slot_exception", error=err
+            ),
+            log=log,
         )
-        slot_results: list[dict[str, Any]] = []
-        for idx, item in enumerate(raw_results, start=1):
-            if isinstance(item, BaseException):
-                log(f"[slot {idx}] slot exited with isolated exception: {str(item)[:300]}")
-                slot_results.append(
-                    _slot_result(idx, failed_generations=1, stop_reason="slot_exception", error=str(item)[:300])
-                )
-            else:
-                slot_results.append(item)
 
         phase("Landing & Summary")
-        final_status = await bridge.status()
-        if not final_status.get("ok"):
-            raise RuntimeError(f"Failed to read final status for {run_id}: {final_status.get('error')}")
-
-        final_status = await _common.cleanup_unfinished_workers(bridge, final_status, release_abandoned=True)
-
-        index_data = _load_index_json(final_status.get("index_path"))
+        final_status, index_data = await _common.load_landing_status(
+            bridge, run_id, release_abandoned=True
+        )
         goal = str((index_data.get("run") or {}).get("goal") or run_goal)
 
         git_info: dict[str, Any] | None = None
@@ -1389,7 +1477,7 @@ async def run_hard_workflow(
                         workspace="inherit",
                         model=model,
                     )
-                    review_res = await reviewer_agent
+                    review_res = await _common.await_agent_handle(reviewer_agent)
                     review_markdown = str(review_res or "").strip() or "_Reviewer returned an empty review._"
                     log("Independent landing reviewer completed")
                 except Exception as exc:
@@ -1403,14 +1491,24 @@ async def run_hard_workflow(
         failed_slots = [
             s
             for s in slot_results
-            if s.get("stop_reason") in {"consecutive_failures", "slot_exception", "status_error"}
+            if s.get("stop_reason") in _common.FAILED_SLOT_STOP_REASONS
         ]
         any_failed_gen = any(int(s.get("failed_generations", 0)) > 0 for s in slot_results)
+        total_referee_resets = sum(int(s.get("referee_resets", 0)) for s in slot_results)
+        any_blocked_exit = (
+            int(fleet_state.get("blocked_exits", 0)) > 0
+            or any(s.get("stop_reason") == "blocked_livelock" for s in slot_results)
+        )
 
         if final_phase == "stopping":
             finish_status = "stopped"
             finish_reason = "Run stopped via phase=stopping."
-        elif open_tasks > 0 or open_suggestions or failed_slots or (completed_tasks == 0 and any_failed_gen):
+        elif (
+            open_tasks > 0
+            or open_suggestions
+            or failed_slots
+            or (completed_tasks == 0 and (any_failed_gen or total_referee_resets > 0 or any_blocked_exit))
+        ):
             finish_status = "partial"
             parts = []
             if open_tasks > 0:
@@ -1419,8 +1517,13 @@ async def run_hard_workflow(
                 parts.append(f"{len(open_suggestions)} unresolved suggestion(s)")
             if failed_slots:
                 parts.append(f"{len(failed_slots)} failed slot(s)")
-            elif completed_tasks == 0 and any_failed_gen:
-                parts.append("generation failures with 0 completed tasks")
+            elif completed_tasks == 0:
+                if any_failed_gen:
+                    parts.append("generation failures with 0 completed tasks")
+                if total_referee_resets > 0:
+                    parts.append("referee resets with 0 completed tasks")
+                if any_blocked_exit:
+                    parts.append("blocked exits with 0 completed tasks")
             finish_reason = "Unresolved work or failures remaining: " + ", ".join(parts) + "."
         else:
             finish_status = "completed"
@@ -1440,24 +1543,17 @@ async def run_hard_workflow(
             slot_results=slot_results,
             review_markdown=review_markdown,
         )
-        _atomic_write_text(hard_final_path, report_md)
+        finish_ok, finish_status, final_delivery_path, finish_error = await _common.finalize_landing(
+            bridge,
+            run_id=run_id,
+            final_status=final_status,
+            report_path=hard_final_path,
+            report_md=report_md,
+            finish_status=finish_status,
+            finish_reason=finish_reason,
+            log=log,
+        )
 
-        final_delivery_path = str(hard_final_path)
-        finish_ok = True
-        finish_error: str | None = None
-        if final_status.get("status") == "active":
-            finish_res = await bridge.finish(hard_final_path, status=finish_status, reason=finish_reason)
-            if finish_res.get("ok"):
-                final_delivery_path = str(finish_res.get("file_path") or hard_final_path)
-            else:
-                finish_ok = False
-                finish_error = str(finish_res.get("error") or "finish failed")
-                log(f"Warning: finish() returned error: {finish_error}")
-        else:
-            log(f"Run {run_id} already finalized with status={final_status.get('status')}; skipped finish()")
-            finish_status = str(final_status.get("status"))
-
-        total_referee_resets = sum(int(s.get("referee_resets", 0)) for s in slot_results)
         summary: dict[str, Any] = {
             "ok": finish_ok,
             "run_id": run_id,

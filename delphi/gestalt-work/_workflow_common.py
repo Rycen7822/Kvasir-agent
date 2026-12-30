@@ -8,11 +8,14 @@ work inside AGY's isolated `run_workflow` runtime with zero duplication.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any
 
 
@@ -52,6 +55,208 @@ MAX_CONSECUTIVE_FAILURES = 2
 DEFAULT_STAGGER_SLICE_SECONDS = 1.0
 DEFAULT_PAUSE_POLL_SECONDS = 5.0
 SLOT_AGENT_RE = re.compile(r"^s(\d+)-g(\d+)$")
+FAILED_SLOT_STOP_REASONS = frozenset(
+    {"consecutive_failures", "slot_exception", "status_error", "recruit_error"}
+)
+
+
+def extract_json_object(text: str) -> dict[str, Any] | None:
+    """Extract the rightmost valid outer JSON object embedded in `text`, or None."""
+    if not isinstance(text, str) or "{" not in text:
+        return None
+    stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            direct = json.loads(stripped)
+            if isinstance(direct, dict):
+                return direct
+        except ValueError:
+            pass
+    decoder = json.JSONDecoder()
+    outer_objects: list[dict[str, Any]] = []
+    covered_until = 0
+    idx = 0
+    length = len(text)
+    while idx < length:
+        start = text.find("{", idx)
+        if start == -1:
+            break
+        if start < covered_until:
+            idx = covered_until
+            continue
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except ValueError:
+            idx = start + 1
+            continue
+        if isinstance(obj, dict):
+            outer_objects.append(obj)
+            covered_until = end
+            idx = end
+        else:
+            idx = start + 1
+    return outer_objects[-1] if outer_objects else None
+
+
+async def run_monitored_worker(
+    worker_handle: Any,
+    *,
+    started_at: float,
+    referee_enabled: bool,
+    referee_interval_seconds: float,
+    first_check_delay: float,
+    check_referee: Callable[[int, float], Any] | None = None,
+    poll_slice_seconds: float | None = None,
+    log: Callable[..., Any] | None = None,
+    label: str = "",
+) -> tuple[Any, str | None]:
+    """Await `worker_handle` under an optional plateau-referee watchdog."""
+    worker_task: asyncio.Task[Any] = asyncio.create_task(await_agent_handle(worker_handle))
+    watchdog_task: asyncio.Task[None] | None = None
+    referee_reset_reason: str | None = None
+
+    async def _sleep_check(duration: float) -> None:
+        if duration <= 0:
+            return
+        if poll_slice_seconds is None or poll_slice_seconds <= 0:
+            await asyncio.sleep(duration)
+            return
+        deadline = time.monotonic() + duration
+        while not worker_task.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(remaining, poll_slice_seconds))
+
+    if referee_enabled and referee_interval_seconds > 0 and check_referee is not None:
+        async def _referee_watchdog() -> None:
+            nonlocal referee_reset_reason
+            check_idx = 0
+            while not worker_task.done():
+                wait_for = (
+                    max(0.0, float(first_check_delay) - (time.monotonic() - started_at))
+                    if check_idx == 0
+                    else max(float(referee_interval_seconds), 0.1)
+                )
+                await _sleep_check(wait_for)
+                if worker_task.done():
+                    break
+                check_idx += 1
+                try:
+                    elapsed_now = time.monotonic() - started_at
+                    verdict = await check_referee(check_idx, elapsed_now)
+                    if worker_task.done() or not isinstance(verdict, dict):
+                        continue
+                    if verdict.get("should_reset") and not worker_task.done():
+                        referee_reset_reason = str(
+                            verdict.get("reset_reason") or verdict.get("reason") or "plateau_reset"
+                        )
+                        worker_task.cancel()
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if log is not None:
+                        tag = f"[{label}] " if label else ""
+                        log(f"{tag}plateau referee check #{check_idx} failed (ignored): {str(exc)[:200]}")
+
+        watchdog_task = asyncio.create_task(_referee_watchdog())
+
+    try:
+        try:
+            res = await worker_task
+            return res, None
+        except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            externally_cancelled = bool(
+                current_task is not None and getattr(current_task, "cancelling", lambda: 0)() > 0
+            )
+            if referee_reset_reason is not None and not externally_cancelled:
+                return None, referee_reset_reason
+            raise
+    finally:
+        if watchdog_task is not None:
+            if not watchdog_task.done():
+                watchdog_task.cancel()
+            try:
+                await watchdog_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as wd_exc:
+                if log is not None:
+                    tag = f"[{label}] " if label else ""
+                    log(f"{tag}plateau referee watchdog exited with error (ignored): {str(wd_exc)[:200]}")
+        if not worker_task.done():
+            worker_task.cancel()
+            try:
+                await worker_task
+            except BaseException:
+                pass
+
+
+async def gather_slot_results(
+    slot_coros: list[Any],
+    *,
+    error_factory: Callable[[int, str], dict[str, Any]],
+    log: Callable[..., Any],
+) -> list[dict[str, Any]]:
+    raw_results = await asyncio.gather(*slot_coros, return_exceptions=True)
+    slot_results: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_results, start=1):
+        if isinstance(item, BaseException):
+            err = str(item)[:300]
+            log(f"[slot {idx}] slot exited with isolated exception: {err}")
+            slot_results.append(error_factory(idx, err))
+        else:
+            slot_results.append(item)
+    return slot_results
+
+
+async def load_landing_status(
+    bridge: Any,
+    run_id: str,
+    *,
+    release_abandoned: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    final_status = await bridge.status()
+    if not final_status.get("ok"):
+        raise RuntimeError(f"Failed to read final status for {run_id}: {final_status.get('error')}")
+    final_status = await cleanup_unfinished_workers(
+        bridge,
+        final_status,
+        release_abandoned=release_abandoned,
+    )
+    index_data = load_index_json(final_status.get("index_path"))
+    return final_status, index_data
+
+
+async def finalize_landing(
+    bridge: Any,
+    *,
+    run_id: str,
+    final_status: dict[str, Any],
+    report_path: Path,
+    report_md: str,
+    finish_status: str,
+    finish_reason: str,
+    log: Callable[..., Any],
+) -> tuple[bool, str, str, str | None]:
+    atomic_write_text(report_path, report_md)
+    final_delivery_path = str(report_path)
+    finish_ok = True
+    finish_error: str | None = None
+    if final_status.get("status") == "active":
+        finish_res = await bridge.finish(report_path, status=finish_status, reason=finish_reason)
+        if finish_res.get("ok"):
+            final_delivery_path = str(finish_res.get("file_path") or report_path)
+        else:
+            finish_ok = False
+            finish_error = str(finish_res.get("error") or "finish failed")
+            log(f"Warning: finish() returned error: {finish_error}")
+    else:
+        log(f"Run {run_id} already finalized with status={final_status.get('status')}; skipped finish()")
+        finish_status = str(final_status.get("status"))
+    return finish_ok, finish_status, final_delivery_path, finish_error
 
 
 def initial_slot_generations(workers: list[dict[str, Any]]) -> dict[int, int]:

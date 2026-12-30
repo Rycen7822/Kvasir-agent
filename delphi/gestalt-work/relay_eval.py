@@ -226,7 +226,20 @@ def _reap_process_group(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
             proc.kill()
         except OSError:
             pass
-        return proc.communicate()
+        try:
+            return proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            return b"", b""
 
 
 def evaluate_clean_overlay(
@@ -292,6 +305,10 @@ def evaluate_clean_overlay(
                 err_bytes.decode("utf-8", errors="replace"),
             )
             raise RuntimeError(f"Evaluator timed out after {timeout_val}s\n{tail}".strip())
+        except BaseException:
+            if proc.poll() is None:
+                _reap_process_group(proc)
+            raise
 
         duration_ms = int(round((time.monotonic() - started) * 1000.0))
         stdout = out_bytes.decode("utf-8", errors="replace")
@@ -574,6 +591,86 @@ def _read_json_file(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _checkpoint_leg_best(
+    host_leg_dir: Path,
+    cand_source: Path,
+    keep_files: list[str],
+    direction: str,
+    *,
+    score: float,
+    keep_hash: str,
+    exact_keep_digest: str,
+    duration_ms: int,
+    elapsed_secs: float | None,
+    allow_checkpoint: bool = True,
+) -> bool:
+    checkpoint_dir = host_leg_dir / "best_candidate"
+    score_path = host_leg_dir / "best_score.json"
+    checkpointed = False
+    with _file_lock(host_leg_dir / "eval.lock"):
+        if allow_checkpoint:
+            prev_saved = _read_json_file(score_path)
+            prev_score = prev_saved.get("score")
+            if prev_score is None or is_better(score, float(prev_score), direction):
+                checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                overlay_keep_files(cand_source, checkpoint_dir, keep_files)
+                _atomic_write_json(
+                    score_path,
+                    {
+                        "score": score,
+                        "keep_hash": keep_hash,
+                        "exact_keep_digest": exact_keep_digest,
+                    },
+                )
+                checkpointed = True
+        _append_jsonl(
+            host_leg_dir / "eval_events.jsonl",
+            {
+                "score": score,
+                "keep_hash": keep_hash,
+                "exact_keep_digest": exact_keep_digest,
+                "improved": checkpointed,
+                "duration_ms": duration_ms,
+                "elapsed_secs": round(elapsed_secs, 3) if elapsed_secs is not None else None,
+                "ts_ns": time.time_ns(),
+            },
+        )
+    return checkpointed
+
+
+def _clear_screening_lead_on_error(
+    store: GestaltStore,
+    run_id: str,
+    relay_dir: Path,
+    *,
+    keep_hash: str,
+    eval_id: str,
+    snapshot_dir: Path,
+) -> None:
+    try:
+        with _file_lock(relay_dir / "relay.lock"):
+            with store.connect(write=True) as conn:
+                run = store._run(conn, run_id)
+                cfg = json.loads(run.get("config_json") or "{}")
+                lead = cfg.get("screening_lead")
+                if isinstance(lead, dict) and (
+                    lead.get("eval_id") == eval_id or lead.get("keep_hash") == keep_hash
+                ):
+                    cfg.pop("screening_lead", None)
+                    conn.execute(
+                        "update runs set config_json=? where run_id=?",
+                        (json.dumps(cfg, sort_keys=True, separators=(",", ":"), ensure_ascii=False), run_id),
+                    )
+                if not snapshot_dir.is_dir() and store._table_exists(conn, "relay_candidates"):
+                    conn.execute(
+                        "delete from relay_candidates where run_id=? and keep_hash=?",
+                        (run_id, keep_hash),
+                    )
+        store.refresh_index(run_id)
+    except Exception:
+        pass
+
+
 def evaluate_relay_candidate(
     project: str | Path,
     run_id: str,
@@ -606,20 +703,24 @@ def evaluate_relay_candidate(
     host_leg_dir.mkdir(parents=True, exist_ok=True)
     verify_scratch.mkdir(parents=True, exist_ok=True)
 
-    temp_override_dir: Path | None = None
+    temp_frozen_dir: Path | None = None
     try:
         if candidate_path is not None:
-            temp_override_dir = _stage_candidate_override(
+            temp_frozen_dir = _stage_candidate_override(
                 Path(candidate_path),
                 work_dir,
                 verify_scratch,
                 keep_files,
             )
-            cand_source = temp_override_dir
         else:
             if not work_dir.is_dir():
                 raise ValueError(f"Worker sandbox does not exist for {agent_id}: {work_dir}")
-            cand_source = work_dir
+            frozen_dir = verify_scratch / f"cand-frozen-{os.getpid()}-{uuid.uuid4().hex[:10]}"
+            force_rmtree(frozen_dir)
+            frozen_dir.mkdir(parents=True, exist_ok=True)
+            temp_frozen_dir = frozen_dir
+            overlay_keep_files(work_dir, frozen_dir, keep_files)
+        cand_source = temp_frozen_dir
 
         eval_res = evaluate_clean_overlay(
             base_dir,
@@ -635,7 +736,6 @@ def evaluate_relay_candidate(
         duration_ms = int(eval_res["duration_ms"])
 
         checkpoint_dir = host_leg_dir / "best_candidate"
-        score_path = host_leg_dir / "best_score.json"
         leg_meta = _read_json_file(host_leg_dir / "leg_meta.json")
         started_ns = leg_meta.get("started_ns")
         elapsed_secs = (
@@ -644,38 +744,25 @@ def evaluate_relay_candidate(
             else None
         )
 
-        checkpointed_leg_best = False
-        with _file_lock(host_leg_dir / "eval.lock"):
-            prev_saved = _read_json_file(score_path)
-            prev_score = prev_saved.get("score")
-            beats_leg_checkpoint = prev_score is None or is_better(score, float(prev_score), direction)
-            if beats_leg_checkpoint:
-                checkpoint_dir.mkdir(parents=True, exist_ok=True)
-                overlay_keep_files(cand_source, checkpoint_dir, keep_files)
-                _atomic_write_json(
-                    score_path,
-                    {
-                        "score": score,
-                        "keep_hash": keep_hash,
-                        "exact_keep_digest": exact_keep_digest,
-                    },
-                )
-                checkpointed_leg_best = True
-            _append_jsonl(
-                host_leg_dir / "eval_events.jsonl",
-                {
-                    "score": score,
-                    "keep_hash": keep_hash,
-                    "exact_keep_digest": exact_keep_digest,
-                    "improved": checkpointed_leg_best,
-                    "duration_ms": duration_ms,
-                    "elapsed_secs": round(elapsed_secs, 3) if elapsed_secs is not None else None,
-                    "ts_ns": time.time_ns(),
-                },
-            )
-
         gate_cfg = config.get("promotion_gate")
         snapshot_dir = relay_dir / "candidates" / keep_hash
+        checkpointed_leg_best = False
+        promotion_decision: dict[str, Any] | None = None
+
+        if not gate_cfg:
+            checkpointed_leg_best = _checkpoint_leg_best(
+                host_leg_dir,
+                cand_source,
+                keep_files,
+                direction,
+                score=score,
+                keep_hash=keep_hash,
+                exact_keep_digest=exact_keep_digest,
+                duration_ms=duration_ms,
+                elapsed_secs=elapsed_secs,
+                allow_checkpoint=True,
+            )
+
         with _file_lock(relay_dir / "relay.lock"):
             rec = store.record_relay_eval(
                 run_id,
@@ -693,11 +780,12 @@ def evaluate_relay_candidate(
                 defer_promotion=bool(gate_cfg),
             )
             pruned_set = set(rec.get("pruned_snapshot_dirs") or [])
-            if rec.get("updated_candidate_snapshot") or (
-                not snapshot_dir.is_dir() and str(snapshot_dir) not in pruned_set
-            ):
-                snapshot_dir.mkdir(parents=True, exist_ok=True)
-                overlay_keep_files(cand_source, snapshot_dir, keep_files)
+            if not (gate_cfg and rec.get("deferred_promotion")):
+                if rec.get("updated_candidate_snapshot") or (
+                    not snapshot_dir.is_dir() and str(snapshot_dir) not in pruned_set
+                ):
+                    snapshot_dir.mkdir(parents=True, exist_ok=True)
+                    overlay_keep_files(cand_source, snapshot_dir, keep_files)
             if rec["improved_global"]:
                 best_dir.mkdir(parents=True, exist_ok=True)
                 overlay_keep_files(cand_source, best_dir, keep_files)
@@ -713,41 +801,97 @@ def evaluate_relay_candidate(
                 if old_dir not in protected_dirs and old_dir.is_relative_to((relay_dir / "candidates").resolve()):
                     force_rmtree(old_dir)
 
-        promotion_decision: dict[str, Any] | None = None
-        if gate_cfg and rec.get("deferred_promotion"):
-            confirm_results: list[dict[str, Any]] = []
-            if not store.relay_pair_deterministic(run_id, keep_hash, exact_keep_digest):
-                for _ in range(int(gate_cfg.get("confirm_runs", 2))):
-                    confirm_results.append(
-                        evaluate_clean_overlay(
-                            base_dir,
-                            cand_source,
-                            keep_files,
-                            eval_cmd,
-                            verify_scratch,
-                            timeout_seconds,
-                        )
-                    )
-            with _file_lock(relay_dir / "relay.lock"):
-                confirmed = store.confirm_relay_promotion(
-                    run_id,
-                    agent_id=agent_id,
-                    slot_idx=slot_idx,
-                    wave=wave,
+        if gate_cfg:
+            if not rec.get("deferred_promotion"):
+                checkpointed_leg_best = _checkpoint_leg_best(
+                    host_leg_dir,
+                    cand_source,
+                    keep_files,
+                    direction,
+                    score=score,
                     keep_hash=keep_hash,
                     exact_keep_digest=exact_keep_digest,
-                    confirm_results=confirm_results,
-                    snapshot_dir=str(snapshot_dir),
-                    direction=direction,
+                    duration_ms=duration_ms,
+                    elapsed_secs=elapsed_secs,
+                    allow_checkpoint=True,
                 )
+            else:
+                confirm_results: list[dict[str, Any]] = []
+                try:
+                    if not store.relay_pair_deterministic(run_id, keep_hash, exact_keep_digest):
+                        for _ in range(int(gate_cfg.get("confirm_runs", 2))):
+                            confirm_results.append(
+                                evaluate_clean_overlay(
+                                    base_dir,
+                                    cand_source,
+                                    keep_files,
+                                    eval_cmd,
+                                    verify_scratch,
+                                    timeout_seconds,
+                                )
+                            )
+                    with _file_lock(relay_dir / "relay.lock"):
+                        confirmed = store.confirm_relay_promotion(
+                            run_id,
+                            agent_id=agent_id,
+                            slot_idx=slot_idx,
+                            wave=wave,
+                            keep_hash=keep_hash,
+                            exact_keep_digest=exact_keep_digest,
+                            confirm_results=confirm_results,
+                            snapshot_dir=str(snapshot_dir),
+                            direction=direction,
+                        )
+                        if confirmed["promoted"]:
+                            snapshot_dir.mkdir(parents=True, exist_ok=True)
+                            overlay_keep_files(cand_source, snapshot_dir, keep_files)
+                            best_dir.mkdir(parents=True, exist_ok=True)
+                            overlay_keep_files(cand_source, best_dir, keep_files)
+                except BaseException:
+                    _clear_screening_lead_on_error(
+                        store,
+                        run_id,
+                        relay_dir,
+                        keep_hash=keep_hash,
+                        eval_id=str(rec["eval_id"]),
+                        snapshot_dir=snapshot_dir,
+                    )
+                    raise
+                promotion_decision = confirmed["decision"]
+                confirmed_score = float(promotion_decision.get("candidate_mean", score))
+                rec["improved_global"] = bool(confirmed["promoted"])
+                rec["incumbent_score"] = confirmed["incumbent_score"]
+                rec["incumbent_hash"] = confirmed["incumbent_hash"]
+                rec["incumbent_agent_id"] = confirmed["incumbent_agent_id"]
                 if confirmed["promoted"]:
-                    best_dir.mkdir(parents=True, exist_ok=True)
-                    overlay_keep_files(cand_source, best_dir, keep_files)
-            rec["improved_global"] = bool(confirmed["promoted"])
-            rec["incumbent_score"] = confirmed["incumbent_score"]
-            rec["incumbent_hash"] = confirmed["incumbent_hash"]
-            rec["incumbent_agent_id"] = confirmed["incumbent_agent_id"]
-            promotion_decision = confirmed["decision"]
+                    checkpointed_leg_best = _checkpoint_leg_best(
+                        host_leg_dir,
+                        cand_source,
+                        keep_files,
+                        direction,
+                        score=confirmed_score,
+                        keep_hash=keep_hash,
+                        exact_keep_digest=exact_keep_digest,
+                        duration_ms=duration_ms,
+                        elapsed_secs=elapsed_secs,
+                        allow_checkpoint=True,
+                    )
+                    rec["score"] = confirmed_score
+                    rec["improved_leg"] = checkpointed_leg_best
+                else:
+                    _checkpoint_leg_best(
+                        host_leg_dir,
+                        cand_source,
+                        keep_files,
+                        direction,
+                        score=confirmed_score,
+                        keep_hash=keep_hash,
+                        exact_keep_digest=exact_keep_digest,
+                        duration_ms=duration_ms,
+                        elapsed_secs=elapsed_secs,
+                        allow_checkpoint=False,
+                    )
+                    rec["improved_leg"] = False
 
         store.refresh_index(run_id)
         out = {
@@ -769,8 +913,8 @@ def evaluate_relay_candidate(
             out["promotion_decision"] = promotion_decision
         return out
     finally:
-        if temp_override_dir is not None:
-            force_rmtree(temp_override_dir)
+        if temp_frozen_dir is not None:
+            force_rmtree(temp_frozen_dir)
 
 
 def _query_leg_eval_stats(
@@ -782,31 +926,41 @@ def _query_leg_eval_stats(
     seed_hash: str | None = None,
     seed_exact_digest: str | None = None,
 ) -> tuple[float | None, int, bool, set[str], set[str], int]:
+    gate_active = False
+    event_rows: list[Any] = []
     with store.connect() as conn:
         cols = store._table_columns(conn, "relay_evals")
-        if "exact_keep_digest" in cols:
-            rows = conn.execute(
-                "select score, improved_global, keep_hash, exact_keep_digest "
-                "from relay_evals where run_id=? and agent_id=?",
-                (run_id, agent_id),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "select score, improved_global, keep_hash, NULL "
-                "from relay_evals where run_id=? and agent_id=?",
+        eval_id_sel = "eval_id" if "eval_id" in cols else "NULL"
+        exact_sel = "exact_keep_digest" if "exact_keep_digest" in cols else "NULL"
+        rows = conn.execute(
+            f"select {eval_id_sel}, score, improved_global, keep_hash, {exact_sel} "
+            "from relay_evals where run_id=? and agent_id=?",
+            (run_id, agent_id),
+        ).fetchall()
+        if rows and store._table_exists(conn, "runs"):
+            run_row = conn.execute("select config_json from runs where run_id=?", (run_id,)).fetchone()
+            if run_row is not None:
+                try:
+                    cfg = json.loads(run_row[0] or "{}")
+                    gate_active = bool(isinstance(cfg, dict) and cfg.get("promotion_gate"))
+                except ValueError:
+                    gate_active = False
+        if gate_active and store._table_exists(conn, "events"):
+            event_rows = conn.execute(
+                "select kind, payload_json from events where run_id=? and actor=? "
+                "and kind in ('relay_screening_lead','relay_promotion_rejected','relay_incumbent')",
                 (run_id, agent_id),
             ).fetchall()
     if not rows:
         return None, 0, False, set(), set(), 0
-    scores = [float(r[0]) for r in rows]
-    best = min(scores) if direction == "minimize" else max(scores)
-    any_global = any(int(r[1]) == 1 for r in rows)
-    legacy_hashes = {str(r[2]) for r in rows if not r[3]}
-    exact_digests = {str(r[3]) for r in rows if r[3]}
+
+    any_global = any(int(r[2]) == 1 for r in rows)
+    legacy_hashes = {str(r[3]) for r in rows if not r[4]}
+    exact_digests = {str(r[4]) for r in rows if r[4]}
     non_baseline = 0
     for r in rows:
-        row_kh = str(r[2])
-        row_exact = str(r[3]) if r[3] else None
+        row_kh = str(r[3])
+        row_exact = str(r[4]) if r[4] else None
         if row_exact is not None and seed_exact_digest is not None:
             if row_exact != str(seed_exact_digest):
                 non_baseline += 1
@@ -815,6 +969,75 @@ def _query_leg_eval_stats(
                 non_baseline += 1
         else:
             non_baseline += 1
+
+    if not gate_active:
+        scores = [float(r[1]) for r in rows]
+        best: float | None = min(scores) if direction == "minimize" else max(scores)
+        return best, len(rows), any_global, legacy_hashes, exact_digests, non_baseline
+
+    key_by_eval_id: dict[str, str] = {}
+    scores_by_key: dict[str, list[float]] = {}
+    promoted_keys: set[str] = set()
+    keys_by_hash: dict[str, set[str]] = {}
+    for r in rows:
+        eid = str(r[0]) if r[0] else ""
+        sc = float(r[1])
+        kh = str(r[3])
+        ck = str(r[4] or kh)
+        if eid:
+            key_by_eval_id[eid] = ck
+        scores_by_key.setdefault(ck, []).append(sc)
+        keys_by_hash.setdefault(kh, set()).add(ck)
+        if int(r[2]) == 1:
+            promoted_keys.add(ck)
+
+    screened_keys: set[str] = set()
+    promoted_score_by_hash: dict[str, float] = {}
+    for kind, raw_payload in event_rows:
+        try:
+            payload = json.loads(raw_payload or "{}")
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        ev_id = str(payload.get("eval_id") or "")
+        ev_hash = str(payload.get("keep_hash") or "")
+        if kind == "relay_screening_lead":
+            if ev_id and ev_id in key_by_eval_id:
+                screened_keys.add(key_by_eval_id[ev_id])
+            elif ev_hash in keys_by_hash:
+                screened_keys.update(keys_by_hash[ev_hash])
+        elif kind == "relay_promotion_rejected":
+            if ev_hash in keys_by_hash and len(keys_by_hash[ev_hash]) == 1:
+                screened_keys.update(keys_by_hash[ev_hash])
+        elif kind == "relay_incumbent" and ev_hash:
+            sc_raw = payload.get("score")
+            if sc_raw is not None and not isinstance(sc_raw, bool):
+                try:
+                    sc_val = float(sc_raw)
+                    if math.isfinite(sc_val):
+                        promoted_score_by_hash[ev_hash] = sc_val
+                except (TypeError, ValueError):
+                    pass
+
+    hash_by_key: dict[str, str] = {str(r[4] or r[3]): str(r[3]) for r in rows}
+    eligible_scores: list[float] = []
+    for ck, cand_scores in scores_by_key.items():
+        if ck in promoted_keys:
+            kh = hash_by_key.get(ck, "")
+            eligible_scores.append(
+                promoted_score_by_hash.get(kh, sum(cand_scores) / len(cand_scores))
+            )
+        elif ck in screened_keys:
+            continue
+        else:
+            eligible_scores.append(sum(cand_scores) / len(cand_scores))
+
+    best = (
+        (min(eligible_scores) if direction == "minimize" else max(eligible_scores))
+        if eligible_scores
+        else None
+    )
     return best, len(rows), any_global, legacy_hashes, exact_digests, non_baseline
 
 

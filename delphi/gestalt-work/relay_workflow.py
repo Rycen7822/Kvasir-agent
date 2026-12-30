@@ -8,7 +8,6 @@ invokes `<kvasir_root>/delphi/cli.py` via async subprocesses.
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 import difflib
 import importlib.util
 import json
@@ -56,7 +55,6 @@ _read_jsonl = _common.read_jsonl
 _append_jsonl = _common.append_jsonl
 _load_index_json = _common.load_index_json
 _initial_slot_generations = _common.initial_slot_generations
-_resolve_python_bin = _common.resolve_python_bin
 _await_agent_handle = _common.await_agent_handle
 
 
@@ -679,6 +677,10 @@ async def run_relay_workflow(
         taper_width = int(config.get("taper_width", 1))
         diversity_top_m = int(config.get("diversity_top_m", 2))
         stagger_seconds = int(config.get("stagger_seconds", 5))
+        eval_timeout_seconds = int(config.get("eval_timeout_seconds", 300))
+        promo_gate = config.get("promotion_gate")
+        confirm_runs = int(promo_gate.get("confirm_runs", 2)) if isinstance(promo_gate, dict) else 0
+        harvest_timeout = max(360.0, float(eval_timeout_seconds) * (1 + confirm_runs) * 2 + 60.0)
         baseline_score = float(config["baseline_score"])
         baseline_hash = str(config.get("baseline_hash") or "")
         baseline_exact_digest = str(config.get("baseline_exact_digest") or baseline_hash or "baseline")
@@ -688,7 +690,9 @@ async def run_relay_workflow(
 
         index_init = _load_index_json(init_status.get("index_path"))
         goal = str((index_init.get("run") or {}).get("goal") or "(goal unavailable)")
-        initial_gen_by_slot = _initial_slot_generations(init_status.get("workers") or [])
+        initial_gen_by_slot = _initial_slot_generations(
+            index_init.get("workers") or init_status.get("workers") or []
+        )
 
         island_lock = asyncio.Lock()
         islands_state: dict[int, dict[str, Any]] = {}
@@ -952,9 +956,47 @@ async def run_relay_workflow(
                     combine_migrant_ref_score = float(mig["migrant_ref_score"])
 
                 seed_dir = str(seed_choice["seed_dir"])
-                if not Path(seed_dir).is_dir():
-                    seed_dir = live_best_dir
                 starting_score = float(seed_choice["score"])
+                if not Path(seed_dir).is_dir():
+                    if swarm_mode in {"isolated", "selective"}:
+                        if base_dir.is_dir():
+                            seed_dir = str(base_dir)
+                            starting_score = baseline_score
+                            seed_choice = {
+                                "seed_dir": seed_dir,
+                                "score": baseline_score,
+                                "keep_hash": baseline_hash,
+                                "exact_keep_digest": baseline_exact_digest,
+                                "source": "base_fallback",
+                            }
+                        else:
+                            seed_dir = live_best_dir
+                            starting_score = incumbent_score
+                            seed_choice = {
+                                "seed_dir": seed_dir,
+                                "score": incumbent_score,
+                                "keep_hash": incumbent_hash,
+                                "source": "global_incumbent_fallback",
+                            }
+                    elif Path(live_best_dir).is_dir():
+                        seed_dir = live_best_dir
+                        starting_score = incumbent_score
+                        seed_choice = {
+                            "seed_dir": seed_dir,
+                            "score": incumbent_score,
+                            "keep_hash": incumbent_hash,
+                            "source": "global_incumbent",
+                        }
+                    elif base_dir.is_dir():
+                        seed_dir = str(base_dir)
+                        starting_score = baseline_score
+                        seed_choice = {
+                            "seed_dir": seed_dir,
+                            "score": baseline_score,
+                            "keep_hash": baseline_hash,
+                            "exact_keep_digest": baseline_exact_digest,
+                            "source": "base_fallback",
+                        }
                 wave_stalls = (
                     pool_stalls // max(worker_count, 1)
                     if swarm_mode == "greedy"
@@ -1048,7 +1090,6 @@ async def run_relay_workflow(
                 host_leg_dir = relay_dir / "host-legs" / agent_id
                 referee_checks: list[dict[str, Any]] = []
                 referee_triggered_reset = False
-                referee_reset_reason = ""
                 started_at = time.monotonic()
 
                 is_combine_leg = seed_choice.get("source") == "selective_combine"
@@ -1060,7 +1101,7 @@ async def run_relay_workflow(
                         agent_id,
                         seed_dir=seed_dir,
                         seed_score=starting_score,
-                        migrant_ref_dir=combine_migrant_ref_dir,
+                        migrant_ref_dir=combine_migrant_ref_dir if is_combine_leg else None,
                     )
                     if not staged.get("ok"):
                         raise RuntimeError(f"relay-stage failed: {staged.get('error', 'unknown error')}")
@@ -1108,7 +1149,6 @@ async def run_relay_workflow(
                         workspace="inherit",
                         model=model,
                     )
-                    worker_task = asyncio.create_task(_await_agent_handle(worker_handle))
 
                     pad_unit = f" {unit.strip()}" if unit.strip() else ""
                     combine_banner = (
@@ -1119,123 +1159,103 @@ async def run_relay_workflow(
                         else ""
                     )
 
-                    watchdog_task: asyncio.Task[None] | None = None
-                    if referee_enabled and referee_interval_seconds > 0:
-                        async def _referee_watchdog() -> None:
-                            nonlocal referee_triggered_reset, referee_reset_reason
-                            first_floor = _referee.min_elapsed_before_referee(
-                                referee_interval_seconds,
-                                wave_stalls,
-                            )
-                            next_check_at = first_floor
-                            step_sleep = (
-                                float(referee_poll_seconds)
-                                if referee_poll_seconds is not None
-                                else min(0.25, max(0.05, referee_interval_seconds / 4.0))
-                            )
-                            while not worker_task.done():
-                                elapsed = time.monotonic() - started_at
-                                if elapsed < next_check_at:
-                                    await asyncio.sleep(min(step_sleep, max(0.02, next_check_at - elapsed)))
-                                    continue
-                                eval_events = _read_jsonl(host_leg_dir / "eval_events.jsonl")
-                                eval_summary, activity_digest = _format_referee_inputs(
-                                    starting_score=starting_score,
-                                    direction=direction,
-                                    unit=unit,
-                                    eval_events=eval_events,
-                                    elapsed_seconds=elapsed,
-                                    agent_id=agent_id,
-                                    slot_idx=slot_idx,
-                                    wave=next_wave,
-                                    combine_banner=combine_banner,
-                                )
-                                code_diff = await asyncio.to_thread(
-                                    _build_leg_code_diff,
-                                    seed_snapshot_dir,
-                                    host_leg_dir / "best_candidate",
-                                    Path(work_dir),
-                                    keep_files,
-                                )
-                                ref_prompt = _referee.build_two_gate_referee_prompt(
-                                    mode="relay_climb",
-                                    goal=goal,
-                                    elapsed_seconds=elapsed,
-                                    activity_digest=activity_digest,
-                                    eval_summary=eval_summary,
-                                    consecutive_stalls=wave_stalls,
-                                    code_diff=code_diff,
-                                )
-                                try:
-                                    ref_raw = await _await_agent_handle(
-                                        agent(
-                                            prompt=ref_prompt,
-                                            schema=_referee.REFEREE_VERDICT_SCHEMA,
-                                            role=f"Relay Referee {agent_id}",
-                                            type_name="research",
-                                            workspace="inherit",
-                                            model=model,
-                                        )
-                                    )
-                                    verdict = _referee.parse_referee_verdict(
-                                        ref_raw,
-                                        threshold=plateau_threshold,
-                                    )
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception as exc:
-                                    verdict = _referee.parse_referee_verdict(
-                                        None,
-                                        threshold=plateau_threshold,
-                                    )
-                                    verdict["reason"] = _referee.sanitize_snippet(
-                                        f"referee call error ({exc}); defaulting to CONTINUE",
-                                        220,
-                                    )
-                                _append_jsonl(
-                                    host_leg_dir / "referee_events.jsonl",
-                                    {
-                                        "agent_id": agent_id,
-                                        "slot_idx": slot_idx,
-                                        "wave": next_wave,
-                                        "elapsed_seconds": round(elapsed, 2),
-                                        "eval_count": len(eval_events),
-                                        "consecutive_stalls": wave_stalls,
-                                        **verdict,
-                                        "ts_ns": time.time_ns(),
-                                    },
-                                )
-                                referee_checks.append(verdict)
-                                log(
-                                    f"[{agent_id}] referee check #{len(referee_checks)} at {elapsed:.1f}s: "
-                                    f"decision={verdict['decision']} score={verdict['plateau_score']}/{verdict['threshold']}"
-                                )
-                                if verdict["should_reset"]:
-                                    referee_triggered_reset = True
-                                    referee_reset_reason = verdict["reason"]
-                                    worker_task.cancel()
-                                    return
-                                next_check_at = (time.monotonic() - started_at) + max(
-                                    float(referee_interval_seconds),
-                                    0.1,
-                                )
+                    first_floor = _referee.min_elapsed_before_referee(
+                        referee_interval_seconds,
+                        wave_stalls,
+                    )
 
-                        watchdog_task = asyncio.create_task(_referee_watchdog())
-
-                    try:
-                        res = await worker_task
-                    except asyncio.CancelledError:
-                        if referee_triggered_reset:
-                            terminal_status = "cancelled"
-                            leg_stop_reason = "plateau_reset"
-                            referee_resets += 1
-                            log(f"[{agent_id}] reset cleanly by plateau referee: {referee_reset_reason}")
-                        else:
-                            terminal_status = "cancelled" if started else "not_started"
-                            leg_stop_reason = "cancelled"
-                            had_exception = True
-                            failed_legs += 1
+                    async def _check_relay_referee(_check_idx: int, elapsed: float) -> dict[str, Any] | None:
+                        eval_events = _read_jsonl(host_leg_dir / "eval_events.jsonl")
+                        eval_summary, activity_digest = _format_referee_inputs(
+                            starting_score=starting_score,
+                            direction=direction,
+                            unit=unit,
+                            eval_events=eval_events,
+                            elapsed_seconds=elapsed,
+                            agent_id=agent_id,
+                            slot_idx=slot_idx,
+                            wave=next_wave,
+                            combine_banner=combine_banner,
+                        )
+                        code_diff = await asyncio.to_thread(
+                            _build_leg_code_diff,
+                            seed_snapshot_dir,
+                            host_leg_dir / "best_candidate",
+                            Path(work_dir),
+                            keep_files,
+                        )
+                        ref_prompt = _referee.build_two_gate_referee_prompt(
+                            mode="relay_climb",
+                            goal=goal,
+                            elapsed_seconds=elapsed,
+                            activity_digest=activity_digest,
+                            eval_summary=eval_summary,
+                            consecutive_stalls=wave_stalls,
+                            code_diff=code_diff,
+                        )
+                        try:
+                            ref_raw = await _await_agent_handle(
+                                agent(
+                                    prompt=ref_prompt,
+                                    schema=_referee.REFEREE_VERDICT_SCHEMA,
+                                    role=f"Relay Referee {agent_id}",
+                                    type_name="research",
+                                    workspace="inherit",
+                                    model=model,
+                                )
+                            )
+                            verdict = _referee.parse_referee_verdict(
+                                ref_raw,
+                                threshold=plateau_threshold,
+                            )
+                        except asyncio.CancelledError:
                             raise
+                        except Exception as exc:
+                            verdict = _referee.parse_referee_verdict(
+                                None,
+                                threshold=plateau_threshold,
+                            )
+                            verdict["reason"] = _referee.sanitize_snippet(
+                                f"referee call error ({exc}); defaulting to CONTINUE",
+                                220,
+                            )
+                        _append_jsonl(
+                            host_leg_dir / "referee_events.jsonl",
+                            {
+                                "agent_id": agent_id,
+                                "slot_idx": slot_idx,
+                                "wave": next_wave,
+                                "elapsed_seconds": round(elapsed, 2),
+                                "eval_count": len(eval_events),
+                                "consecutive_stalls": wave_stalls,
+                                **verdict,
+                                "ts_ns": time.time_ns(),
+                            },
+                        )
+                        referee_checks.append(verdict)
+                        log(
+                            f"[{agent_id}] referee check #{len(referee_checks)} at {elapsed:.1f}s: "
+                            f"decision={verdict['decision']} score={verdict['plateau_score']}/{verdict['threshold']}"
+                        )
+                        return verdict
+
+                    res, reset_reason = await _common.run_monitored_worker(
+                        worker_handle,
+                        started_at=started_at,
+                        referee_enabled=referee_enabled,
+                        referee_interval_seconds=float(referee_interval_seconds),
+                        first_check_delay=first_floor,
+                        check_referee=_check_relay_referee,
+                        poll_slice_seconds=referee_poll_seconds,
+                        log=log,
+                        label=agent_id,
+                    )
+                    if reset_reason is not None:
+                        referee_triggered_reset = True
+                        terminal_status = "cancelled"
+                        leg_stop_reason = "plateau_reset"
+                        referee_resets += 1
+                        log(f"[{agent_id}] reset cleanly by plateau referee: {reset_reason}")
                     else:
                         terminal_status = "ended"
                         if isinstance(res, dict) and res.get("outcome"):
@@ -1246,12 +1266,11 @@ async def run_relay_workflow(
                             f"[{agent_id}] leg ended outcome={leg_stop_reason} "
                             f"seed={_engine.format_score(starting_score)} tier={hint_tier or '-'}"
                         )
-                    finally:
-                        if watchdog_task is not None and not watchdog_task.done():
-                            watchdog_task.cancel()
-                            with suppress(asyncio.CancelledError):
-                                await watchdog_task
                 except asyncio.CancelledError:
+                    terminal_status = "cancelled" if started else "not_started"
+                    leg_stop_reason = "cancelled"
+                    had_exception = True
+                    failed_legs += 1
                     raise
                 except Exception as exc:
                     had_exception = True
@@ -1283,6 +1302,7 @@ async def run_relay_workflow(
                         starting_score=starting_score,
                         stop_reason=leg_stop_reason,
                         metadata=leg_meta_patch,
+                        timeout=harvest_timeout,
                     )
                     if not harvested.get("ok"):
                         log(f"[{agent_id}] warning: relay-harvest failed: {harvested.get('error')}")
@@ -1371,32 +1391,23 @@ async def run_relay_workflow(
             f"baseline={_engine.format_score(baseline_score)} diversity_top_m={diversity_top_m} "
             f"nelson_taper={nelson_taper}"
         )
-        raw_results = await asyncio.gather(
-            *[slot_loop(i) for i in range(1, worker_count + 1)],
-            return_exceptions=True,
+        slot_results = await _common.gather_slot_results(
+            [slot_loop(i) for i in range(1, worker_count + 1)],
+            error_factory=lambda idx, err: _slot_result(
+                idx, failed_legs=1, stop_reason="slot_exception", error=err
+            ),
+            log=log,
         )
-        slot_results: list[dict[str, Any]] = []
-        for idx, item in enumerate(raw_results, start=1):
-            if isinstance(item, BaseException):
-                log(f"[slot {idx}] slot exited with isolated exception: {str(item)[:300]}")
-                slot_results.append(
-                    _slot_result(idx, failed_legs=1, stop_reason="slot_exception", error=str(item)[:300])
-                )
-            else:
-                slot_results.append(item)
 
         phase("Landing & Summary")
-        final_status = await bridge.status()
-        if not final_status.get("ok"):
-            raise RuntimeError(f"Failed to read final status for {run_id}: {final_status.get('error')}")
-
-        final_status = await _common.cleanup_unfinished_workers(bridge, final_status, release_abandoned=False)
+        final_status, index_data = await _common.load_landing_status(
+            bridge, run_id, release_abandoned=False
+        )
 
         final_relay = await bridge.relay_status()
         if not final_relay.get("ok"):
             final_relay = final_status.get("relay_progress") or {}
 
-        index_data = _load_index_json(final_status.get("index_path"))
         workers_all = index_data.get("workers") or final_status.get("workers") or []
         final_phase = str(final_status.get("phase", "exploring"))
         referee_events = _collect_referee_audit(relay_dir)
@@ -1404,14 +1415,19 @@ async def run_relay_workflow(
         failed_slots = [
             s
             for s in slot_results
-            if s.get("stop_reason") in {"consecutive_failures", "slot_exception", "status_error"}
+            if s.get("stop_reason") in _common.FAILED_SLOT_STOP_REASONS
         ]
         if final_phase == "stopping":
             finish_status = "stopped"
             finish_reason = "Run stopped via phase=stopping."
-        elif failed_slots and int(final_relay.get("eval_count", 0)) == 0:
+        elif failed_slots and (
+            len(failed_slots) == len(slot_results) or int(final_relay.get("eval_count", 0)) == 0
+        ):
             finish_status = "partial"
-            finish_reason = f"{len(failed_slots)} slot(s) failed with zero verified evaluations."
+            if len(failed_slots) == len(slot_results):
+                finish_reason = f"All {len(failed_slots)} slot(s) failed."
+            else:
+                finish_reason = f"{len(failed_slots)} slot(s) failed with zero verified evaluations."
         else:
             finish_status = "completed"
             finish_reason = ""
@@ -1433,21 +1449,16 @@ async def run_relay_workflow(
             slot_charters=slot_charters,
             charter_fallback=charter_fallback,
         )
-        _atomic_write_text(relay_final_path, report_md)
-
-        final_delivery_path = str(relay_final_path)
-        finish_ok = True
-        finish_error: str | None = None
-        if final_status.get("status") == "active":
-            finish_res = await bridge.finish(relay_final_path, status=finish_status, reason=finish_reason)
-            if finish_res.get("ok"):
-                final_delivery_path = str(finish_res.get("file_path") or relay_final_path)
-            else:
-                finish_ok = False
-                finish_error = str(finish_res.get("error") or "finish failed")
-                log(f"Warning: finish() returned error: {finish_error}")
-        else:
-            finish_status = str(final_status.get("status"))
+        finish_ok, finish_status, final_delivery_path, finish_error = await _common.finalize_landing(
+            bridge,
+            run_id=run_id,
+            final_status=final_status,
+            report_path=relay_final_path,
+            report_md=report_md,
+            finish_status=finish_status,
+            finish_reason=finish_reason,
+            log=log,
+        )
 
         summary: dict[str, Any] = {
             "ok": finish_ok,
