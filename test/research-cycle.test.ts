@@ -105,7 +105,7 @@ test('resume recovers a pre-saved launch outside project summaries without rerun
   await cycle.resume(ctx,store.state.id);
   assert.equal(cycle.store!.state.requests[0].runId,'old-run');assert.equal(executors,0);
   assert.equal(cycle.store!.state.round,1);assert.equal(cycle.store!.state.deadline,store.state.deadline);
-  assert.ok((await readFile(cycle.store!.state.observation!,'utf8')).includes('old-run'));
+  assert.ok((await readFile(join(cycle.store!.directory,cycle.store!.state.observation!),'utf8')).includes('old-run'));
 });
 
 test('launch retries reuse one budget identity and new requests cannot exceed the limit',async t=>{
@@ -177,7 +177,7 @@ test('cross-round ledger, incumbent protection, stagnation warning, read-only gi
   await writeFile(join(project,'src/model.py'),'LINE_ONE_GATE = True\nLINE_TWO_SCALE = 0.25\nLINE_THREE_TAIL = 0\n');
 
   await cycle.start(ctx,'Improve RMT write gate',{rounds:4,minutes:5,launches:2});
-  const obs1=await readFile(cycle.store!.state.observation!,'utf8');
+  const obs1=await readFile(join(cycle.store!.directory,cycle.store!.state.observation!),'utf8');
   assert.ok(obs1.includes('LINE_ONE_GATE = True'));
   assert.ok(obs1.includes('LINE_TWO_SCALE = 0.25'));
   assert.ok(!obs1.includes('LINE_THREE_TAIL'));
@@ -223,7 +223,7 @@ test('frozen contract, scope-narrowed incumbent guard, supplement/pivot caps acr
     maxSupplementsPerDirection:1,
     backupDirections:['method-b'],
   });
-  const obs1=await readFile(cycle.store!.state.observation!,'utf8');
+  const obs1=await readFile(join(cycle.store!.directory,cycle.store!.state.observation!),'utf8');
   assert.ok(obs1.includes('Frozen Target Contract'));
   assert.ok(obs1.includes('Known Refuted / Negative Results') && obs1.includes('neg-a'));
 
@@ -300,7 +300,7 @@ test('meta_review_notice flags consecutive refine_incumbent even with incumbent 
   await cycle.boundary(boundary(),ctx);
   const notice2=(cycle.status() as any).meta_review_notice as string|undefined;
   assert.ok(notice2 && notice2.includes('2 consecutive refine_incumbent rounds'));
-  const obs3=await readFile(cycle.store!.state.observation!,'utf8');
+  const obs3=await readFile(join(cycle.store!.directory,cycle.store!.state.observation!),'utf8');
   assert.ok(obs3.includes('Meta-review notice') && obs3.includes('2 consecutive refine_incumbent rounds'));
   const ledger2=await readFile(join(cycle.store!.directory,'ledger.md'),'utf8');
   assert.ok(!ledger2.includes('Stagnation notice'));
@@ -588,4 +588,151 @@ test('screening_lead stages without overwriting incumbent and replayed run canno
   const finalState=cycle.store!.state;
   assert.equal(finalState.incumbent?.runId,'r_fresh_1');
   assert.equal(finalState.screeningLead,undefined);
+});
+
+test('git_archive clean_reset removes escaping and excluded symlinks while keeping safe intra-repo links',async t=>{
+  const project=await mkdtemp(join(tmpdir(),'kvasir-git-sym-'));
+  const outside=await mkdtemp(join(tmpdir(),'kvasir-git-outside-'));
+  t.after(async()=>{await rm(project,{recursive:true,force:true});await rm(outside,{recursive:true,force:true});});
+  const exists=(p:string)=>access(p).then(()=>true,()=>false);
+
+  await writeFile(join(outside,'secret.txt'),'TOP_SECRET');
+  await mkdir(join(project,'src'),{recursive:true});
+  await mkdir(join(project,'a','b'),{recursive:true});
+  await writeFile(join(project,'src','good.py'),'VALUE = 42\n');
+  await writeFile(join(project,'results.tsv'),'excluded\n');
+  await symlink(join(outside,'secret.txt'),join(project,'abs_escape.txt'));
+  await symlink('../../outside-secret',join(project,'rel_escape.txt'));
+  await symlink('results.tsv',join(project,'excluded_link.tsv'));
+  await symlink('../..',join(project,'a','b','up'));
+  await symlink('a/b/up/../../../etc/passwd',join(project,'chain_escape.txt'));
+  await symlink('src/good.py',join(project,'good_link.py'));
+
+  execFileSync('git',['init','-q'],{cwd:project});
+  execFileSync('git',['config','user.email','test@example.com'],{cwd:project});
+  execFileSync('git',['config','user.name','Test'],{cwd:project});
+  execFileSync('git',['add','.'],{cwd:project});
+  execFileSync('git',['commit','-q','-m','with symlinks'],{cwd:project});
+
+  const dst=join(project,'Kvasir-agent','clean-work');
+  const staged=await stageCleanResetWorkspace(project,dst);
+  assert.equal(staged.method,'git_archive');
+  assert.equal(await readFile(join(dst,'src/good.py'),'utf8'),'VALUE = 42\n');
+  assert.equal(await readFile(join(dst,'good_link.py'),'utf8'),'VALUE = 42\n');
+  assert.equal(await exists(join(dst,'results.tsv')),false);
+  assert.equal(await exists(join(dst,'abs_escape.txt')),false);
+  assert.equal(await exists(join(dst,'rel_escape.txt')),false);
+  assert.equal(await exists(join(dst,'excluded_link.tsv')),false);
+  assert.equal(await exists(join(dst,'chain_escape.txt')),false);
+});
+
+test('cross-host state.json writes cycle-relative paths, normalizes relative and cycle-rooted absolute paths, and rejects escapes',async t=>{
+  const {project,cycle,ctx}=await setup(t,async role=>reply(role==='critic'?'Advisory':'Round output body.'));
+  await cycle.start(ctx,'Cross-host compatibility',{rounds:4,minutes:10,launches:2},{primaryPrediction:'Beat baseline'});
+  await cycle.decision('execute','Round 1 work',ctx,undefined,{direction:'d1',intent:'explore_new'});
+  await cycle.boundary(boundary(),ctx);
+
+  const cid=cycle.store!.state.id;
+  const dir=cycle.store!.directory;
+  const statePath=join(dir,'state.json');
+  const saved=JSON.parse(await readFile(statePath,'utf8'));
+  assert.equal(saved.result,'rounds/0001/result.md');
+  assert.equal(saved.observation,'rounds/0002/observation.md');
+  assert.equal(saved.ledger[0].result,'rounds/0001/result.md');
+
+  // Preserve frozen contract in task.md across user input updates.
+  await cycle.input({source:'interactive',text:'Use seed 11 too'});
+  const taskAfterInput=await readFile(join(dir,'task.md'),'utf8');
+  assert.ok(taskAfterInput.includes('Use seed 11 too'));
+  assert.ok(taskAfterInput.includes('## Frozen Target Contract (Immutable)'));
+  assert.ok(taskAfterInput.includes('Beat baseline'));
+
+  await cycle.pause();
+
+  // Legacy Pi state with absolute paths inside cycleDir loads and normalizes cleanly.
+  const legacyAbs={
+    ...saved,
+    status:'paused',
+    result:join(dir,'rounds/0001/result.md'),
+    observation:join(dir,'rounds/0002/observation.md'),
+    ledger:[{...saved.ledger[0],result:join(dir,'rounds/0001/result.md'),artifact:null}],
+  };
+  await writeFile(statePath,JSON.stringify(legacyAbs,null,2));
+  const loadedLegacy=await CycleStore.load(project,cid);
+  assert.equal(loadedLegacy.state.result,'rounds/0001/result.md');
+  assert.equal(loadedLegacy.state.observation,'rounds/0002/observation.md');
+  assert.equal(loadedLegacy.state.ledger![0].result,'rounds/0001/result.md');
+  assert.equal(loadedLegacy.state.ledger![0].artifact,undefined);
+
+  // AGY-written relative paths resume and prepareObservation cleanly.
+  await writeFile(statePath,JSON.stringify({...saved,status:'paused'},null,2));
+  await cycle.resume(ctx,cid);
+  const resumedObs=await readFile(join(dir,cycle.store!.state.observation!),'utf8');
+  assert.ok(resumedObs.includes('Round output body.'));
+  await cycle.pause();
+
+  // Escaping absolute or relative paths are rejected on load.
+  await writeFile(statePath,JSON.stringify({...saved,result:'/etc/passwd'},null,2));
+  await assert.rejects(CycleStore.load(project,cid),/Invalid research path/);
+  await writeFile(statePath,JSON.stringify({...saved,observation:'../outside.md'},null,2));
+  await assert.rejects(CycleStore.load(project,cid),/Invalid research path/);
+  await writeFile(statePath,JSON.stringify({...saved,ledger:[{...saved.ledger[0],result:'../../escape.md'}]},null,2));
+  await assert.rejects(CycleStore.load(project,cid),/Invalid research path/);
+});
+
+test('multi-round claim-map persists per-round runIds + confirmationRunIds, supports legacy fallback, treats imported as terminal, and validates run_id',async t=>{
+  let roundExec=0;
+  const fixture=await setup(t,async(role,_prompt,options)=>{
+    if(role==='critic') return reply('Advisory');
+    roundExec++;
+    if(roundExec===1){
+      const key=`${fixture.cycle.store!.state.id}-r0001-imp`;
+      await options.tracker!.before({project:fixture.project,idempotency_key:key});
+      fixture.backend.runs.set('run_imp_1',{run_id:'run_imp_1',status:'imported'});
+      await options.tracker!.after({project:fixture.project,idempotency_key:key},{ok:true,run_id:'run_imp_1'});
+      return reply('Imported baseline run.');
+    }
+    const key=`${fixture.cycle.store!.state.id}-exp2`;
+    await options.tracker!.before({project:fixture.project,idempotency_key:key});
+    fixture.backend.runs.set('run_exp_2',{run_id:'run_exp_2',status:'completed'});
+    await options.tracker!.after({project:fixture.project,idempotency_key:key},{ok:true,run_id:'run_exp_2'});
+    return reply('Executed round 2 experiment.');
+  });
+  await fixture.cycle.start(fixture.ctx,'Multi-round evidence',{rounds:4,minutes:10,launches:4});
+
+  // Invalid run_id (traversal or bad characters) rejected before reading run.json.
+  await assert.rejects(
+    fixture.cycle.decision('execute','Bad incumbent id',fixture.ctx,undefined,{
+      incumbent:{summary:'Bad',runId:'../escape'},
+    }),
+    /Invalid run_id/,
+  );
+  await assert.rejects(
+    fixture.cycle.decision('execute','Bad confirm id',fixture.ctx,undefined,{
+      incumbent:{summary:'Bad',runId:'run_ok',confirmationRunIds:['good_1','../bad']},
+    }),
+    /Invalid run_id/,
+  );
+
+  // Round 1 launches an "imported" run (must not stall waitRuns or block Round 2 tracker).
+  await fixture.cycle.decision('execute','Import baseline',fixture.ctx,undefined,{direction:'d1',intent:'explore_new'});
+  await fixture.cycle.boundary(boundary(),fixture.ctx);
+  assert.deepEqual(fixture.cycle.store!.state.ledger![0].runIds,['run_imp_1']);
+
+  // Round 2 launches a completed run and finish promotes incumbent with confirmationRunIds.
+  await fixture.cycle.decision('execute','Run candidate',fixture.ctx,undefined,{direction:'d2',intent:'explore_new'});
+  await fixture.cycle.boundary(boundary(),fixture.ctx);
+  assert.deepEqual(fixture.cycle.store!.state.ledger![1].runIds,['run_exp_2']);
+
+  // Simulate legacy ledger entry without persisted runIds on round 1 to verify fallback.
+  delete fixture.cycle.store!.state.ledger![0].runIds;
+
+  const fin=await fixture.cycle.decision('finish','Verified multi-round finish.',fixture.ctx,undefined,{
+    incumbent:{summary:'Candidate v2',metric:'0.92',runId:'run_exp_2',confirmationRunIds:['run_conf_2a','run_conf_2b']},
+  });
+  const claimMap=JSON.parse(await readFile(fin.claim_map_path!,'utf8'));
+  const byId=new Map<string,any>(claimMap.claims.map((c:any)=>[c.claim_id,c]));
+  assert.deepEqual(byId.get('R1').run_ids,['run_imp_1']);
+  assert.deepEqual(byId.get('R2').run_ids,['run_exp_2','run_conf_2a','run_conf_2b']);
+  assert.deepEqual(byId.get('FINAL').run_ids,['run_imp_1','run_exp_2','run_conf_2a','run_conf_2b']);
 });

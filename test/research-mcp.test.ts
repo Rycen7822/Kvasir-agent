@@ -199,3 +199,90 @@ test("executor discovers and calls research MCP servers through codemode and too
   const expected = serverNames.flatMap(name => [`${name}-codemode`, `${name}-tool-search`]).sort();
   assert.deepEqual(observed, expected);
 });
+
+test("sdkWorker enforces raw-PDF read guard for both critic and executor sessions", { timeout: 20_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "kvasir-worker-pdf-"));
+  const workDir = join(dir, "clean-work");
+  restoreEnv(t, "PI_CODING_AGENT_DIR", process.env.PI_CODING_AGENT_DIR);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  process.env.PI_CODING_AGENT_DIR = dir;
+
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(join(dir, ".work", "docling", "SamplePaper"), { recursive: true });
+  await mkdir(workDir, { recursive: true });
+  const parsedMd = join(dir, ".work", "docling", "SamplePaper", "paper.md");
+  await writeFile(parsedMd, "# Parsed SamplePaper\n");
+  await writeFile(join(dir, "SamplePaper.pdf"), "%PDF-1.4\nRAW_BINARY_SECRET\n");
+  await writeFile(join(workDir, "SamplePaper.pdf"), "%PDF-1.4\nRAW_BINARY_SECRET\n");
+
+  for (const role of ["critic", "executor"] as const) {
+    const model = {
+      id: `pdf-guard-${role}`,
+      name: `PDF guard ${role}`,
+      provider: `kvasir-pdf-guard-${role}`,
+      api: "openai-completions",
+      baseUrl: "http://invalid",
+      reasoning: false,
+      input: ["text"],
+      contextWindow: 100_000,
+      maxTokens: 1000,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    let turn = 0;
+    const seenToolResults: string[] = [];
+    const provider = {
+      api: model.api,
+      apiKey: "offline",
+      models: [model],
+      streamSimple(current: typeof model, context: { messages: Array<Record<string, any>> }) {
+        for (const msg of context.messages) {
+          if (msg.role === "toolResult") {
+            const txt = Array.isArray(msg.content) ? msg.content.map((c: any) => c.text || "").join("\n") : "";
+            seenToolResults.push(txt);
+          }
+        }
+        const stream = createAssistantMessageEventStream();
+        const content: AssistantMessage["content"] = turn === 0
+          ? [{ type: "toolCall", id: `read-pdf-${role}`, name: "read", arguments: { path: "SamplePaper.pdf" } }]
+          : [{ type: "text", text: `Blocked as expected for ${role}` }];
+        const stopReason: "toolUse" | "stop" = turn === 0 ? "toolUse" : "stop";
+        turn++;
+        const message: AssistantMessage = {
+          role: "assistant",
+          api: current.api,
+          provider: current.provider,
+          model: current.id,
+          content,
+          stopReason,
+          timestamp: Date.now(),
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        };
+        stream.push({ type: "done", reason: stopReason, message });
+        stream.end(message);
+        return stream;
+      },
+    };
+    const ctx = {
+      model,
+      thinkingLevel: "off",
+      modelRegistry: {
+        getRegisteredProviderIds: () => [model.provider],
+        getRegisteredProviderConfig: (id: string) => id === model.provider ? provider : undefined,
+        getRegisteredNativeProvider: () => undefined,
+        isUsingOAuth: () => true,
+      },
+    } as unknown as ExtensionContext;
+
+    const result = await sdkWorker(new Backend())(role, "Try reading SamplePaper.pdf", {
+      ctx,
+      project: dir,
+      ...(role === "executor" ? { workDir, cleanReset: true } : {}),
+      deadline: Date.now() + 15_000,
+      signal: new AbortController().signal,
+    });
+    assert.equal(result.text, `Blocked as expected for ${role}`);
+    assert.ok(seenToolResults.some(txt => txt.includes("Blocked direct read on raw PDF") && txt.includes(parsedMd)),
+      `Expected PDF guard block with Docling hint for ${role}, got: ${JSON.stringify(seenToolResults)}`);
+    assert.ok(!seenToolResults.some(txt => txt.includes("RAW_BINARY_SECRET")));
+  }
+});

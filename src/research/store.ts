@@ -11,7 +11,12 @@ export type CyclePivotPolicy = "allow_alternatives" | "fixed_method" | "replicat
 export const DEFAULT_MAX_PIVOTS = 1;
 export const DEFAULT_MAX_SUPPLEMENTS_PER_DIRECTION = 1;
 export const MAX_RECALLED_NEGATIVE_RESULTS = 10;
+export const RUN_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const VALID_PIVOT_POLICIES = new Set<CyclePivotPolicy>(["allow_alternatives", "fixed_method", "replication"]);
+
+export function isValidRunId(id: string): boolean {
+  return RUN_ID_RE.test(id);
+}
 
 export interface CycleContract {
   primaryPrediction?: string;
@@ -48,6 +53,7 @@ export interface CycleLedgerEntry {
   metric?: string;
   incumbent?: boolean;
   gitRef?: string;
+  runIds?: string[];
   artifact?: string;
   result: string;
 }
@@ -55,7 +61,7 @@ export interface CycleState {
   version: 1; id: string; project: string; goal: string; status: CycleStatus;
   phase: "preparing" | "deciding" | "executing" | "ready";
   round: number; maxRounds: number; startedAt?: number; deadline: number; maxLaunches: number; launches: number;
-  requests: Array<{ key: string; runId?: string }>;
+  requests: Array<{ key: string; runId?: string; round?: number }>;
   previousTools: string[]; pauseRequested: boolean; sessionFile?: string;
   observation?: string; result?: string; error?: string;
   contract?: CycleContract;
@@ -175,6 +181,11 @@ export function renderContractLines(contract?: CycleContract): string[] {
     "",
     ...rows.filter(([, val]) => val !== undefined).map(([label, val]) => `- **${label}**: ${val}`),
   ];
+}
+
+export function renderTask(goal: string, contract?: CycleContract): string {
+  const contractLines = renderContractLines(contract);
+  return contractLines.length ? [goal, "", ...contractLines].join("\n") : goal;
 }
 
 export async function recallNegativeResults(project: string): Promise<Array<{ record_id: string; title: string; run_ids: string[]; summary: string }>> {
@@ -344,19 +355,26 @@ export function renderLedger(state: CycleState): string {
 }
 
 export async function safePath(root: string, path: string): Promise<string> {
-  const target = resolve(root, path);
-  const rel = relative(root, target);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || resolve(root) === target) throw new Error("Invalid research path");
+  if (!path || path.includes("\0") || path.includes("\\")) throw new Error("Invalid research path");
+  const canonicalRoot = resolve(root);
+  const target = resolve(canonicalRoot, path);
+  const rel = relative(canonicalRoot, target);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || canonicalRoot === target) throw new Error("Invalid research path");
   let cursor = target;
   while (true) {
     try { if ((await lstat(cursor)).isSymbolicLink()) throw new Error("Research paths cannot be symlinks"); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    if (cursor === root) break;
+    if (cursor === canonicalRoot) break;
     const parent = dirname(cursor);
     if (parent === cursor) throw new Error("Research path escapes root");
     cursor = parent;
   }
   return target;
+}
+
+export async function normalizeCyclePath(root: string, path: string): Promise<string> {
+  const target = await safePath(root, path);
+  return relative(resolve(root), target).split(sep).join("/");
 }
 
 export class CycleStore {
@@ -387,8 +405,7 @@ export class CycleStore {
     if (contract) state.contract = contract;
     const store = new CycleStore(directory, state);
     await store.acquire();
-    const taskContent = contract ? [goal, "", ...renderContractLines(contract)].join("\n") : goal;
-    try { await store.file("task.md", taskContent); await store.file("ledger.md", renderLedger(store.state)); await store.save(); }
+    try { await store.file("task.md", renderTask(goal, contract)); await store.file("ledger.md", renderLedger(store.state)); await store.save(); }
     catch (error) { await store.release(); throw error; }
     return store;
   }
@@ -408,21 +425,61 @@ export class CycleStore {
         !Number.isInteger(state.maxLaunches) || state.maxLaunches <= 0 ||
         !Number.isInteger(state.launches) || state.launches < 0 ||
         !Array.isArray(state.requests) || state.requests.some(request => !request || typeof request.key !== "string" ||
-          !request.key.startsWith(`${id}-`) || (request.runId !== undefined && typeof request.runId !== "string")) ||
+          !request.key.startsWith(`${id}-`) ||
+          (request.runId !== undefined && request.runId !== null && typeof request.runId !== "string") ||
+          (request.round !== undefined && request.round !== null && (!Number.isInteger(request.round) || request.round < 0))) ||
         !Array.isArray(state.previousTools) || state.previousTools.some(tool => typeof tool !== "string") ||
         (state.ledger !== undefined && !Array.isArray(state.ledger)) ||
         (state.diagnosticLeads !== undefined && !Array.isArray(state.diagnosticLeads)) ||
         (state.pivotsUsed !== undefined && (!Number.isInteger(state.pivotsUsed) || state.pivotsUsed < 0)) ||
-        (state.incumbent !== undefined && (!state.incumbent || typeof state.incumbent.summary !== "string"))) {
+        (state.incumbent !== undefined && state.incumbent !== null && (!state.incumbent || typeof state.incumbent.summary !== "string"))) {
       throw new Error("Invalid research state");
+    }
+    if (state.incumbent === null) delete state.incumbent;
+    for (const request of state.requests) {
+      if (request.runId === null) delete request.runId;
+      if (request.round === null) delete request.round;
     }
     if (!state.ledger) state.ledger = [];
     if (state.pivotsUsed === undefined) state.pivotsUsed = 0;
     if (!state.supplementsByDirection) state.supplementsByDirection = {};
     if (!state.diagnosticLeads) state.diagnosticLeads = [];
-    if (state.result) await safePath(directory, state.result);
+    if (state.result === null) {
+      delete state.result;
+    } else if (state.result !== undefined) {
+      if (typeof state.result !== "string") throw new Error("Invalid research state");
+      state.result = await normalizeCyclePath(directory, state.result);
+    }
+    if (state.observation === null) {
+      delete state.observation;
+    } else if (state.observation !== undefined) {
+      if (typeof state.observation !== "string") throw new Error("Invalid research state");
+      state.observation = await normalizeCyclePath(directory, state.observation);
+    }
+    for (const entry of state.ledger) {
+      if (!entry || typeof entry !== "object") throw new Error("Invalid research state");
+      if (entry.result !== undefined && entry.result !== null) {
+        if (typeof entry.result !== "string") throw new Error("Invalid research state");
+        entry.result = await normalizeCyclePath(directory, entry.result);
+      }
+      if (entry.artifact === null) {
+        delete entry.artifact;
+      } else if (entry.artifact !== undefined) {
+        if (typeof entry.artifact !== "string") throw new Error("Invalid research state");
+        entry.artifact = await normalizeCyclePath(directory, entry.artifact);
+      }
+      if (entry.runIds === null) {
+        delete entry.runIds;
+      } else if (entry.runIds !== undefined) {
+        if (!Array.isArray(entry.runIds) || entry.runIds.some(rid => typeof rid !== "string")) {
+          throw new Error("Invalid research state");
+        }
+      }
+    }
     return new CycleStore(directory, state);
   }
+
+  resolvePath(path: string): Promise<string> { return safePath(this.directory, path); }
 
   async acquire(): Promise<void> {
     const path = join(this.directory, "writer.lock");

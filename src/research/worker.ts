@@ -1,13 +1,73 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { basename, extname, join } from "node:path";
 import {
   createAgentSession, createCodemodeExtension, createMcpExtension, createToolSearchExtension,
-  DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager,
+  DefaultResourceLoader, getAgentDir, isToolCallEventType, ModelRuntime, SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import alphaxivMcp from "../../mcp/alphaxiv.ts";
 import huggingfaceMcp from "../../mcp/huggingface.ts";
 import paperswithcodeMcp from "../../mcp/paperswithcode.ts";
 import { Backend, domainTools, type RunTracker } from "../backend.ts";
+
+async function findDoclingPaperMd(cwd: string, stem: string, maxDepth = 3, maxDirs = 200): Promise<string | undefined> {
+  if (!stem) return undefined;
+  const doclingRoot = join(cwd, ".work", "docling");
+  try {
+    if (!(await stat(doclingRoot)).isDirectory()) return undefined;
+  } catch {
+    return undefined;
+  }
+  const targetLower = stem.toLowerCase();
+  let fallback: string | undefined;
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: doclingRoot, depth: 0 }];
+  let visited = 0;
+  while (queue.length > 0 && visited < maxDirs) {
+    const current = queue.shift()!;
+    visited += 1;
+    let entries;
+    try {
+      entries = await readdir(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const entryPath = join(current.dir, entry.name);
+      if (entry.name === stem || entry.name.toLowerCase() === targetLower) {
+        const candidate = join(entryPath, "paper.md");
+        try {
+          if ((await stat(candidate)).isFile()) {
+            if (entry.name === stem) return candidate;
+            if (!fallback) fallback = candidate;
+          }
+        } catch {
+        }
+      }
+      if (current.depth + 1 < maxDepth) queue.push({ dir: entryPath, depth: current.depth + 1 });
+    }
+  }
+  return fallback;
+}
+
+export function createPdfReadGuardExtension(fallbackCwd?: string): ExtensionFactory {
+  return pi => {
+    pi.on("tool_call", async (event, ctx) => {
+      if (!isToolCallEventType("read", event)) return;
+      const rawPath = typeof event.input?.path === "string" ? event.input.path.trim() : "";
+      if (!rawPath || !rawPath.toLowerCase().endsWith(".pdf")) return;
+      const stem = basename(rawPath, extname(rawPath));
+      let parsed = ctx?.cwd ? await findDoclingPaperMd(ctx.cwd, stem) : undefined;
+      if (!parsed && fallbackCwd && fallbackCwd !== ctx?.cwd) {
+        parsed = await findDoclingPaperMd(fallbackCwd, stem);
+      }
+      const reason = parsed
+        ? `Blocked direct read on raw PDF (${rawPath}). Parsed Docling Markdown already exists at: ${parsed} — read that paper.md (and sibling tables/*.md, figures/*.png) instead.`
+        : `Blocked direct read on raw PDF (${rawPath}) to protect context compaction. Parse it first with the Docling skill into .work/docling/${stem}/paper.md, then read the Markdown output.`;
+      return { block: true, reason };
+    });
+  };
+}
 
 export interface WorkerResult { text: string; evidence: string; sessionFile?: string; usage: { input: number; output: number } }
 export type Worker = (role: "critic" | "executor", prompt: string, options: {
@@ -21,18 +81,20 @@ export function sdkWorker(backend: Backend): Worker {
     if (options.signal.aborted) throw new Error("Research cancelled");
     const execCwd = options.workDir || options.project;
     const systemPrompt = await readFile(new URL(`../../policies/${role}.md`, import.meta.url), "utf8");
+    const pdfGuard = { name: "kvasir-pdf-guard", factory: createPdfReadGuardExtension(options.project) };
     const loader = new DefaultResourceLoader({
       cwd: execCwd, agentDir: getAgentDir(), systemPrompt,
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
       noContextFiles: role === "critic" || Boolean(options.cleanReset),
       extensionFactories: role === "executor" ? [
+        pdfGuard,
         { name: "codemode", factory: createCodemodeExtension({ models: false }) },
         { name: "tool-search", factory: createToolSearchExtension() },
         { name: "mcp", factory: createMcpExtension() },
         { name: "kvasir-alphaxiv-mcp", factory: alphaxivMcp },
         { name: "kvasir-huggingface-mcp", factory: huggingfaceMcp },
         { name: "kvasir-paperswithcode-mcp", factory: paperswithcodeMcp },
-      ] : [],
+      ] : [pdfGuard],
     });
     await loader.reload();
     const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false });

@@ -10,6 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kvasir_agent.api import call_tool, tools_list_payload
 from kvasir_agent.services.evidence import EvidenceService
+from kvasir_agent.services.evidence_contracts import EvidenceError
 
 
 def main(argv=None):
@@ -28,14 +29,21 @@ def main(argv=None):
                 service = EvidenceService(request["project"])
                 service.ready()
                 match = None
-                for path in service.state.path("runs").glob("*/run.json"):
-                    record = service.state.read_run(path.parent.name)
-                    if record.get("idempotency_key") == request["idempotency_key"]:
-                        match = service.status(record["run_id"])
-                        break
+                runs_dir = service.state.path("runs")
+                if runs_dir.is_dir():
+                    for path in sorted(runs_dir.glob("*/run.json")):
+                        try:
+                            record = service.state.read_run(path.parent.name)
+                        except EvidenceError:
+                            continue
+                        if record.get("idempotency_key") == request["idempotency_key"]:
+                            match = service.status(record["run_id"])
+                            break
                 result = {"ok": True, "run": match}
             else:
                 result = call_tool(request["name"], request.get("args", {}))
+    except EvidenceError as exc:
+        result = {"ok": False, "error_type": exc.kind, "error": str(exc)[:240]}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         result = {"ok": False, "error_type": "bridge_error", "error": str(exc)[:240]}
     print(json.dumps(result, ensure_ascii=False))

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
+import signal
 import sys
+import threading
 import time
 from typing import Any
 
@@ -13,6 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from kvasir_agent.services.evidence import EvidenceService, TERMINAL
 from kvasir_agent.services.evidence_contracts import EvidenceError, read_json
+
+
+class _BatchTerminated(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"Batch terminated by signal {signum}")
+        self.signum = signum
 
 
 def _load_manifest(manifest_path: Path) -> tuple[list[dict[str, str]], str | None]:
@@ -62,47 +71,103 @@ def run_batch(
     poll_seconds: float = 2.0,
     stop_on_error: bool = False,
 ) -> dict[str, Any]:
+    if not math.isfinite(poll_seconds) or poll_seconds < 0:
+        raise ValueError("poll_seconds must be a finite number >= 0.")
     service = EvidenceService(project)
     service.ready()
     results: list[dict[str, Any]] = []
+    active_run_id: str | None = None
+    active_key: str | None = None
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_handlers: dict[int, Any] = {}
 
-    for idx, job in enumerate(jobs, start=1):
-        spec_path = job["spec_path"]
-        key = job["idempotency_key"]
+    def _find_run_by_key(key: str) -> str | None:
+        runs_dir = service.state.path("runs")
+        if not runs_dir.is_dir():
+            return None
+        for path in sorted(runs_dir.glob("*/run.json")):
+            try:
+                rec = service.state.read_run(path.parent.name)
+            except EvidenceError:
+                continue
+            if rec.get("idempotency_key") == key and isinstance(rec.get("run_id"), str):
+                return rec["run_id"]
+        return None
+
+    def _stop_active() -> None:
+        nonlocal active_run_id, active_key
+        rid = active_run_id or (_find_run_by_key(active_key) if active_key else None)
+        active_run_id = None
+        active_key = None
+        if not rid:
+            return
+        if is_main:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(sig, signal.SIG_IGN)
         try:
-            receipt = service.run(spec_path, key)
-            run_id = receipt.get("run_id")
-            while run_id and receipt.get("status") not in TERMINAL:
-                if poll_seconds > 0:
-                    time.sleep(poll_seconds)
-                receipt = service.status(run_id)
-            entry: dict[str, Any] = {
-                "index": idx,
-                "spec_path": spec_path,
-                "idempotency_key": key,
-                "ok": receipt.get("status") == "completed",
-                "run_id": run_id,
-                "status": receipt.get("status"),
-                "evidence_status": receipt.get("evidence_status"),
-                "metric": receipt.get("metric"),
-                "record_path": receipt.get("record_path"),
-            }
-            if receipt.get("error_type"):
-                entry["error_type"] = receipt["error_type"]
-        except EvidenceError as exc:
-            entry = {
-                "index": idx,
-                "spec_path": spec_path,
-                "idempotency_key": key,
-                "ok": False,
-                "run_id": None,
-                "status": "error",
-                "error_type": exc.kind,
-                "error": str(exc)[:240],
-            }
-        results.append(entry)
-        if not entry["ok"] and stop_on_error:
-            break
+            service.stop(rid)
+        except Exception:
+            pass
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        raise _BatchTerminated(signum)
+
+    if is_main:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_signal)
+
+    try:
+        for idx, job in enumerate(jobs, start=1):
+            spec_path = job["spec_path"]
+            key = job["idempotency_key"]
+            active_key = key
+            active_run_id = None
+            try:
+                receipt = service.run(spec_path, key)
+                run_id = receipt.get("run_id")
+                active_run_id = run_id if isinstance(run_id, str) else None
+                while run_id and receipt.get("status") not in TERMINAL:
+                    if poll_seconds > 0:
+                        time.sleep(poll_seconds)
+                    receipt = service.status(run_id)
+                active_run_id = None
+                active_key = None
+                entry: dict[str, Any] = {
+                    "index": idx,
+                    "spec_path": spec_path,
+                    "idempotency_key": key,
+                    "ok": receipt.get("status") == "completed",
+                    "run_id": run_id,
+                    "status": receipt.get("status"),
+                    "evidence_status": receipt.get("evidence_status"),
+                    "metric": receipt.get("metric"),
+                    "record_path": receipt.get("record_path"),
+                }
+                if receipt.get("error_type"):
+                    entry["error_type"] = receipt["error_type"]
+            except EvidenceError as exc:
+                active_run_id = None
+                active_key = None
+                entry = {
+                    "index": idx,
+                    "spec_path": spec_path,
+                    "idempotency_key": key,
+                    "ok": False,
+                    "run_id": None,
+                    "status": "error",
+                    "error_type": exc.kind,
+                    "error": str(exc)[:240],
+                }
+            results.append(entry)
+            if not entry["ok"] and stop_on_error:
+                break
+    except BaseException:
+        _stop_active()
+        raise
+    finally:
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)
 
     comparison: dict[str, Any] | None = None
     if comparison_spec_path:
@@ -157,8 +222,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.poll_seconds < 0:
-        print(json.dumps({"ok": False, "error_type": "invalid_arguments", "error": "--poll-seconds must be >= 0"}))
+    if not math.isfinite(args.poll_seconds) or args.poll_seconds < 0:
+        print(json.dumps({"ok": False, "error_type": "invalid_arguments", "error": "--poll-seconds must be a finite number >= 0"}))
         return 2
     try:
         jobs, manifest_comp = _load_manifest(Path(args.manifest).expanduser().resolve())
@@ -170,6 +235,12 @@ def main(argv: list[str] | None = None) -> int:
             poll_seconds=args.poll_seconds,
             stop_on_error=args.stop_on_error,
         )
+    except _BatchTerminated as exc:
+        print(json.dumps({"ok": False, "error_type": "interrupted", "error": str(exc), "signal": exc.signum}, ensure_ascii=False))
+        return 128 + exc.signum
+    except KeyboardInterrupt:
+        print(json.dumps({"ok": False, "error_type": "interrupted", "error": "Batch interrupted", "signal": signal.SIGINT}, ensure_ascii=False))
+        return 128 + signal.SIGINT
     except (EvidenceError, ValueError, OSError) as exc:
         result = {
             "ok": False,

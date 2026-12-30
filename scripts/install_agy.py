@@ -65,19 +65,30 @@ def _sync_skill_payload(src_skill_dir: Path, dst_skill_dir: Path, subdirs: tuple
             _atomic_write_bytes(dst_skill_dir / rel, src.read_bytes(), mode)
 
 
-def _check_python(python_bin: str) -> None:
-    proc = subprocess.run(
-        [python_bin, "-c", "import sys, jsonschema, yaml; assert sys.version_info >= (3, 10)"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
+def _check_python(python_bin: str) -> str:
+    try:
+        proc = subprocess.run(
+            [python_bin, "-c", "import sys, jsonschema, yaml; assert sys.version_info >= (3, 10); print(sys.executable)"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except OSError as exc:
+        raise SystemExit(
+            f"Python check failed for '{python_bin}' (requires Python >=3.10, PyYAML, jsonschema).\n"
+            f"Detail: {exc}"
+        ) from exc
     if proc.returncode != 0:
         raise SystemExit(
             f"Python check failed for '{python_bin}' (requires Python >=3.10, PyYAML, jsonschema).\n"
             f"Run: {python_bin} -m pip install -e {SOURCE_ROOT}\n"
             f"Detail: {(proc.stderr or proc.stdout).strip()}"
         )
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    resolved = lines[-1] if lines else ""
+    if not resolved or not Path(resolved).is_absolute():
+        raise SystemExit(f"Python check failed for '{python_bin}': could not resolve absolute sys.executable.")
+    return resolved
 
 
 def _load_existing_headers(mcp_config_path: Path) -> dict[str, dict[str, str]]:
@@ -327,7 +338,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    _check_python(args.python_bin)
+    resolved_python = _check_python(args.python_bin)
 
     source_root = SOURCE_ROOT.resolve()
     plugin_dir = Path(args.plugin_dir).expanduser().resolve()
@@ -343,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     packaged_skills = _collect_packaged_skills(source_root, skills_target_root)
 
     mcp_config, auth_configured = _build_mcp_config(
-        python_bin=args.python_bin,
+        python_bin=resolved_python,
         source_root=source_root,
         existing_headers=_load_existing_headers(mcp_config_path),
         no_remote_mcp=args.no_remote_mcp,
@@ -364,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
         "ok": True,
         "dry_run": bool(args.dry_run),
         "source_root": str(source_root),
-        "python": args.python_bin,
+        "python": resolved_python,
         "plugin_dir": str(plugin_dir),
         "plugin_install_name": plugin_dir.name,
         "mcp_servers": list(mcp_config["mcpServers"].keys()),
@@ -405,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
                 _sync_skill_payload(SHARED_SKILLS_SRC / name, dst_skill_dir, subdirs, extra_files)
             _atomic_write(dst_skill_dir / "SKILL.md", rendered, 0o644)
 
-    summary["tools"] = _smoke_check(args.python_bin, plugin_dir, source_root)
+    summary["tools"] = _smoke_check(resolved_python, plugin_dir, source_root)
     if docling_env is not None:
         setup_proc = subprocess.run(
             ["bash", str(source_root / "skills" / "docling" / "scripts" / "setup_env.sh"), str(docling_env)],

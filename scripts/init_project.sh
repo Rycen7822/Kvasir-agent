@@ -6,4 +6,5 @@ if [[ $# -ne 1 || "$1" != /* ]]; then
   printf 'Usage: %s /absolute/existing/project\n' "$0" >&2
   exit 2
 fi
-PYTHONDONTWRITEBYTECODE=1 exec python3 "$ROOT/scripts/ka_admin.py" init --project "$1"
+python_bin="${KVASIR_PYTHON:-python3}"
+PYTHONDONTWRITEBYTECODE=1 exec "$python_bin" "$ROOT/scripts/ka_admin.py" init --project "$1"

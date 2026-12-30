@@ -1,18 +1,20 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { access, copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, TurnEndEvent, BoundaryResult } from "@earendil-works/pi-coding-agent";
 import { Backend, type Payload, type RunTracker } from "../backend.ts";
 import {
   CycleStore,
   contractLimits,
+  isValidRunId,
   metaReviewNotice,
   recallNegativeResults,
   recomputeDirectionCounts,
   renderContractLines,
   renderLedger,
+  renderTask,
   safePath,
   validateDirectionGate,
   type CycleContract,
@@ -25,7 +27,7 @@ import type { Worker } from "./worker.ts";
 
 const execFileAsync = promisify(execFile);
 const MARKER = "kvasir-research-start";
-const TERMINAL = new Set(["completed", "failed", "timed_out", "cancelled", "interrupted"]);
+const TERMINAL = new Set(["completed", "failed", "timed_out", "cancelled", "interrupted", "imported"]);
 export interface Limits { rounds: number; minutes: number; launches: number }
 export interface DecisionOptions {
   direction?: string;
@@ -65,16 +67,37 @@ function isSafeGitRef(ref: string): boolean {
   return SAFE_GIT_REF.test(ref) && !ref.startsWith("-");
 }
 
+function hasExcludedPart(relPath: string): boolean {
+  return Boolean(relPath) && relPath.split(sep).some(part => CLEAN_RESET_EXCLUDES.has(part));
+}
+
+function mergeRunIds(...lists: Array<ReadonlyArray<string | undefined> | undefined>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const raw of list) {
+      if (typeof raw !== "string") continue;
+      const id = raw.trim();
+      if (id && isValidRunId(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  return out;
+}
+
 async function gitArchiveToDir(project: string, resolvedRef: string, targetDir: string): Promise<boolean> {
   if (!isSafeGitRef(resolvedRef)) return false;
   await mkdir(targetDir, { recursive: true });
   return new Promise<boolean>(resolvePromise => {
     const git = spawn("git", ["archive", "--format=tar", resolvedRef], {
       cwd: project,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "ignore"],
     });
     const tar = spawn("tar", ["-xf", "-", "-C", targetDir], {
-      stdio: ["pipe", "ignore", "pipe"],
+      stdio: ["pipe", "ignore", "ignore"],
     });
     let settled = false;
     let gitCode: number | null = null;
@@ -96,23 +119,41 @@ async function gitArchiveToDir(project: string, resolvedRef: string, targetDir: 
     };
     git.on("error", () => { tar.kill("SIGTERM"); finish(false); });
     tar.on("error", () => { git.kill("SIGTERM"); finish(false); });
+    git.stdout.on("error", () => {});
     tar.stdin.on("error", () => {});
     git.stdout.pipe(tar.stdin);
     git.on("close", code => { gitCode = code ?? 1; maybeDone(); });
-    tar.on("close", code => { tarCode = code ?? 1; maybeDone(); });
+    tar.on("close", code => {
+      tarCode = code ?? 1;
+      if (tarCode !== 0 && gitCode === null) git.kill("SIGTERM");
+      maybeDone();
+    });
   });
 }
 
-async function stripExcludedEntries(dir: string): Promise<void> {
-  const entries = await readdir(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    const full = join(dir, entry.name);
-    if (CLEAN_RESET_EXCLUDES.has(entry.name)) {
-      await rm(full, { recursive: true, force: true });
-    } else if (entry.isDirectory()) {
-      await stripExcludedEntries(full);
+async function sanitizeExtractedTree(rootDir: string): Promise<void> {
+  const canonicalRoot = await realpath(rootDir);
+  const insideRoot = (candidate: string) => candidate === canonicalRoot || candidate.startsWith(canonicalRoot + sep);
+  async function walk(dir: string): Promise<void> {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (CLEAN_RESET_EXCLUDES.has(entry.name)) {
+        await rm(full, { recursive: true, force: true });
+      } else if (entry.isSymbolicLink()) {
+        const rawTarget = await readlink(full).catch(() => "");
+        const badRaw = !rawTarget || isAbsolute(rawTarget) || rawTarget.includes("\0") || rawTarget.includes("\\");
+        const lexical = badRaw ? "" : resolve(dirname(full), rawTarget);
+        const lexOk = !badRaw && insideRoot(lexical) && !hasExcludedPart(relative(canonicalRoot, lexical));
+        const real = lexOk ? await realpath(full).catch(() => null) : null;
+        const realOk = Boolean(real && insideRoot(real) && !hasExcludedPart(relative(canonicalRoot, real)));
+        if (!realOk) await rm(full, { force: true });
+      } else if (entry.isDirectory()) {
+        await walk(full);
+      }
     }
   }
+  await walk(canonicalRoot);
 }
 
 async function copyCleanTree(srcRoot: string, dstRoot: string, maxDepth = 64, maxEntries = 200_000): Promise<void> {
@@ -131,6 +172,7 @@ async function copyCleanTree(srcRoot: string, dstRoot: string, maxDepth = 64, ma
         const real = await realpath(srcPath).catch(() => null);
         if (!real) continue;
         if (real !== canonicalRoot && !real.startsWith(canonicalRoot + sep)) continue;
+        if (hasExcludedPart(relative(canonicalRoot, real))) continue;
         const st = await stat(real).catch(() => null);
         if (!st) continue;
         if (st.isFile()) {
@@ -183,7 +225,7 @@ export async function stageCleanResetWorkspace(
   if (resolvedSha && /^[0-9a-f]{40}$/i.test(resolvedSha)) {
     const ok = await gitArchiveToDir(canonicalProject, resolvedSha, targetDir);
     if (ok) {
-      await stripExcludedEntries(targetDir);
+      await sanitizeExtractedTree(targetDir);
       method = "git_archive";
       resolvedRef = resolvedSha;
     } else {
@@ -437,7 +479,7 @@ export class ResearchCycle {
     if (!this.active || event.source === "extension") return;
     try {
       this.store!.state.goal += `\n\n## User update\n${event.text}`;
-      await this.store!.file("task.md", this.store!.state.goal); await this.store!.save();
+      await this.store!.file("task.md", renderTask(this.store!.state.goal, this.store!.state.contract)); await this.store!.save();
     } catch (error) { await this.interrupt(error); throw error; }
   }
 
@@ -492,6 +534,16 @@ export class ResearchCycle {
         throw new Error(`Invalid incumbent gitRef for clean reset: ${candidateGitRef}`);
       }
     }
+    for (const rid of [
+      options?.incumbent?.runId,
+      ...(options?.incumbent?.confirmationRunIds || []),
+      options?.screeningLead?.runId,
+      options?.diagnosticLead?.runId,
+    ]) {
+      if (rid !== undefined && !isValidRunId(rid)) {
+        throw new Error(`Invalid run_id: ${rid}`);
+      }
+    }
     validateDirectionGate(store.state, {
       direction: options?.direction,
       decision: action === "execute" ? options?.decision : undefined,
@@ -505,10 +557,10 @@ export class ResearchCycle {
       ledgerChanged = true;
     }
     if (options?.incumbent) {
-      const checkIds = [options.incumbent.runId, ...(options.incumbent.confirmationRunIds || [])].filter((id): id is string => Boolean(id));
+      const checkIds = mergeRunIds([options.incumbent.runId], options.incumbent.confirmationRunIds);
       for (const rid of checkIds) {
+        const recPath = await safePath(store.state.project, join("Kvasir-agent", "runs", rid, "run.json"));
         try {
-          const recPath = join(store.state.project, "Kvasir-agent", "runs", rid, "run.json");
           const rec = JSON.parse(await readFile(recPath, "utf8")) as { spec?: { result_origin?: { kind?: string } } };
           if (rec?.spec?.result_origin?.kind === "replayed") {
             throw new Error(`Replayed run ${rid} cannot promote incumbent directly; record as screening_lead and confirm on fresh runs.`);
@@ -526,6 +578,8 @@ export class ResearchCycle {
       if (prev) {
         prev.incumbent = true;
         if (options.incumbent.metric) prev.metric = options.incumbent.metric;
+        const mergedPrevRuns = mergeRunIds(prev.runIds, [options.incumbent.runId], options.incumbent.confirmationRunIds);
+        if (mergedPrevRuns.length) prev.runIds = mergedPrevRuns;
       }
       ledgerChanged = true;
     } else if (options?.screeningLead) {
@@ -563,13 +617,16 @@ export class ResearchCycle {
         const report = await store.file("report.md", reportContent);
         const reportSha = createHash("sha256").update(reportContent, "utf8").digest("hex");
         const relReport = relative(store.state.project, report).split(sep).join("/");
-        const validRunIds = receipts
-          .map(r => (typeof r.run_id === "string" && r.run_id.trim() ? r.run_id.trim() : undefined))
-          .filter((r): r is string => Boolean(r));
+        const receiptRunIds = mergeRunIds(receipts.map(r => (typeof r.run_id === "string" ? r.run_id : undefined)));
         const claimEntries = (store.state.ledger || []).map(entry => {
-          const matchedRun = store.state.incumbent?.round === entry.round && store.state.incumbent.runId
-            ? [store.state.incumbent.runId]
+          const roundPrefix = `${store.state.id}-r${String(entry.round).padStart(4, "0")}-`;
+          const requestRuns = store.state.requests
+            .filter(req => req.round === entry.round || req.key.startsWith(roundPrefix))
+            .map(req => req.runId);
+          const incRuns = store.state.incumbent?.round === entry.round
+            ? [store.state.incumbent.runId, ...(store.state.incumbent.confirmationRunIds || [])]
             : [];
+          const matchedRun = mergeRunIds(entry.runIds, requestRuns, incRuns);
           return {
             claim_id: `R${entry.round}`,
             location: `ledger.md#round-${entry.round}`,
@@ -584,6 +641,12 @@ export class ResearchCycle {
             result: entry.result,
           };
         });
+        const finalRunIds = mergeRunIds(
+          receiptRunIds,
+          ...claimEntries.map(claim => claim.run_ids),
+          [store.state.incumbent?.runId],
+          store.state.incumbent?.confirmationRunIds,
+        );
         claimEntries.push({
           claim_id: "FINAL",
           location: `${relReport}#summary`,
@@ -593,7 +656,7 @@ export class ResearchCycle {
           scope_status: store.state.ledger?.at(-1)?.scopeStatus || "original",
           outcome: store.state.ledger?.at(-1)?.outcome || "completed",
           metric: store.state.incumbent?.metric,
-          run_ids: validRunIds,
+          run_ids: finalRunIds,
           artifact: undefined,
           result: relReport,
         });
@@ -601,7 +664,7 @@ export class ResearchCycle {
         if (store.state.incumbent && !store.state.incumbent.runId) {
           editorialGaps.push("incumbent_missing_managed_run_id");
         }
-        if (!validRunIds.length) {
+        if (!receiptRunIds.length) {
           editorialGaps.push("no_managed_run_receipts_attached");
         }
         const claimMapPath = await store.file("claim-map.json", JSON.stringify({
@@ -627,8 +690,9 @@ export class ResearchCycle {
     this.investigation = new Promise<void>(resolve => { finished = resolve; });
     store.state.round += 1; store.state.phase = "executing";
     const operationSignal = AbortSignal.any([this.signal(ctx), ...(signal ? [signal] : [])]);
-    let result = "", outcome = "completed", rawReply = "";
+    let result = "", outcome = "completed", rawReply = "", resultAbs = "";
     let cleanWorkDir: string | undefined;
+    const roundRequestKeys = new Set<string>();
     try {
       const workOrder = await store.file(store.roundPath("work-order.md"), text);
       await store.save();
@@ -692,7 +756,7 @@ export class ResearchCycle {
       }
       const worker = await this.worker("executor", prompt, {
         ctx, project: store.state.project, deadline: store.state.deadline,
-        signal: operationSignal, tracker: this.tracker(), sessionDir: join(store.directory, store.roundPath("session")),
+        signal: operationSignal, tracker: this.tracker(roundRequestKeys), sessionDir: join(store.directory, store.roundPath("session")),
         ...(cleanWorkDir ? { workDir: cleanWorkDir, cleanReset: true } : {}),
       });
       rawReply = worker.text;
@@ -710,14 +774,22 @@ export class ResearchCycle {
           this.receipts().catch(error => [{ error: String(error) }]),
           gitHead(store.state.project),
         ]);
-        const artifact = join(store.directory, store.roundPath("artifact.md"));
-        const hasArtifact = await access(artifact).then(() => true, () => false);
-        const artifactSummary = hasArtifact ? summarizeHandover(await readFile(artifact, "utf8").catch(() => rawReply)) : summarizeHandover(rawReply);
+        const artifactRel = store.roundPath("artifact.md");
+        const artifactAbs = join(store.directory, artifactRel);
+        const hasArtifact = await access(artifactAbs).then(() => true, () => false);
+        const artifactSummary = hasArtifact ? summarizeHandover(await readFile(artifactAbs, "utf8").catch(() => rawReply)) : summarizeHandover(rawReply);
         const cleanWorkLine = cleanWorkDir ? `Clean-reset workspace: ${cleanWorkDir}\n` : "";
-        store.state.result = await store.file(store.roundPath("result.md"), result +
-          `\n\nPrimary artifact: ${hasArtifact ? artifact : "Unavailable; complete reply retained above."}\n` +
+        const resultRel = store.roundPath("result.md");
+        resultAbs = await store.file(resultRel, result +
+          `\n\nPrimary artifact: ${hasArtifact ? artifactAbs : "Unavailable; complete reply retained above."}\n` +
           cleanWorkLine +
           `\n\n## Actual run receipts\n\n${JSON.stringify(receipts, null, 2)}\n`);
+        store.state.result = resultRel;
+        const roundRunIds = mergeRunIds(
+          store.state.requests
+            .filter(req => roundRequestKeys.has(req.key) || req.round === store.state.round)
+            .map(req => req.runId),
+        );
         store.state.ledger = store.state.ledger || [];
         store.state.ledger.push({
           round: store.state.round,
@@ -730,8 +802,9 @@ export class ResearchCycle {
           outcome,
           summary: artifactSummary,
           gitRef: postGitRef,
-          artifact: hasArtifact ? artifact : undefined,
-          result: store.state.result,
+          ...(roundRunIds.length ? { runIds: roundRunIds } : {}),
+          artifact: hasArtifact ? artifactRel : undefined,
+          result: resultRel,
         });
         const counts = recomputeDirectionCounts(store.state.ledger);
         store.state.pivotsUsed = counts.pivotsUsed;
@@ -741,10 +814,10 @@ export class ResearchCycle {
       } catch (error) { await this.interrupt(error); throw error; }
       finally { this.busy = false; finished(); this.investigation = undefined; if (!this.active) this.restore(); }
     }
-    return { ok: true, outcome, result_path: store.state.result, ledger_path: join(store.directory, "ledger.md"), cycle_id: store.state.id, round: store.state.round };
+    return { ok: true, outcome, result_path: resultAbs, ledger_path: join(store.directory, "ledger.md"), cycle_id: store.state.id, round: store.state.round };
   }
 
-  private tracker(): RunTracker {
+  private tracker(roundRequestKeys?: Set<string>): RunTracker {
     return {
       before: async args => {
         const store = this.store!;
@@ -756,11 +829,13 @@ export class ResearchCycle {
         const pending = await this.receipts();
         if (!this.active || this.cancellation.signal.aborted || Date.now() >= store.state.deadline) throw new Error("Research stopped or timed out");
         if (pending.some(receipt => receipt.run_id && receipt.run_id !== existing?.runId && !TERMINAL.has(receipt.status))) throw new Error("An owned experiment is still running; observe it before another launch");
-        if (!existing) { store.state.launches += 1; store.state.requests.push({ key: args.idempotency_key }); }
+        roundRequestKeys?.add(args.idempotency_key);
+        if (!existing) { store.state.launches += 1; store.state.requests.push({ key: args.idempotency_key, round: store.state.round }); }
         await store.save();
       },
       after: async (args, result) => {
         const request = this.store!.state.requests.find(item => item.key === args.idempotency_key)!;
+        roundRequestKeys?.add(args.idempotency_key);
         if (result.run_id) request.runId = result.run_id;
         await this.store!.save();
         if (!this.active && request.runId) await this.backend.call("ka_experiment", { project: this.store!.state.project, action: "stop", run_id: request.runId });
@@ -818,7 +893,10 @@ export class ResearchCycle {
   private async limit() {
     this.store!.state.status = "limited";
     const inc = this.store!.state.incumbent ? `\nCurrent incumbent: ${JSON.stringify(this.store!.state.incumbent)}\n` : "";
-    await this.store!.file("report.md", `Research budget exhausted.\n\nLast result: ${this.store!.state.result || join(this.store!.directory, this.store!.roundPath("result.md"))}${inc}\nLedger: ${join(this.store!.directory, "ledger.md")}\nAn interrupted investigation may still be saving its partial handover.\n`);
+    const lastResult = this.store!.state.result
+      ? await this.store!.resolvePath(this.store!.state.result).catch(() => this.store!.state.result!)
+      : join(this.store!.directory, this.store!.roundPath("result.md"));
+    await this.store!.file("report.md", `Research budget exhausted.\n\nLast result: ${lastResult}${inc}\nLedger: ${join(this.store!.directory, "ledger.md")}\nAn interrupted investigation may still be saving its partial handover.\n`);
     await this.store!.save(); this.restore();
   }
 
@@ -840,7 +918,8 @@ export class ResearchCycle {
       gitSnapshot(store.state.project),
       recallNegativeResults(store.state.project),
     ]);
-    const previous = store.state.result ? await readFile(store.state.result, "utf8") : "No prior investigation.";
+    const prevResultAbs = store.state.result ? await store.resolvePath(store.state.result) : undefined;
+    const previous = prevResultAbs ? await readFile(prevResultAbs, "utf8") : "No prior investigation.";
     const ledgerText = renderLedger(store.state);
     const { policy: pivotPolicy, maxPivots, maxSupplementsPerDirection } = contractLimits(store.state);
     const selectionGoal = store.state.goal;
@@ -849,7 +928,7 @@ export class ResearchCycle {
       : "";
     const facts = (runs: Payload[]) => [
       `Goal and user constraints:\n${store.state.goal}`,
-      `Project: ${store.state.project}\nCycle directory: ${store.directory}\nRound completed: ${store.state.round}/${store.state.maxRounds}\nRemaining milliseconds: ${Math.max(0, store.state.deadline - Date.now())}\nLaunch requests: ${store.state.launches}/${store.state.maxLaunches}\nDirection guardrails: pivot_policy=${pivotPolicy}, pivots=${store.state.pivotsUsed || 0}/${maxPivots}, max_supplements_per_direction=${maxSupplementsPerDirection}\nRecovery note: ${store.state.error || "none"}\nPrevious result path: ${store.state.result || "none"}\nLedger path: ${join(store.directory, "ledger.md")}`,
+      `Project: ${store.state.project}\nCycle directory: ${store.directory}\nRound completed: ${store.state.round}/${store.state.maxRounds}\nRemaining milliseconds: ${Math.max(0, store.state.deadline - Date.now())}\nLaunch requests: ${store.state.launches}/${store.state.maxLaunches}\nDirection guardrails: pivot_policy=${pivotPolicy}, pivots=${store.state.pivotsUsed || 0}/${maxPivots}, max_supplements_per_direction=${maxSupplementsPerDirection}\nRecovery note: ${store.state.error || "none"}\nPrevious result path: ${prevResultAbs || "none"}\nLedger path: ${join(store.directory, "ledger.md")}`,
       `## Cross-round ledger and incumbent\n${ledgerText.trim()}`,
       ...(negBlock ? [negBlock] : []),
       `## Read-only Git workspace summary\n${git.summary}`,
@@ -873,7 +952,9 @@ export class ResearchCycle {
     const assessmentPath = await store.file(`${next}/assessment.md`, assessment + "\n\n## Original evidence\n" + evidence);
     const policy = await readFile(new URL("../../policies/actor.md", import.meta.url), "utf8");
     this.observation = `${policy}\n\n${facts(currentReceipts)}\n\n## Advisory critique\n${assessment}\nCritique file: ${assessmentPath}\n\n## Original selected evidence\n${evidence}\n`;
-    store.state.observation = await store.file(`${next}/observation.md`, this.observation);
+    const observationRel = `${next}/observation.md`;
+    await store.file(observationRel, this.observation);
+    store.state.observation = observationRel;
     store.state.phase = "deciding"; await store.save(); this.activate();
   }
 }
