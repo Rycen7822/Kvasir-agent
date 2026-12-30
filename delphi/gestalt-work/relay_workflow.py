@@ -841,6 +841,7 @@ async def run_relay_workflow(
             return acc_delta, rej_delta
 
         stale_workers = _common.find_stale_workers(init_status, index_init)
+        reconciled_failed_legs = 0
         for stale in stale_workers:
             w_id = str(stale["agent_id"])
             w_status = str(stale.get("status") or "")
@@ -848,6 +849,8 @@ async def run_relay_workflow(
             target_st = "failed" if w_status == "running" else "not_started"
             recorded_ok, recorded_st = await _common.record_terminal_outcome(bridge, w_id, target_st, log=log)
             was_running = w_status == "running" or (recorded_ok and recorded_st == "cancelled")
+            if was_running or not recorded_ok:
+                reconciled_failed_legs += 1
             if was_running:
                 leg_meta = _read_json_dict(w_host_leg / "leg_meta.json")
                 stale_seed_hash = str(leg_meta.get("seed_hash") or "") or None
@@ -1558,7 +1561,9 @@ async def run_relay_workflow(
 
         eval_count = int(final_relay.get("eval_count", 0))
         total_waves = sum(int(s.get("waves", 0)) for s in slot_results)
-        total_failed_legs = sum(int(s.get("failed_legs", 0)) for s in slot_results)
+        total_failed_legs = (
+            sum(int(s.get("failed_legs", 0)) for s in slot_results) + reconciled_failed_legs
+        )
         failed_slots = [
             s
             for s in slot_results

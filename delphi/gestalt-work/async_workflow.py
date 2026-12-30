@@ -277,11 +277,15 @@ async def run_async_workflow(
                         for prep_item in prepared:
                             aid = str(prep_item["agent_id"])
                             w_st = str((by_id.get(aid) or {}).get("status") or "")
-                            if w_st == "running":
-                                await bridge.record(aid, "cancelled")
-                                await bridge.release_abandoned(aid)
-                            elif w_st == "prepared":
-                                await bridge.record(aid, "not_started")
+                            if w_st in {"running", "prepared"}:
+                                recorded_ok, recorded_st = await _common.record_terminal_outcome(
+                                    bridge,
+                                    aid,
+                                    "cancelled" if w_st == "running" else "not_started",
+                                    log=log,
+                                )
+                                if w_st == "running" or (recorded_ok and recorded_st == "cancelled"):
+                                    await bridge.release_abandoned(aid)
                             elif w_st in {"cancelled", "failed", "ended"}:
                                 await bridge.release_abandoned(aid)
                 except Exception as cancel_exc:

@@ -2924,3 +2924,376 @@ def test_relay_eval_reap_preserves_partial_output_and_local_obs_digest_symmetry(
     assert [o["score"] for o in cand_obs] == [pytest.approx(0.70)]
     assert [o["score"] for o in inc_obs] == [pytest.approx(0.50)]
     assert inc_obs[0]["code_digest"] == "ref_hash"
+
+
+def test_hard_prepare_stopped_and_recruit_prepare_failure_classify_partial(tmp_path, monkeypatch):
+    hard_wf = importlib.import_module("delphi.gestalt-work.hard_workflow")
+
+    proj_prep = tmp_path / "hard-prep-stop"
+    proj_prep.mkdir()
+    op_prep = _delphi(
+        proj_prep,
+        "open",
+        mode="hard",
+        goal="Classify non-budget prepare failure with 0 completed tasks as partial",
+        request_id="open-hps",
+        input={
+            "worker_count": 2,
+            "starting_workers": 1,
+            "max_total_workers": 2,
+            "stagger_seconds": 0,
+            "workspace_mode": "files",
+            "referee_enabled": False,
+            "worker_home_isolation": False,
+        },
+    )
+    assert op_prep["ok"], op_prep
+
+    async def fail_prepare_non_budget(self, agent_id: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": False, "error": "All configured worker slots are occupied"}
+
+    monkeypatch.setattr(hard_wf.CliBridge, "prepare", fail_prepare_non_budget)
+    res_prep = asyncio.run(
+        hard_wf.run_hard_workflow(
+            {**op_prep["workflow_args"], "python": sys.executable},
+            agent=lambda **_kw: (_ for _ in ()).throw(AssertionError("must not spawn")),
+            phase=lambda _n: None,
+            log=lambda *_a: None,
+            conversation_id="conv-hps",
+            step_index=1,
+            stagger_slice_seconds=0.01,
+            pause_poll_seconds=0.05,
+            wake_poll_seconds=0.05,
+        )
+    )
+    monkeypatch.undo()
+    assert res_prep["ok"] is True and res_prep["status"] == "partial", res_prep
+    by_prep = {s["slot"]: s for s in res_prep["slot_results"]}
+    assert by_prep[1]["stop_reason"] == "prepare_stopped"
+
+    proj_budget = tmp_path / "hard-prep-budget"
+    proj_budget.mkdir()
+    op_budget = _delphi(
+        proj_budget,
+        "open",
+        mode="hard",
+        goal="Distinguish budget exhaustion in prepare() from prepare_stopped",
+        request_id="open-hpb",
+        input={
+            "worker_count": 2,
+            "starting_workers": 1,
+            "max_total_workers": 2,
+            "stagger_seconds": 0,
+            "workspace_mode": "files",
+            "referee_enabled": False,
+            "worker_home_isolation": False,
+        },
+    )
+    assert op_budget["ok"], op_budget
+
+    async def fail_prepare_budget(self, agent_id: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": False, "error": "Configured max_total_workers budget is exhausted"}
+
+    monkeypatch.setattr(hard_wf.CliBridge, "prepare", fail_prepare_budget)
+    res_budget = asyncio.run(
+        hard_wf.run_hard_workflow(
+            {**op_budget["workflow_args"], "python": sys.executable},
+            agent=lambda **_kw: (_ for _ in ()).throw(AssertionError("must not spawn")),
+            phase=lambda _n: None,
+            log=lambda *_a: None,
+            conversation_id="conv-hpb",
+            step_index=1,
+            stagger_slice_seconds=0.01,
+            pause_poll_seconds=0.05,
+            wake_poll_seconds=0.05,
+        )
+    )
+    monkeypatch.undo()
+    assert res_budget["ok"] is True and res_budget["status"] == "completed", res_budget
+    by_budget = {s["slot"]: s for s in res_budget["slot_results"]}
+    assert by_budget[1]["stop_reason"] == "budget_exhausted"
+
+    proj_rec = tmp_path / "hard-recruit-prep-fail"
+    proj_rec.mkdir()
+    op_rec = _delphi(
+        proj_rec,
+        "open",
+        mode="hard",
+        goal="Classify claimed recruit ticket whose prepare() failed as partial",
+        request_id="open-hrpf",
+        input={
+            "worker_count": 2,
+            "starting_workers": 1,
+            "max_total_workers": 4,
+            "stagger_seconds": 0,
+            "workspace_mode": "files",
+            "referee_enabled": False,
+            "worker_home_isolation": False,
+        },
+    )
+    assert op_rec["ok"], op_rec
+    rid_rec = op_rec["run_id"]
+    orig_prepare = hard_wf.CliBridge.prepare
+
+    async def fail_reserve_prepare(self, agent_id: str, **kwargs: Any) -> dict[str, Any]:
+        if agent_id.startswith("s2-"):
+            return {"ok": False, "error": "transient prepare failure after claim_recruit"}
+        return await orig_prepare(self, agent_id, **kwargs)
+
+    monkeypatch.setattr(hard_wf.CliBridge, "prepare", fail_reserve_prepare)
+
+    def base_agent_with_recruit(*, prompt: str, schema: dict, role: str, type_name: str, workspace: str, model: str):
+        aid = re.search(r"· `(s\d+-g\d+)`", prompt).group(1)
+
+        async def _run():
+            res = _delphi(
+                proj_rec,
+                "update",
+                run_id=rid_rec,
+                request_id=f"res-{aid}",
+                input={"op": "reserve", "agent_id": aid, "title": "Base task"},
+            )
+            assert res["ok"], res
+            done = _delphi(
+                proj_rec,
+                "update",
+                run_id=rid_rec,
+                request_id=f"dn-{aid}",
+                input={
+                    "op": "done",
+                    "agent_id": aid,
+                    "task_id": res["task"]["task_id"],
+                    "claim_version": res["task"]["claim_version"],
+                    "summary": "Base work done",
+                },
+            )
+            assert done["ok"], done
+            rec = _delphi(
+                proj_rec,
+                "update",
+                run_id=rid_rec,
+                request_id=f"rec-{aid}",
+                input={"op": "recruit", "agent_id": aid, "handoff_note": "Follow-up specialist slice"},
+            )
+            assert rec["ok"], rec
+            await asyncio.sleep(0.15)
+            return {"outcome": "completed_slice", "completed_task_ids": [res["task"]["task_id"]], "merged_commits": [], "summary": "ok"}
+
+        return _run()
+
+    res_rec = asyncio.run(
+        asyncio.wait_for(
+            hard_wf.run_hard_workflow(
+                {**op_rec["workflow_args"], "python": sys.executable},
+                agent=base_agent_with_recruit,
+                phase=lambda _n: None,
+                log=lambda *_a: None,
+                conversation_id="conv-hrpf",
+                step_index=1,
+                stagger_slice_seconds=0.01,
+                pause_poll_seconds=0.05,
+                wake_poll_seconds=0.05,
+            ),
+            timeout=20.0,
+        )
+    )
+    monkeypatch.undo()
+    assert res_rec["ok"] is True and res_rec["status"] == "partial", res_rec
+    assert res_rec["generation_stats"]["completed_tasks"] == 1
+    by_slot = {s["slot"]: s for s in res_rec["slot_results"]}
+    assert by_slot[2]["stop_reason"] == "prepare_stopped"
+    assert "recruit" in res_rec.get("reason", "").lower()
+
+
+def test_relay_resume_reconciled_failed_legs_classify_partial_with_zero_evals(tmp_path):
+    relay_eval = importlib.import_module("delphi.gestalt-work.relay_eval")
+    relay_wf = importlib.import_module("delphi.gestalt-work.relay_workflow")
+
+    proj_b1 = _init_git_repo(
+        tmp_path / "relay-resume-budget-exhausted",
+        {
+            ".gitignore": ".work/\n.kvasir/\n",
+            "solver.py": "def solve():\n    return 100.0\n",
+            "eval.py": "import solver\nprint(f'kvasir_score={solver.solve()}')\n",
+        },
+    )
+    op_b1 = _delphi(
+        proj_b1,
+        "open",
+        mode="relay_climb",
+        goal="Classify 0-eval run with reconciled crashed leg at budget cap as partial",
+        request_id="open-rrbe",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{shlex.quote(sys.executable)} eval.py",
+            "direction": "minimize",
+            "worker_count": 1,
+            "max_total_workers": 1,
+            "stagger_seconds": 0,
+            "referee_enabled": False,
+        },
+    )
+    assert op_b1["ok"], op_b1
+    rid_b1 = op_b1["run_id"]
+    assert _delphi(proj_b1, "prepare", run_id=rid_b1, agent_id="s1-g1", request_id="p-rrbe-1")["ok"]
+    relay_eval.stage_relay_leg(proj_b1, rid_b1, "s1-g1", seed_dir=Path(op_b1["relay_dir"]) / "base", seed_score=100.0)
+    assert _delphi(
+        proj_b1, "record", run_id=rid_b1, agent_id="s1-g1", status="started", host_agent_id="wf:rrbe", request_id="r-rrbe-1"
+    )["ok"]
+
+    res_b1 = asyncio.run(
+        relay_wf.run_relay_workflow(
+            {**op_b1["workflow_args"], "python": sys.executable},
+            agent=lambda **_kw: (_ for _ in ()).throw(AssertionError("budget already exhausted")),
+            phase=lambda _n: None,
+            log=lambda *_a: None,
+            conversation_id="conv-rrbe",
+            step_index=1,
+            stagger_slice_seconds=0.01,
+            pause_poll_seconds=0.05,
+        )
+    )
+    assert res_b1["ok"] is True and res_b1["status"] == "partial", res_b1
+    assert res_b1["eval_count"] == 0
+    assert res_b1["slot_results"][0]["stop_reason"] == "budget_exhausted"
+    st_b1 = _delphi(proj_b1, "status", run_id=rid_b1)
+    assert {w["agent_id"]: w["status"] for w in st_b1["workers"]} == {"s1-g1": "failed"}
+
+    proj_b2 = _init_git_repo(
+        tmp_path / "relay-resume-zero-eval-wave2",
+        {
+            ".gitignore": ".work/\n.kvasir/\n",
+            "solver.py": "def solve():\n    return 100.0\n",
+            "eval.py": "import solver\nprint(f'kvasir_score={solver.solve()}')\n",
+        },
+    )
+    op_b2 = _delphi(
+        proj_b2,
+        "open",
+        mode="relay_climb",
+        goal="Classify 0-eval run with reconciled crashed leg and 0-eval wave2 as partial",
+        request_id="open-rrz2",
+        input={
+            "keep_files": ["solver.py"],
+            "eval_cmd": f"{shlex.quote(sys.executable)} eval.py",
+            "direction": "minimize",
+            "worker_count": 1,
+            "max_total_workers": 2,
+            "stagger_seconds": 0,
+            "referee_enabled": False,
+        },
+    )
+    assert op_b2["ok"], op_b2
+    rid_b2 = op_b2["run_id"]
+    assert _delphi(proj_b2, "prepare", run_id=rid_b2, agent_id="s1-g1", request_id="p-rrz2-1")["ok"]
+    relay_eval.stage_relay_leg(proj_b2, rid_b2, "s1-g1", seed_dir=Path(op_b2["relay_dir"]) / "base", seed_score=100.0)
+    assert _delphi(
+        proj_b2, "record", run_id=rid_b2, agent_id="s1-g1", status="started", host_agent_id="wf:rrz2", request_id="r-rrz2-1"
+    )["ok"]
+
+    def no_eval_wave2(*, role: str, **_kw: Any):
+        async def _run():
+            if role.startswith("Relay Hint "):
+                return {"target": 80.0, "direction": "below", "hint": "try"}
+            return {"outcome": "completed", "best_score": None, "evals_run": 0, "summary": "noop"}
+
+        return _run()
+
+    res_b2 = asyncio.run(
+        relay_wf.run_relay_workflow(
+            {**op_b2["workflow_args"], "python": sys.executable},
+            agent=no_eval_wave2,
+            phase=lambda _n: None,
+            log=lambda *_a: None,
+            conversation_id="conv-rrz2",
+            step_index=1,
+            stagger_slice_seconds=0.01,
+            pause_poll_seconds=0.05,
+        )
+    )
+    assert res_b2["ok"] is True and res_b2["status"] == "partial", res_b2
+    assert res_b2["eval_count"] == 0
+    assert res_b2["slot_results"][0]["waves"] == 1
+
+
+def test_async_parallel_cancel_falls_back_from_not_started_to_cancelled_and_releases_claims(tmp_path, monkeypatch):
+    async_wf = importlib.import_module("delphi.gestalt-work.async_workflow")
+
+    proj = tmp_path / "async-parallel-cancel-race"
+    proj.mkdir()
+    opened = _delphi(
+        proj,
+        "open",
+        mode="async_collaboration",
+        goal="Fallback not_started -> cancelled and release claims on parallel cancel race",
+        request_id="open-apcr",
+        input={"worker_count": 2},
+    )
+    assert opened["ok"], opened
+    run_id = opened["run_id"]
+    orig_status = async_wf.AsyncCliBridge.status
+    status_calls = {"n": 0}
+
+    async def stale_snapshot_status(self, *, limit: int = 50, **fields: Any) -> dict[str, Any]:
+        status_calls["n"] += 1
+        res = await orig_status(self, limit=limit, **fields)
+        if status_calls["n"] == 2 and res.get("ok"):
+            patched = dict(res)
+            patched["workers"] = [
+                ({**w, "status": "prepared"} if w.get("agent_id") == "worker-1" else w)
+                for w in (res.get("workers") or [])
+            ]
+            return patched
+        return res
+
+    monkeypatch.setattr(async_wf.AsyncCliBridge, "status", stale_snapshot_status)
+
+    def racing_parallel(items: list[Any], _fn: Any):
+        async def _run():
+            assert _delphi(
+                proj, "record", run_id=run_id, agent_id="worker-1", status="started", host_agent_id="wf:apcr1", request_id="r-apcr-1"
+            )["ok"]
+            assert _delphi(
+                proj,
+                "update",
+                run_id=run_id,
+                request_id="res-apcr-1",
+                input={"op": "reserve", "agent_id": "worker-1", "title": "Raced claim on worker-1"},
+            )["ok"]
+            raise asyncio.CancelledError()
+
+        return _run()
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            async_wf.run_async_workflow(
+                {**opened["workflow_args"], "python": sys.executable},
+                agent=lambda **_kw: (_ for _ in ()).throw(AssertionError("parallel short-circuited")),
+                parallel=racing_parallel,
+                phase=lambda _n: None,
+                log=lambda *_a: None,
+                conversation_id="conv-apcr",
+                step_index=1,
+            )
+        )
+    monkeypatch.undo()
+
+    st_after = _delphi(proj, "status", run_id=run_id)
+    assert st_after["ok"], st_after
+    by_w = {w["agent_id"]: w["status"] for w in st_after["workers"]}
+    assert by_w == {"worker-1": "cancelled", "worker-2": "not_started"}
+    assert len(st_after["tasks"]) == 1
+    assert st_after["tasks"][0]["state"] == "queued"
+    assert st_after["tasks"][0]["owner"] is None
+    report = proj / "cancel_report.md"
+    report.write_text("# Cancelled\n", encoding="utf-8")
+    fin = _delphi(
+        proj,
+        "finish",
+        run_id=run_id,
+        request_id="fin-apcr",
+        file_path=str(report),
+        status="stopped",
+        input={"reason": "cancelled cleanly"},
+    )
+    assert fin["ok"], fin

@@ -922,8 +922,10 @@ async def run_hard_workflow(
             w_status = str(stale.get("status") or "")
             target_st = "failed" if w_status == "running" else "not_started"
             recorded_ok, recorded_st = await _common.record_terminal_outcome(bridge, w_id, target_st, log=log)
-            if w_status == "running" or (recorded_ok and recorded_st == "cancelled"):
+            was_running = w_status == "running" or (recorded_ok and recorded_st == "cancelled")
+            if was_running or not recorded_ok:
                 reconciled_failed_workers += 1
+            if was_running:
                 try:
                     rel = await bridge.release_abandoned(w_id)
                     if rel.get("ok") and rel.get("released_task_ids"):
@@ -973,6 +975,7 @@ async def run_hard_workflow(
             "bootstrap_done": bool(had_clean_prior_gen or init_total_tasks > 0),
             "base_slots_alive": starting_workers,
             "blocked_exits": 0,
+            "abandoned_recruits": 0,
         }
 
         def _notify_wake() -> None:
@@ -1087,11 +1090,19 @@ async def run_hard_workflow(
                                     claimed_ticket = rec_claim.get("ticket")
                                     prep = await bridge.prepare(next_agent_id, followup_of=prev_agent_id)
                                     if not prep.get("ok"):
+                                        err_text = str(prep.get("error") or "")
                                         log(
                                             f"[slot {slot_idx}] prepare({next_agent_id}) stopped gracefully: "
-                                            f"{prep.get('error')}"
+                                            f"{err_text}"
                                         )
-                                        stop_reason = "prepare_stopped"
+                                        fleet_state["abandoned_recruits"] = (
+                                            int(fleet_state["abandoned_recruits"]) + 1
+                                        )
+                                        stop_reason = (
+                                            "budget_exhausted"
+                                            if "budget" in err_text.lower()
+                                            else "prepare_stopped"
+                                        )
                                         break
                                     active_agent_by_slot[slot_idx] = next_agent_id
                                 elif (
@@ -1125,11 +1136,16 @@ async def run_hard_workflow(
                                 dispatch_failures = 0
                                 prep = await bridge.prepare(next_agent_id, followup_of=prev_agent_id)
                                 if not prep.get("ok"):
+                                    err_text = str(prep.get("error") or "")
                                     log(
                                         f"[slot {slot_idx}] prepare({next_agent_id}) stopped gracefully: "
-                                        f"{prep.get('error')}"
+                                        f"{err_text}"
                                     )
-                                    stop_reason = "prepare_stopped"
+                                    stop_reason = (
+                                        "budget_exhausted"
+                                        if "budget" in err_text.lower()
+                                        else "prepare_stopped"
+                                    )
                                     break
                                 active_agent_by_slot[slot_idx] = next_agent_id
                             elif (
@@ -1549,6 +1565,10 @@ async def run_hard_workflow(
             for s in slot_results
             if s.get("stop_reason") in _common.FAILED_SLOT_STOP_REASONS
         ]
+        prepare_stopped_slots = [
+            s for s in slot_results if s.get("stop_reason") == "prepare_stopped"
+        ]
+        abandoned_recruits = int(fleet_state.get("abandoned_recruits", 0))
         any_failed_gen = (
             any(int(s.get("failed_generations", 0)) > 0 for s in slot_results)
             or reconciled_failed_workers > 0
@@ -1566,7 +1586,16 @@ async def run_hard_workflow(
             open_tasks > 0
             or open_suggestions
             or failed_slots
-            or (completed_tasks == 0 and (any_failed_gen or total_referee_resets > 0 or any_blocked_exit))
+            or abandoned_recruits > 0
+            or (
+                completed_tasks == 0
+                and (
+                    any_failed_gen
+                    or total_referee_resets > 0
+                    or any_blocked_exit
+                    or bool(prepare_stopped_slots)
+                )
+            )
         ):
             finish_status = "partial"
             parts = []
@@ -1576,7 +1605,11 @@ async def run_hard_workflow(
                 parts.append(f"{len(open_suggestions)} unresolved suggestion(s)")
             if failed_slots:
                 parts.append(f"{len(failed_slots)} failed slot(s)")
-            elif completed_tasks == 0:
+            if abandoned_recruits > 0:
+                parts.append(f"{abandoned_recruits} claimed recruit ticket(s) failed prepare")
+            if completed_tasks == 0:
+                if prepare_stopped_slots:
+                    parts.append(f"{len(prepare_stopped_slots)} slot(s) stopped during prepare with 0 completed tasks")
                 if any_failed_gen:
                     parts.append("generation failures with 0 completed tasks")
                 if total_referee_resets > 0:
