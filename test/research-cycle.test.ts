@@ -1053,7 +1053,7 @@ test('finish separates non-completed denominator runs into attempt_receipts, rep
   assert.deepEqual(byId.get('R1').run_ids,['r_ok_1']);
   assert.deepEqual(byId.get('R1').attempt_run_ids,['r_fail_1']);
   assert.deepEqual(byId.get('FINAL').run_ids,['r_ok_1']);
-  assert.ok(claimMap.editorial_gaps.some((g:string)=>g.startsWith('unmatched_request:')));
+  assert.ok(claimMap.editorial_gaps.some((g:string)=>g.startsWith('unmatched_request_key:')));
   assert.ok(!claimMap.editorial_gaps.includes('no_managed_run_receipts_attached'));
 
   // Real initialized Kvasir project verifies claim-map.json end-to-end via EvidenceService.verify_claim_map_file.
@@ -1133,4 +1133,20 @@ test('finish separates non-completed denominator runs into attempt_receipts, rep
   assert.equal(realClaimMap.embedded_run_receipts.length,1);
   assert.equal(realClaimMap.attempt_receipts.length,1);
   assert.equal(realClaimMap.embedded_run_receipts[0].run_id,okRunId);
+
+  // Promoting a failed run as incumbent.runId must stay in R1/FINAL run_ids, flag incumbent_run_not_completed, and fail verifyClaimMap().
+  const failRunId=realCycle.store!.state.requests.find(r=>r.key.endsWith('-fail'))!.runId!;
+  realCycle.store!.state.status='active';
+  realCycle.store!.state.phase='deciding';
+  const badFin=await realCycle.decision('finish','Attempted bogus promotion of failed run.',realCtx,undefined,{
+    incumbent:{summary:'Bogus failed winner',runId:failRunId,metric:'0.99'},
+  });
+  assert.equal(badFin.claim_map_verification?.checked,true);
+  assert.equal(badFin.claim_map_verification?.ok,false);
+  assert.ok((badFin.claim_map_verification?.issues || []).some((issue:string)=>issue.includes(failRunId)));
+  const badClaimMap=JSON.parse(await readFile(badFin.claim_map_path!,'utf8'));
+  const badById=new Map<string,any>(badClaimMap.claims.map((c:any)=>[c.claim_id,c]));
+  assert.ok(badById.get('R1').run_ids.includes(failRunId));
+  assert.ok(badById.get('FINAL').run_ids.includes(failRunId));
+  assert.ok(badClaimMap.editorial_gaps.includes(`incumbent_run_not_completed:${failRunId}`));
 });

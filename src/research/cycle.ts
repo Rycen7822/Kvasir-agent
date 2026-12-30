@@ -765,7 +765,11 @@ export class ResearchCycle {
           else if (typeof rec.run_id === "string" && rec.run_id.trim()) attemptReceipts.push(rec);
         }
         const supportingRunIds = mergeRunIds(supportingReceipts.map(r => (typeof r.run_id === "string" ? r.run_id : undefined)));
+        const supportingRunIdSet = new Set(supportingRunIds);
         const attemptRunIds = new Set(mergeRunIds(attemptReceipts.map(r => (typeof r.run_id === "string" ? r.run_id : undefined))));
+        const incExplicitRunIds = new Set(
+          mergeRunIds([store.state.incumbent?.runId], store.state.incumbent?.confirmationRunIds),
+        );
         const unmatchedRequestKeys = Array.from(
           new Set(store.state.requests.filter(req => !req.runId).map(req => req.key)),
         );
@@ -778,7 +782,9 @@ export class ResearchCycle {
           const incRuns = store.state.incumbent?.round === entry.round
             ? [store.state.incumbent.runId, ...(store.state.incumbent.confirmationRunIds || [])]
             : [];
-          const matchedRun = mergeRunIds(entry.runIds, requestRuns, incRuns).filter(rid => !attemptRunIds.has(rid));
+          const matchedRun = mergeRunIds(entry.runIds, requestRuns, incRuns).filter(
+            rid => !attemptRunIds.has(rid) || incExplicitRunIds.has(rid),
+          );
           const matchedAttempts = mergeRunIds(entry.runIds, requestRuns).filter(rid => attemptRunIds.has(rid));
           return {
             claim_id: `R${entry.round}`,
@@ -800,7 +806,7 @@ export class ResearchCycle {
           ...claimEntries.map(claim => claim.run_ids),
           [store.state.incumbent?.runId],
           store.state.incumbent?.confirmationRunIds,
-        ).filter(rid => !attemptRunIds.has(rid));
+        ).filter(rid => !attemptRunIds.has(rid) || incExplicitRunIds.has(rid));
         claimEntries.push({
           claim_id: "FINAL",
           location: `${relReport}#summary`,
@@ -815,14 +821,17 @@ export class ResearchCycle {
           result: relReport,
         });
         const editorialGaps: string[] = [];
-        if (store.state.incumbent && !store.state.incumbent.runId) {
+        const incRunId = store.state.incumbent?.runId?.trim() || "";
+        if (store.state.incumbent && !incRunId) {
           editorialGaps.push("incumbent_missing_managed_run_id");
+        } else if (store.state.incumbent && !supportingRunIdSet.has(incRunId)) {
+          editorialGaps.push(`incumbent_run_not_completed:${incRunId}`);
         }
         if (!finalRunIds.length) {
           editorialGaps.push("no_managed_run_receipts_attached");
         }
         for (const key of unmatchedRequestKeys) {
-          editorialGaps.push(`unmatched_request:${key}`);
+          editorialGaps.push(`unmatched_request_key:${key}`);
         }
         const claimMapPath = await store.file("claim-map.json", JSON.stringify({
           schema_version: 1,
