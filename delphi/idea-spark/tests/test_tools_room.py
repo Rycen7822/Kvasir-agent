@@ -168,6 +168,90 @@ def test_room_create_can_check_reachable_dashboard_link(temp_idea_spark_db):
     assert "dashboard_warning" not in result
 
 
+def test_room_create_validates_dashboard_base_url_and_loopback_check(temp_idea_spark_db):
+    for bad_url in (
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:8765",
+        "javascript:alert(1)",
+        "",
+        "http://127.0.0.1:99999",
+        "http://user:pass@127.0.0.1:8765",
+        "http://127.0.0.1:8765?x=1",
+        "http://127.0.0.1:8765#frag",
+    ):
+        res = call(
+            idea_spark_room_create,
+            {"room_id": "bad-url-room", "title": "bad", "topic": "bad", "dashboard_base_url": bad_url},
+        )
+        assert res["success"] is False, bad_url
+        res_checked = call(
+            idea_spark_room_create,
+            {
+                "room_id": "bad-url-room",
+                "title": "bad",
+                "topic": "bad",
+                "dashboard_base_url": bad_url,
+                "check_dashboard": True,
+            },
+        )
+        assert res_checked["success"] is False, bad_url
+
+    for remote_url in ("http://example.com:8765", "http://169.254.169.254", "https://internal.corp:8765"):
+        blocked = call(
+            idea_spark_room_create,
+            {
+                "room_id": "ssrf-room",
+                "title": "ssrf",
+                "topic": "ssrf",
+                "dashboard_base_url": remote_url,
+                "check_dashboard": True,
+            },
+        )
+        assert blocked["success"] is False, remote_url
+        blocked_meta = call(
+            idea_spark_room_create,
+            {
+                "room_id": "ssrf-room",
+                "title": "ssrf",
+                "topic": "ssrf",
+                "metadata": {"dashboard_base_url": remote_url},
+                "check_dashboard": True,
+            },
+        )
+        assert blocked_meta["success"] is False, remote_url
+
+    assert call(idea_spark_room_status, {"room_id": "bad-url-room"})["success"] is False
+    assert call(idea_spark_room_status, {"room_id": "ssrf-room"})["success"] is False
+
+    unchecked_https = call(
+        idea_spark_room_create,
+        {
+            "room_id": "remote-unchecked",
+            "title": "remote",
+            "topic": "unchecked https display url",
+            "dashboard_base_url": "https://dashboard.example.com/",
+        },
+    )
+    assert unchecked_https["success"] is True
+    assert unchecked_https["dashboard_url"] == "https://dashboard.example.com/"
+    assert unchecked_https["dashboard_checked"] is False
+
+    port = _unused_localhost_port()
+    for host in ("localhost", "[::1]"):
+        checked = call(
+            idea_spark_room_create,
+            {
+                "title": f"loopback {host}",
+                "topic": "loopback check allowed",
+                "dashboard_base_url": f"http://{host}:{port}",
+                "check_dashboard": True,
+                "dashboard_timeout_s": 0.05,
+            },
+        )
+        assert checked["success"] is True
+        assert checked["dashboard_checked"] is True
+
+
 def test_room_create_join_post_read_round_trip(temp_idea_spark_db):
     room_id = make_room(["agent-a"])
 

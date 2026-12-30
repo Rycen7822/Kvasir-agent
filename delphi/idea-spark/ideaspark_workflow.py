@@ -7,8 +7,10 @@ fuzzy choices and model tier overrides via `args`.
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -198,7 +200,9 @@ def _read_room_meta(db_path: str | None, room_id: str) -> dict[str, Any]:
     if not db_path or not Path(db_path).is_file():
         return {}
     try:
-        with sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True) as conn:
+        with contextlib.closing(
+            sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
+        ) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only = ON")
             conn.execute("PRAGMA busy_timeout = 30000")
@@ -1172,6 +1176,7 @@ class _IdeaSparkRunner:
         raw_c1 = str(rev_res.get("recommendation") or "revise")
         decision = raw_c1 if raw_c1 in {"survive", "revise", "reject"} else "revise"
         approved_feedback: list[str] = []
+        audited = False
         structural_req = str(rev_res.get("structural_requirement") or "").strip()
 
         async def _audit_review(target_rev: dict[str, Any], round_id: str, phase_prefix: str, rec_label: str) -> dict[str, Any]:
@@ -1191,6 +1196,7 @@ class _IdeaSparkRunner:
 
         if decision == "reject" or bool(rev_res.get("has_blocking_objection")):
             self.phase("deep-stage1-audit")
+            audited = True
             audit_out = await _audit_review(rev_rec, "C1", "stage1", decision)
             approved_feedback = list(audit_out["approved_feedback"])
             if audit_out["audit_blocked_ids"]:
@@ -1204,11 +1210,15 @@ class _IdeaSparkRunner:
 
         if decision == "revise":
             self.phase("deep-stage1-polish")
-            polish_guidance = (
-                "Approved verbatim feedback:\n" + "\n".join(f"- {x}" for x in approved_feedback)
-                if approved_feedback
-                else f"Weakest dimension: {rev_res.get('weakest_dimension', 'clarity')}; objection: {rev_res.get('strongest_objection', '')}"
-            )
+            if approved_feedback:
+                polish_guidance = "Approved verbatim feedback:\n" + "\n".join(f"- {x}" for x in approved_feedback)
+            elif audited:
+                polish_guidance = (
+                    f"Weakest dimension: {rev_res.get('weakest_dimension') or 'clarity'}. "
+                    "No blocking objections passed audit; confine polish strictly to non-blocking clarity/parsimony improvements without acting on withheld objections."
+                )
+            else:
+                polish_guidance = f"Weakest dimension: {rev_res.get('weakest_dimension', 'clarity')}; objection: {rev_res.get('strongest_objection', '')}"
             c2_rec = await self.deliver_one(
                 "innovator-c2",
                 "Innovator",
@@ -1345,12 +1355,23 @@ class _IdeaSparkRunner:
             schema=PROPOSAL_AUDITOR_SCHEMA,
             model=self.model("proposal_auditor", "auditor"),
         )
+        async def _record_proposal_audit(rec: dict[str, Any], round_label: str) -> bool:
+            nonlocal audit_blocked_ids
+            res = rec["result"]
+            blocked = res.get("audit_blocked") is True
+            if blocked:
+                audit_blocked_ids = list(dict.fromkeys([*audit_blocked_ids, rec["artifact_id"]]))
+            if unresolved := _base.clean_str_list(res.get("unresolved_needs")):
+                await self.bridge.update({"needs": _need_items(unresolved, f"Unresolved dependency routed from {round_label} proposal audit")})
+            return blocked
+
         await self.add_links([(audit_rec["artifact_id"], "audits", active_prop_id)])
+        p1_blocked = await _record_proposal_audit(audit_rec, "P1")
         audit_res = audit_rec["result"]
         action = str(audit_res.get("recommended_action") or "incomplete")
         proposal_revisions = 0
 
-        if action == "revise_proposal":
+        if action == "revise_proposal" and not p1_blocked and not audit_blocked_ids:
             self.phase("deep-stage2-revise")
             revise_guidance = "## Approved Diagnoses & PRUNE Removals (Bounded 1-Pass Revision)\n" + "\n".join([
                 *(f"- Diagnosis: {d}" for d in _as_list(audit_res.get("approved_diagnoses"))),
@@ -1385,12 +1406,11 @@ class _IdeaSparkRunner:
                 model=self.model("proposal_auditor", "auditor"),
             )
             await self.add_links([(audit_rec["artifact_id"], "audits", active_prop_id)])
+            await _record_proposal_audit(audit_rec, "P2")
             audit_res = audit_rec["result"]
             action = str(audit_res.get("recommended_action") or "incomplete")
 
         cov_complete = audit_res.get("coverage_complete") is True
-        if audit_res.get("audit_blocked") is True:
-            audit_blocked_ids = list(dict.fromkeys([*audit_blocked_ids, audit_rec["artifact_id"]]))
 
         base_finish = {
             "final_artifact_id": active_prop_id,
@@ -1398,12 +1418,23 @@ class _IdeaSparkRunner:
             "audit_blocked_artifact_ids": audit_blocked_ids,
             **({"active_gap_artifact_id": gap_artifact_id} if gap_artifact_id else {}),
         }
-        if action in {"return_to_innovator", "return_to_gap_finder"}:
+        if action in {"return_to_innovator", "return_to_gap_finder"} and not audit_blocked_ids:
             finish_payload = {**base_finish, "status": "stopped", "stop_reason": f"proposal_auditor_{action}", "coverage_complete": cov_complete, "termination_reason": "audited_rejection" if action == "return_to_innovator" else "review_inconclusive"}
-        elif action == "ready_for_human" and not audit_blocked_ids:
-            finish_payload = {**base_finish, "status": "completed", "coverage_complete": cov_complete, "termination_reason": "all_scopes_reviewed" if cov_complete else "execution_incomplete"}
+        elif action == "ready_for_human" and cov_complete and not audit_blocked_ids:
+            finish_payload = {**base_finish, "status": "completed", "coverage_complete": True, "termination_reason": "all_scopes_reviewed"}
         else:
-            finish_payload = {**base_finish, "status": "stopped", "stop_reason": f"proposal_audit_{action}", "coverage_complete": False, "termination_reason": "execution_incomplete" if audit_blocked_ids else "review_inconclusive"}
+            stop_reason = (
+                "proposal_audit_blocked"
+                if audit_blocked_ids
+                else ("proposal_audit_coverage_incomplete" if action == "ready_for_human" and not cov_complete else f"proposal_audit_{action}")
+            )
+            finish_payload = {
+                **base_finish,
+                "status": "stopped",
+                "stop_reason": stop_reason,
+                "coverage_complete": False,
+                "termination_reason": "execution_incomplete" if (audit_blocked_ids or not cov_complete or action == "incomplete") else "review_inconclusive",
+            }
 
         finish_res = await self.bridge.finish_room(finish_payload)
         self.log(f"deep_exploration stage={stage} finished status={finish_payload['status']} action={action}")
@@ -1462,6 +1493,8 @@ class _IdeaSparkRunner:
                     raise RuntimeError(f"IdeaCard {locked_card_id} has no readable file_path")
 
         next_base = {"kvasir_root": str(self.bridge.kvasir_root), "project": str(self.bridge.project), "room_id": self.bridge.room_id, "mode": "deep_exploration"}
+        if str(self.args.get("state_dir") or "").strip():
+            next_base["state_dir"] = str(self.bridge.state_dir)
 
         if stage in {"gap", "full"}:
             gap_rec = await self._deep_gap(artifacts)
@@ -1547,7 +1580,8 @@ async def run_ideaspark_workflow(
     kvasir_root = Path(args["kvasir_root"]).expanduser().resolve()
     project = Path(args["project"]).expanduser().resolve()
     room_id = _validate_room_id(str(args.get("room_id") or "").strip())
-    state_dir = project / ".kvasir" / "delphi"
+    raw_state_dir = str(args.get("state_dir") or "").strip() or os.environ.get("DELPHI_HOME", "").strip()
+    state_dir = Path(raw_state_dir or (project / ".kvasir" / "delphi")).expanduser().resolve()
     python_bin = await _base.resolve_python_bin(args)
 
     with tempfile.TemporaryDirectory(prefix=f"ideaspark_wf_{room_id[:16]}_") as tmp_root:

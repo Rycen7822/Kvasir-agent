@@ -3,6 +3,8 @@ import os
 import re
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib import resources
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -65,28 +67,42 @@ class IdeaSparkStore:
     def __init__(self, db_path: str | Path | None = None):
         self.db_path = Path(db_path) if db_path is not None else default_db_path()
 
-    def connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 30000")
-        conn.execute("PRAGMA journal_mode = WAL")
-        return conn
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 30000")
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
-    def connect_readonly(self) -> sqlite3.Connection:
+    @contextmanager
+    def connect_readonly(self) -> Iterator[sqlite3.Connection]:
         resolved = self.db_path.resolve()
         if not resolved.exists():
             raise FileNotFoundError(resolved)
-        conn = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute("PRAGMA busy_timeout = 30000")
-        return conn
+        conn = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=30.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 30000")
+            yield conn
+        finally:
+            conn.close()
 
     def initialize(self) -> None:
         def run() -> None:
             with self.connect() as conn:
+                mode = conn.execute("PRAGMA journal_mode").fetchone()
+                if not mode or str(mode[0]).lower() != "wal":
+                    conn.execute("PRAGMA journal_mode = WAL")
                 # Rebuilding a referenced table requires FK checks after the copy.
                 # Execute every statement in one transaction, including its marker.
                 conn.execute(

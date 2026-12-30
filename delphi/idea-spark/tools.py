@@ -6,9 +6,8 @@ import uuid
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
-import urllib.error
 import urllib.request
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 try:
     from .export import render_markdown
@@ -23,6 +22,7 @@ except ImportError:
 
 NEED_STATUSES = {"open", "claimed", "resolved", "stale", "cancelled"}
 DEFAULT_DASHBOARD_BASE_URL = "http://127.0.0.1:8765"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def _json(payload: dict) -> str:
@@ -45,19 +45,37 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
 
-def _dashboard_base_url(args: dict) -> str:
+def _dashboard_base_url(args: dict, *, require_loopback: bool = False) -> str:
     metadata_value = args.get("metadata")
     metadata = metadata_value if isinstance(metadata_value, dict) else {}
-    value = args.get("dashboard_base_url") or metadata.get("dashboard_base_url") or DEFAULT_DASHBOARD_BASE_URL
-    return str(value).rstrip("/")
+    if args.get("dashboard_base_url") is not None:
+        raw = args["dashboard_base_url"]
+    elif metadata.get("dashboard_base_url") is not None:
+        raw = metadata["dashboard_base_url"]
+    else:
+        raw = DEFAULT_DASHBOARD_BASE_URL
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("dashboard_base_url must be a nonempty http(s) URL")
+    value = raw.strip().rstrip("/")
+    if any(ord(ch) <= 32 for ch in value):
+        raise ValueError("dashboard_base_url contains invalid whitespace or control characters")
+    parts = urlsplit(value)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        raise ValueError("dashboard_base_url must use http or https with a valid host")
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ValueError("dashboard_base_url must not include credentials, query, or fragment")
+    _ = parts.port
+    if require_loopback and parts.hostname.lower() not in _LOOPBACK_HOSTS:
+        raise ValueError("dashboard_base_url host must be loopback (127.0.0.1, localhost, or ::1) when check_dashboard is enabled")
+    return value
 
 
-def _room_url(room_id: str, args: dict) -> str:
-    return f"{_dashboard_base_url(args)}/room/{quote(str(room_id), safe='')}"
+def _room_url(room_id: str, base_url: str) -> str:
+    return f"{base_url}/room/{quote(str(room_id), safe='')}"
 
 
-def _dashboard_snapshot_url(room_id: str, args: dict) -> str:
-    return f"{_dashboard_base_url(args)}/api/rooms/{quote(str(room_id), safe='')}/snapshot"
+def _dashboard_snapshot_url(room_id: str, base_url: str) -> str:
+    return f"{base_url}/api/rooms/{quote(str(room_id), safe='')}/snapshot"
 
 
 def _truthy(value: Any) -> bool:
@@ -73,13 +91,17 @@ def _dashboard_check(room_id: str, args: dict) -> dict[str, Any]:
     timeout_s = _finite_float(args.get("dashboard_timeout_s"), 1.0, "dashboard_timeout_s", minimum=0.0)
     if isinstance(timeout_s, str):
         timeout_s = 1.0
-    room_url = _room_url(room_id, args)
-    snapshot_url = _dashboard_snapshot_url(room_id, args)
+    base_url = _dashboard_base_url(args, require_loopback=True)
+    room_url = _room_url(room_id, base_url)
+    snapshot_url = _dashboard_snapshot_url(room_id, base_url)
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.HTTPSHandler())
     try:
-        with urllib.request.urlopen(room_url, timeout=timeout_s) as response:
+        with opener.open(room_url, timeout=timeout_s) as response:
             if response.status != 200:
                 raise RuntimeError(f"room page returned HTTP {response.status}")
-        with urllib.request.urlopen(snapshot_url, timeout=timeout_s) as response:
+        with opener.open(snapshot_url, timeout=timeout_s) as response:
             payload = json.loads(response.read().decode("utf-8"))
             if response.status != 200 or payload.get("success") is not True:
                 raise RuntimeError(f"room snapshot was not successful: {payload}")
@@ -177,6 +199,21 @@ def _run_write(conn: sqlite3.Connection | None, fn: Callable[[sqlite3.Connection
         with store.connect() as active_conn:
             active_conn.execute("BEGIN IMMEDIATE")
             return fn(active_conn)
+
+    return with_retry(run)
+
+
+def _run_read(room_id: str, fn: Callable[[sqlite3.Connection], str]) -> str:
+    def run() -> str:
+        try:
+            with IdeaSparkStore().connect_readonly() as conn:
+                return fn(conn)
+        except FileNotFoundError:
+            return err("unknown room_id", room_id=room_id)
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return err("unknown room_id", room_id=room_id)
+            raise
 
     return with_retry(run)
 
@@ -325,6 +362,11 @@ def idea_spark_room_create(args: dict, **kwargs) -> str:
         timeout_check = _finite_float(args.get("dashboard_timeout_s"), 1.0, "dashboard_timeout_s", minimum=0.0)
         if isinstance(timeout_check, str):
             return timeout_check
+    check_dashboard = _truthy(args.get("check_dashboard"))
+    try:
+        base_url = _dashboard_base_url(args, require_loopback=check_dashboard)
+    except ValueError as exc:
+        return err(str(exc))
     try:
         if "workflow_mode" in args:
             if "workflow_mode" in metadata and metadata["workflow_mode"] != args["workflow_mode"]:
@@ -366,11 +408,11 @@ def idea_spark_room_create(args: dict, **kwargs) -> str:
         "room_id": room_id,
         "status": args.get("status", "open"),
         **workflow_summary(metadata, args.get("status", "open")),
-        "dashboard_url": f"{_dashboard_base_url(args)}/",
-        "room_url": _room_url(room_id, args),
+        "dashboard_url": f"{base_url}/",
+        "room_url": _room_url(room_id, base_url),
         "dashboard_checked": False,
     }
-    if _truthy(args.get("check_dashboard")):
+    if check_dashboard:
         response.update(_dashboard_check(room_id, args))
     return ok(response)
 
@@ -473,20 +515,18 @@ def idea_spark_message_read(args: dict, **kwargs) -> str:
             params.append(args[field])
     params.append(limit)
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            if not _room(conn, args["room_id"]):
-                return err("unknown room_id", room_id=args["room_id"])
-            rows = conn.execute(
-                f"select * from messages where {' and '.join(clauses)} order by message_id {order} limit ?",
-                params,
-            ).fetchall()
+    def read(conn: sqlite3.Connection) -> str:
+        if not _room(conn, args["room_id"]):
+            return err("unknown room_id", room_id=args["room_id"])
+        rows = conn.execute(
+            f"select * from messages where {' and '.join(clauses)} order by message_id {order} limit ?",
+            params,
+        ).fetchall()
         messages = [_message_dict(row) for row in rows]
         last_message_id = max((message["message_id"] for message in messages), default=None)
         return ok({"room_id": args["room_id"], "messages": messages, "next_cursor": {"last_message_id": last_message_id}})
 
-    return with_retry(run)
+    return _run_read(args["room_id"], read)
 
 
 def idea_spark_room_status(args: dict, **kwargs) -> str:
@@ -494,17 +534,15 @@ def idea_spark_room_status(args: dict, **kwargs) -> str:
     if missing:
         return err(f"missing required field: {missing}")
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            room = _room(conn, args["room_id"])
-            if not room:
-                return err("unknown room_id", room_id=args["room_id"])
-            counts = _room_counts(conn, args["room_id"])
-            joined = _joined_agents(conn, args["room_id"])
-            latest_gate = _latest_gate(conn, args["room_id"])
-            open_need_summary = _open_need_summary(conn, args["room_id"])
-            cursors = _room_cursors(conn, args["room_id"])
+    def read(conn: sqlite3.Connection) -> str:
+        room = _room(conn, args["room_id"])
+        if not room:
+            return err("unknown room_id", room_id=args["room_id"])
+        counts = _room_counts(conn, args["room_id"])
+        joined = _joined_agents(conn, args["room_id"])
+        latest_gate = _latest_gate(conn, args["room_id"])
+        open_need_summary = _open_need_summary(conn, args["room_id"])
+        cursors = _room_cursors(conn, args["room_id"])
         expected = _expected_agents(room)
         missing_agents = [agent for agent in expected if agent not in set(joined)]
         return ok(
@@ -523,7 +561,7 @@ def idea_spark_room_status(args: dict, **kwargs) -> str:
             }
         )
 
-    return with_retry(run)
+    return _run_read(args["room_id"], read)
 
 
 def idea_spark_round_wait(args: dict, **kwargs) -> str:
@@ -543,15 +581,22 @@ def idea_spark_round_wait(args: dict, **kwargs) -> str:
     if isinstance(timeout_s, str):
         return timeout_s
     deadline = time.monotonic() + timeout_s
-    store = _store()
+    store = IdeaSparkStore()
 
     def snapshot() -> tuple[str, list[str], list[str]] | str:
-        with store.connect() as conn:
-            room = _room(conn, args["room_id"])
-            if not room:
+        try:
+            with store.connect_readonly() as conn:
+                room = _room(conn, args["room_id"])
+                if not room:
+                    return err("unknown room_id", room_id=args["room_id"])
+                expected = expected_override if expected_override is not None else _expected_agents(room)
+                arrived_raw = _arrived_agents(conn, args["room_id"], args["round_id"], phases)
+        except FileNotFoundError:
+            return err("unknown room_id", room_id=args["room_id"])
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
                 return err("unknown room_id", room_id=args["room_id"])
-            expected = expected_override if expected_override is not None else _expected_agents(room)
-            arrived_raw = _arrived_agents(conn, args["room_id"], args["round_id"], phases)
+            raise
         arrived = _ordered_subset(expected, arrived_raw)
         missing_agents = [agent for agent in expected if agent not in set(arrived_raw)]
         status = "complete" if not missing_agents else "waiting"
@@ -610,23 +655,21 @@ def idea_spark_room_export(args: dict, **kwargs) -> str:
     if args.get("format", "markdown") != "markdown":
         return err("unsupported export format", format=args.get("format"))
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            room = _room(conn, args["room_id"])
-            if not room:
-                return err("unknown room_id", room_id=args["room_id"])
-            messages = _all_messages(conn, args["room_id"])
-            artifacts = _all_artifacts(conn, args["room_id"])
-            gates = _all_gates(conn, args["room_id"])
-            open_needs = _all_open_needs(conn, args["room_id"])
-            links = [dict(row) for row in conn.execute(
-                "select source_artifact_id, relation, target_artifact_id from artifact_links where room_id = ? order by link_id",
-                (args["room_id"],),
-            ).fetchall()]
-            artifact_count = len(artifacts)
-            gate_count = len(gates)
-            open_need_count = len(open_needs)
+    def read(conn: sqlite3.Connection) -> str:
+        room = _room(conn, args["room_id"])
+        if not room:
+            return err("unknown room_id", room_id=args["room_id"])
+        messages = _all_messages(conn, args["room_id"])
+        artifacts = _all_artifacts(conn, args["room_id"])
+        gates = _all_gates(conn, args["room_id"])
+        open_needs = _all_open_needs(conn, args["room_id"])
+        links = [dict(row) for row in conn.execute(
+            "select source_artifact_id, relation, target_artifact_id from artifact_links where room_id = ? order by link_id",
+            (args["room_id"],),
+        ).fetchall()]
+        artifact_count = len(artifacts)
+        gate_count = len(gates)
+        open_need_count = len(open_needs)
         return ok(
             {
                 "room_id": args["room_id"],
@@ -638,7 +681,7 @@ def idea_spark_room_export(args: dict, **kwargs) -> str:
             }
         )
 
-    return with_retry(run)
+    return _run_read(args["room_id"], read)
 
 
 def _artifact(conn: sqlite3.Connection, artifact_id: str) -> dict | None:
@@ -893,16 +936,14 @@ def idea_spark_artifact_read(args: dict, **kwargs) -> str:
             params.append(args[arg_name])
     params.append(limit)
 
-    def run() -> str:
-        store = _store()
-        with store.connect() as conn:
-            if not _room(conn, args["room_id"]):
-                return err("unknown room_id", room_id=args["room_id"])
-            rows = conn.execute(
-                f"select * from artifacts where {' and '.join(clauses)} order by {sort_column} {order}, rowid {order} limit ?",
-                params,
-            ).fetchall()
-            artifacts = [_artifact_dict(conn, row, relation_depth) for row in rows]
+    def read(conn: sqlite3.Connection) -> str:
+        if not _room(conn, args["room_id"]):
+            return err("unknown room_id", room_id=args["room_id"])
+        rows = conn.execute(
+            f"select * from artifacts where {' and '.join(clauses)} order by {sort_column} {order}, rowid {order} limit ?",
+            params,
+        ).fetchall()
+        artifacts = [_artifact_dict(conn, row, relation_depth) for row in rows]
         last_updated_at = max((artifact["updated_at"] for artifact in artifacts), default=None)
         return ok(
             {
@@ -912,7 +953,7 @@ def idea_spark_artifact_read(args: dict, **kwargs) -> str:
             }
         )
 
-    return with_retry(run)
+    return _run_read(args["room_id"], read)
 
 
 def idea_spark_artifact_link(args: dict, **kwargs) -> str:
@@ -950,6 +991,11 @@ def idea_spark_artifact_status_update(args: dict, **kwargs) -> str:
         return err("invalid artifact status", status=args["status"])
 
     def apply(conn: sqlite3.Connection) -> str:
+        room = _room(conn, args["room_id"])
+        if not room:
+            return err("unknown room_id", room_id=args["room_id"])
+        if room["status"] in TERMINAL_STATUSES:
+            return err("room is already closed; create a new room", room_id=args["room_id"], room_status=room["status"])
         if not _artifact_in_room(conn, args["room_id"], args["artifact_id"]):
             return err("unknown artifact_id", artifact_id=args["artifact_id"])
         conn.execute(

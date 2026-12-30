@@ -968,3 +968,228 @@ def test_deep_stage1_audit_gates_id_failfast_and_breadth_polish_edge_cases(tmp_p
     assert len(res_br["polished_artifact_ids"]) == 1
     assert res_br["swap_consistency"]["total_pairs"] == 3
     assert res_br["swap_consistency"]["consistent_pairs"] == 3
+
+
+def test_deep_stage2_incomplete_coverage_p1_audit_block_and_unresolved_needs(tmp_path):
+    wf = _load_ideaspark_wf()
+    locked_file = tmp_path / "locked_stage2.md"
+    locked_file.write_text("# Locked IdeaCard\nSingle concise mechanism.\n", encoding="utf-8")
+
+    proj_inc = tmp_path / "deep-s2-incomplete-cov"
+    opened_inc = _open_room(proj_inc, "deep_exploration", "Incomplete coverage must stop", "req_s2_inc")
+
+    async def agent_inc(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        if role == "ProposalWriter":
+            return {"summary": "p1", "body": "# Proposal P1\nFixed mechanism.\n"}
+        if role == "ProposalAuditor":
+            return {
+                "recommended_action": "ready_for_human",
+                "coverage_complete": False,
+                "audit_blocked": False,
+                "summary": "Missing check on primary citation.",
+                "body": "# Audit P1\nIncomplete coverage.\n",
+            }
+        raise AssertionError(role)
+
+    res_inc = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened_inc["workflow_args"], "python": sys.executable, "stage": "stage2", "locked_ideacard_path": str(locked_file)},
+            agent=agent_inc,
+        )
+    )
+    assert res_inc["status"] == "stopped"
+    assert res_inc["coverage_complete"] is False
+    st_inc = _cli_call(proj_inc, {"project": str(proj_inc), "workflow": "idea_spark", "action": "status", "room_id": opened_inc["room_id"]})
+    assert st_inc["status"] == "stopped"
+    assert st_inc["checkpoint"]["termination_reason"] == "execution_incomplete"
+
+    proj_blk = tmp_path / "deep-s2-p1-blocked"
+    opened_blk = _open_room(proj_blk, "deep_exploration", "P1 audit_blocked must halt before P2", "req_s2_blk")
+    blk_roles: list[str] = []
+
+    async def agent_p1_blocked(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        blk_roles.append(role)
+        if role == "ProposalWriter":
+            assert len([r for r in blk_roles if r == "ProposalWriter"]) == 1
+            return {"summary": "p1", "body": "# Proposal P1\n"}
+        if role == "ProposalAuditor":
+            return {
+                "recommended_action": "revise_proposal",
+                "coverage_complete": True,
+                "audit_blocked": True,
+                "approved_diagnoses": ["Unverified diagnosis"],
+                "unresolved_needs": ["Verify primary bound in Lemma 2"],
+                "summary": "Blocked audit.",
+                "body": "# Audit P1\nAudit blocked.\n",
+            }
+        raise AssertionError(role)
+
+    res_blk = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened_blk["workflow_args"], "python": sys.executable, "stage": "stage2", "locked_ideacard_path": str(locked_file)},
+            agent=agent_p1_blocked,
+        )
+    )
+    assert res_blk["status"] == "stopped"
+    assert res_blk["proposal_revisions"] == 0
+    assert len(res_blk["audit_blocked_artifact_ids"]) == 1
+    assert blk_roles == ["ProposalWriter", "ProposalAuditor"]
+    st_blk = _cli_call(proj_blk, {"project": str(proj_blk), "workflow": "idea_spark", "action": "status", "room_id": opened_blk["room_id"]})
+    assert st_blk["status"] == "stopped"
+    assert st_blk["checkpoint"]["termination_reason"] == "execution_incomplete"
+    assert st_blk["counts"]["open_needs"] == 1
+
+    proj_needs = tmp_path / "deep-s2-needs"
+    opened_needs = _open_room(proj_needs, "deep_exploration", "Persist P1 and P2 unresolved_needs", "req_s2_needs")
+    aud_count = 0
+
+    async def agent_p1_p2_needs(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        nonlocal aud_count
+        if role == "ProposalWriter":
+            return {"summary": "prop", "body": "# Proposal\n"}
+        if role == "ProposalAuditor":
+            aud_count += 1
+            if aud_count == 1:
+                return {
+                    "recommended_action": "revise_proposal",
+                    "coverage_complete": True,
+                    "audit_blocked": False,
+                    "approved_diagnoses": ["Prune auxiliary term"],
+                    "unresolved_needs": ["Check P1 memory assumption"],
+                    "summary": "revise",
+                    "body": "# Audit P1\n",
+                }
+            return {
+                "recommended_action": "ready_for_human",
+                "coverage_complete": True,
+                "audit_blocked": False,
+                "unresolved_needs": ["Check P2 dataset license"],
+                "summary": "ready",
+                "body": "# Audit P2\n",
+            }
+        raise AssertionError(role)
+
+    res_needs = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened_needs["workflow_args"], "python": sys.executable, "stage": "stage2", "locked_ideacard_path": str(locked_file)},
+            agent=agent_p1_p2_needs,
+        )
+    )
+    assert res_needs["status"] == "completed"
+    assert res_needs["proposal_revisions"] == 1
+    st_needs = _cli_call(proj_needs, {"project": str(proj_needs), "workflow": "idea_spark", "action": "status", "room_id": opened_needs["room_id"]})
+    assert st_needs["counts"]["open_needs"] == 2
+
+
+def test_deep_stage1_withheld_objection_not_leaked_to_innovator_c2(tmp_path):
+    wf = _load_ideaspark_wf()
+    project = tmp_path / "deep-s1-no-leak"
+    opened = _open_room(project, "deep_exploration", "Do not leak withheld objections to polish pass", "req_s1_noleak")
+    innovator_prompts: list[str] = []
+    reviewer_calls = 0
+
+    async def mock_agent(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        nonlocal reviewer_calls
+        if role == "Innovator":
+            innovator_prompts.append(prompt)
+            return {"summary": "card", "body": "# Card\nConcise math-free mechanism. Hard case: fails baseline.\n"}
+        if role == "Reviewer":
+            reviewer_calls += 1
+            if reviewer_calls == 2:
+                return {"recommendation": "survive", "has_blocking_objection": False, "summary": "survives", "body": "# C2 Rev\n"}
+            return {
+                "recommendation": "revise",
+                "has_blocking_objection": True,
+                "weakest_dimension": "clarity",
+                "strongest_objection": "WITHHELD_RAW_OBJECTION_SENTINEL_999",
+                "summary": "revise",
+                "body": "# C1 Rev\n",
+            }
+        if role == "ObjectionValidator":
+            return {"route_rejection_supported": False, "feedback_candidates": [], "summary": "dropped", "body": "# Val\n"}
+        if role == "FeedbackAuditor":
+            return {
+                "issue_review_assessment": "upheld",
+                "route_rejection_upheld": False,
+                "bundle_status": "released",
+                "released_feedback_ids": [],
+                "withheld_feedback_ids": [],
+                "summary": "released empty",
+                "body": "# Aud\n",
+            }
+        raise AssertionError(role)
+
+    res = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened["workflow_args"], "python": sys.executable, "stage": "stage1"},
+            agent=mock_agent,
+        )
+    )
+    assert res["stage"] == "stage1"
+    assert res["revision_count"] == 1
+    assert len(innovator_prompts) == 2
+    assert "WITHHELD_RAW_OBJECTION_SENTINEL_999" not in innovator_prompts[1]
+    assert "Weakest dimension: clarity" in innovator_prompts[1]
+
+
+def test_ideaspark_workflow_resolves_state_dir_arg_and_delphi_home(tmp_path, monkeypatch):
+    wf = _load_ideaspark_wf()
+
+    def _open_with_state_dir(project: Path, state_dir: Path, req_id: str) -> dict[str, Any]:
+        project.mkdir(parents=True, exist_ok=True)
+        call_file = tmp_path / f"open_{req_id}.json"
+        call_file.write_text(
+            json.dumps(
+                {
+                    "project": str(project),
+                    "workflow": "idea_spark",
+                    "action": "open",
+                    "goal": "Verify custom state_dir and DELPHI_HOME",
+                    "mode": "deep_exploration",
+                    "request_id": req_id,
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, str(DELPHI_CLI), "--state-dir", str(state_dir), "call", "--json-file", str(call_file)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        res = json.loads(proc.stdout)
+        assert res["ok"] is True, res
+        return res
+
+    async def gap_agent(*, prompt: str, schema: Any, role: str, workspace: str = "inherit", model: str = "inherit") -> Any:
+        assert role == "GapFinder"
+        return {"gaps": [{"gap_id": "G1", "title": "Gap"}], "recommended_gap_id": "G1", "summary": "gap", "body": "# Gap\n"}
+
+    proj1 = tmp_path / "proj_arg_state"
+    custom_state = tmp_path / "custom_state_dir"
+    wrong_env_state = tmp_path / "wrong_delphi_home"
+    opened1 = _open_with_state_dir(proj1, custom_state, "req_state_arg")
+    monkeypatch.setenv("DELPHI_HOME", str(wrong_env_state))
+    res1 = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened1["workflow_args"], "python": sys.executable, "state_dir": str(custom_state), "stage": "gap"},
+            agent=gap_agent,
+        )
+    )
+    assert res1["ok"] is True
+    assert res1["stage"] == "gap"
+    assert res1["next_stage_args"]["state_dir"] == str(custom_state.resolve())
+
+    proj2 = tmp_path / "proj_env_state"
+    env_state = tmp_path / "env_delphi_home"
+    opened2 = _open_with_state_dir(proj2, env_state, "req_state_env")
+    monkeypatch.setenv("DELPHI_HOME", str(env_state))
+    res2 = asyncio.run(
+        wf.run_ideaspark_workflow(
+            {**opened2["workflow_args"], "python": sys.executable, "stage": "gap"},
+            agent=gap_agent,
+        )
+    )
+    assert res2["ok"] is True
+    assert res2["stage"] == "gap"

@@ -1,6 +1,8 @@
 """Idea-Spark file operations on the shared local Delphi API."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -74,11 +76,14 @@ def _call(handler, payload: dict) -> dict:
     return result
 
 
-def _ro_connect() -> sqlite3.Connection:
-    try:
-        return IdeaSparkStore().connect_readonly()
-    except FileNotFoundError as exc:
-        raise ValueError("No Idea-Spark state; use action=open") from exc
+@contextmanager
+def _ro_connect() -> Iterator[sqlite3.Connection]:
+    with ExitStack() as stack:
+        try:
+            conn = stack.enter_context(IdeaSparkStore().connect_readonly())
+        except FileNotFoundError as exc:
+            raise ValueError("No Idea-Spark state; use action=open") from exc
+        yield conn
 
 
 def _atomic_write_text(path: Path, body: str) -> None:
@@ -124,7 +129,7 @@ def validate(args: dict, payload: dict) -> None:
         return
     room = _room(args["room_id"])
     if action == "prepare":
-        if room["status"] in {"gated", "completed", "stopped"}:
+        if room["status"] in TERMINAL_STATUSES:
             raise ValueError("room is closed; create another room for new work")
         check_fields(
             payload,
@@ -363,6 +368,12 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
             store.initialize()
             with store.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                room_row = conn.execute("select status from rooms where room_id = ?", (args["room_id"],)).fetchone()
+                if room_row is None:
+                    raise ValueError("unknown room_id")
+                is_terminal = room_row["status"] in TERMINAL_STATUSES
+                if is_terminal and (any(payload.get(name) for name in operations) or "checkpoint" not in payload):
+                    raise ValueError("room is already terminal; start another room")
                 results = []
                 for name, handler in operations.items():
                     for item in payload.get(name, []):
@@ -371,6 +382,8 @@ def dispatch(args: dict, payload: dict, identities: dict) -> dict:
                     try:
                         results.append({"kind": "checkpoint", **save_checkpoint(args["room_id"], payload["checkpoint"], conn=conn)})
                     except ValueError as exc:
+                        if is_terminal:
+                            raise
                         results.append({"kind": "checkpoint", "success": False, "error": str(exc)})
                 ok_flag = all(x.get("success") for x in results)
                 if not ok_flag:

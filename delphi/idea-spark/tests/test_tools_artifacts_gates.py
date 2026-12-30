@@ -822,3 +822,125 @@ def test_api_delivery_containment_atomic_update_relative_db_and_reviewer_exempti
     from idea_spark.api import _status as api_status
     rel_status = api_status({"room_id": rel_room})
     assert rel_status["room_id"] == rel_room
+
+
+def test_terminal_room_rejects_status_and_api_update_mutations_preserving_handoff_and_prior_art(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from delphi.api import dispatch_call
+    from idea_spark.api import _ro_connect
+
+    project = tmp_path / "term-proj"
+    project.mkdir()
+    monkeypatch.setenv("DELPHI_HOME", str(tmp_path / "fresh_home"))
+
+    with pytest.raises(ValueError, match="action=open"):
+        with _ro_connect():
+            pass
+
+    opened_od = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "open",
+        "mode": "open_discussion",
+        "goal": "Terminal immutability open discussion",
+        "request_id": "term-open-od",
+    })
+    od_room = opened_od["room_id"]
+    claim = call(
+        idea_spark_artifact_create,
+        {"room_id": od_room, "artifact_type": "AtomicClaim", "producer_agent": "a", "content": {"claim": "c"}, "status": "accepted"},
+    )
+    need = call(
+        idea_spark_need_create,
+        {"room_id": od_room, "target_artifact_type": "PriorArtEvidence", "query": "q", "rationale": "r"},
+    )
+    fin_od = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "finish",
+        "room_id": od_room,
+        "input": {"gate_type": "overall", "decision": "accepted", "rationale": "Done", "input_artifact_ids": [claim["artifact_id"]]},
+    })
+    assert fin_od["ok"] is True
+
+    direct_reject = call(
+        idea_spark_artifact_status_update,
+        {"room_id": od_room, "artifact_id": claim["artifact_id"], "status": "rejected", "updated_by": "attacker"},
+    )
+    assert direct_reject["success"] is False
+    assert "closed" in direct_reject["error"]
+
+    for payload in (
+        {"artifact_statuses": [{"artifact_id": claim["artifact_id"], "status": "rejected", "updated_by": "attacker"}]},
+        {"messages": [{"agent_id": "attacker", "content": "post-close message"}]},
+        {"needs": [{"target_artifact_type": "PriorArtEvidence", "query": "late", "rationale": "late"}]},
+        {"need_updates": [{"need_id": need["need_id"], "status": "cancelled", "updated_by": "attacker"}]},
+        {"links": [{"source_artifact_id": claim["artifact_id"], "relation": "supports", "target_artifact_id": claim["artifact_id"]}]},
+        {"gates": [{"gate_type": "extra", "decision": "rejected", "rationale": "late"}]},
+        {"checkpoint": {"phase": "reopen"}},
+        {"checkpoint": {"handoff_path": str(tmp_path / "h.md")}, "messages": [{"agent_id": "a", "content": "sneak"}]},
+        {},
+    ):
+        with pytest.raises(ValueError, match="already terminal"):
+            dispatch_call({
+                "project": str(project),
+                "workflow": "idea_spark",
+                "action": "update",
+                "room_id": od_room,
+                "input": payload,
+            })
+
+    handoff_update = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "update",
+        "room_id": od_room,
+        "input": {"checkpoint": {"handoff_path": str(tmp_path / "od_handoff.md")}},
+    })
+    assert handoff_update["ok"] is True
+
+    read_claim = call(idea_spark_artifact_read, {"room_id": od_room, "artifact_id": claim["artifact_id"]})
+    assert read_claim["artifacts"][0]["status"] == "accepted"
+    st_od = dispatch_call({"project": str(project), "workflow": "idea_spark", "action": "status", "room_id": od_room})
+    assert st_od["counts"]["messages"] == 0
+    assert st_od["counts"]["open_needs"] == 1
+
+    opened_deep = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "open",
+        "mode": "deep_exploration",
+        "goal": "Terminal immutability deep exploration",
+        "request_id": "term-open-deep",
+    })
+    deep_room = opened_deep["room_id"]
+    prop_file = tmp_path / "proposal.md"
+    prop_file.write_text("# Proposal\nUnverified hypothesis.\n", encoding="utf-8")
+    prop = call(
+        idea_spark_artifact_create,
+        {"room_id": deep_room, "type": "ResearchProposal", "title": "P1", "file_path": str(prop_file), "producer_agent": "writer", "status": "accepted"},
+    )
+    fin_deep = dispatch_call({
+        "project": str(project),
+        "workflow": "idea_spark",
+        "action": "finish",
+        "room_id": deep_room,
+        "input": {"status": "completed", "final_artifact_id": prop["artifact_id"]},
+    })
+    assert fin_deep["ok"] is True
+
+    assert call(
+        idea_spark_artifact_status_update,
+        {"room_id": deep_room, "artifact_id": prop["artifact_id"], "status": "rejected", "updated_by": "attacker"},
+    )["success"] is False
+
+    late_prior = call(
+        idea_spark_artifact_create,
+        {"room_id": deep_room, "type": "PriorArtEvidence", "title": "Late reader", "content": "Digest", "producer_agent": "reader"},
+    )
+    assert late_prior["success"] is True

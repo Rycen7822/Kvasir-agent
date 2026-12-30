@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import AbstractContextManager
 import json
 import sqlite3
 import time
@@ -111,7 +112,7 @@ class DashboardReader:
     def __init__(self, db_path: str | Path | None = None):
         self.db_path = Path(db_path) if db_path is not None else default_db_path()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
         return IdeaSparkStore(self.db_path).connect_readonly()
 
     def artifact_file(self, room_id: str, artifact_id: str) -> dict[str, Any]:
