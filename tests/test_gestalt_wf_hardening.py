@@ -1184,7 +1184,7 @@ def test_hard_base_slot_claims_task_recruit_and_recruit_errors_stop_cleanly(tmp_
     )["ok"]
     assert _delphi(proj_err, "record", run_id=run_e, agent_id="s1-g1", status="ended", request_id="end-1")["ok"]
 
-    async def failing_claim_recruit(self, assigned_agent_id: str) -> dict[str, Any]:
+    async def failing_claim_recruit(self, _assigned_agent_id: str) -> dict[str, Any]:
         return {"ok": False, "error": "simulated claim_recruit error"}
 
     monkeypatch.setattr(hard_wf.CliBridge, "claim_recruit", failing_claim_recruit)
