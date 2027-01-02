@@ -355,8 +355,11 @@ def _normalize_contract(raw: dict[str, Any] | None) -> dict[str, Any] | None:
     return out or None
 
 
-def _contract_limits(state: dict[str, Any]) -> tuple[str, int, int]:
-    contract = state.get("contract") if isinstance(state.get("contract"), dict) else {}
+def _contract_limits(state: dict[str, Any]) -> tuple[str, int | None, int | None]:
+    raw_contract = state.get("contract")
+    contract = raw_contract if isinstance(raw_contract, dict) and raw_contract else None
+    if contract is None:
+        return "allow_alternatives", None, None
     policy = contract.get("pivotPolicy") if contract.get("pivotPolicy") in VALID_PIVOT_POLICIES else "allow_alternatives"
     max_pivots = contract["maxPivots"] if isinstance(contract.get("maxPivots"), int) and not isinstance(contract.get("maxPivots"), bool) else DEFAULT_MAX_PIVOTS
     max_sup = (
@@ -397,17 +400,19 @@ def _validate_direction_gate(
     if decision not in {"pivot", "supplement"}:
         return
     policy, max_pivots, max_sup = _contract_limits(state)
+    if max_pivots is None and max_sup is None:
+        return
     prior_entries = [e for e in _ledger_entries(state) if e.get("round") != round_num]
     prior_pivots, prior_sup_map = _recompute_direction_counts(prior_entries)
     if decision == "pivot":
         if policy in {"fixed_method", "replication"}:
             raise EvidenceError("pivot_not_allowed", f"Automatic pivot is disabled under pivot_policy='{policy}'.")
-        if prior_pivots >= max_pivots:
+        if max_pivots is not None and prior_pivots >= max_pivots:
             raise EvidenceError("pivot_limit_reached", f"Pivot budget exhausted ({prior_pivots}/{max_pivots}); stop and report to user.")
     elif decision == "supplement":
         dir_key = (direction or "").strip() or "_default"
         used = prior_sup_map.get(dir_key, 0)
-        if used >= max_sup:
+        if max_sup is not None and used >= max_sup:
             raise EvidenceError(
                 "supplement_limit_reached",
                 f"Supplement budget exhausted for direction '{dir_key}' ({used}/{max_sup}); pivot or stop honestly.",
@@ -676,9 +681,10 @@ def _cell(value: Any, limit: int = 90) -> str:
     return text[:limit] or "-"
 
 
-def _lead_details(entry: dict[str, Any], *, full: bool = False) -> str:
+def _lead_details(entry: dict[str, Any], *, full: bool = False, include_round: bool = True) -> str:
     parts = [
-        f"round {entry.get('round', 0)}",
+        f"round {entry.get('round', 0)}" if include_round else "",
+        f"scope={entry['scope']}" if entry.get("scope") else "",
         f"metric={entry['metric']}" if entry.get("metric") else "",
         f"run={entry['runId']}" if entry.get("runId") else "",
     ]
@@ -704,12 +710,37 @@ def _render_ledger(state: dict[str, Any]) -> str:
     pivots_used = int(state.get("pivotsUsed", 0))
     sup_map = state.get("supplementsByDirection") or {}
     if state.get("contract") or pivots_used or sup_map:
-        sup_text = ", ".join(f"{k}={v}/{max_sup}" for k, v in sorted(sup_map.items())) or "none"
-        lines.append(f"- **Direction guardrails**: pivot_policy={policy}, pivots={pivots_used}/{max_pivots}, supplements=[{sup_text}]")
+        piv_limit = str(max_pivots) if max_pivots is not None else "unlimited"
+        sup_limit = str(max_sup) if max_sup is not None else "unlimited"
+        sup_text = ", ".join(f"{k}={v}/{sup_limit}" for k, v in sorted(sup_map.items())) or "none"
+        lines.append(f"- **Direction guardrails**: pivot_policy={policy}, pivots={pivots_used}/{piv_limit}, supplements=[{sup_text}]")
     leads = [item for item in (state.get("diagnosticLeads") or []) if isinstance(item, dict) and item.get("summary")]
     if leads:
-        lines.append(f"- **Diagnostic leads (non-incumbent)**: {len(leads)} recorded (latest r{leads[-1].get('round', '-')}: {leads[-1]['summary']})")
+        latest_lead = leads[-1]
+        lead_detail = _lead_details(latest_lead, full=True, include_round=False)
+        suffix = f"; {lead_detail}" if lead_detail else ""
+        lines.append(f"- **Diagnostic leads (non-incumbent)**: {len(leads)} recorded (latest r{latest_lead.get('round', '-')}: {latest_lead['summary']}{suffix})")
     entries = _ledger_entries(state)
+    prov_notes: list[str] = []
+    drifted_rounds = [
+        f"r{e.get('round')}"
+        for e in entries
+        if isinstance(ad := e.get("apparatusDiagnostics"), dict) and (ad.get("apparatus_drifted") or ad.get("mid_run_drifted_runs"))
+    ]
+    if drifted_rounds:
+        prov_notes.append(f"apparatus_drift={','.join(drifted_rounds)}")
+    promo_flags = [
+        f"r{e.get('round')}:{pd.get('status')}"
+        for e in entries
+        if isinstance(pd := e.get("promotionDiagnostics"), dict) and pd.get("status") and pd.get("status") != "promote"
+    ]
+    if promo_flags:
+        prov_notes.append(f"promotion={','.join(promo_flags)}")
+    replay_rounds = [f"r{e.get('round')}({len(e['replayedRunIds'])})" for e in entries if e.get("replayedRunIds")]
+    if replay_rounds:
+        prov_notes.append(f"replayed_runs={','.join(replay_rounds)}")
+    if prov_notes:
+        lines.append(f"- **Provenance diagnostics**: {'; '.join(prov_notes)}")
     warning = _stagnation_warning(entries)
     if warning:
         lines.append(f"- **Warning**: {warning}")
@@ -928,6 +959,102 @@ def _cycle_promotion_diagnostics(
     )
 
 
+def _compact_apparatus_diag(diag: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(diag, dict):
+        return None
+    return {
+        "apparatus_drifted": bool(diag.get("apparatus_drifted")),
+        "digests_observed": list(diag.get("digests_observed") or []),
+        "drifted_pairs": list(diag.get("drifted_pairs") or []),
+        "mid_run_drifted_runs": list(diag.get("mid_run_drifted_runs") or []),
+        "amended": bool(diag.get("amended")),
+        "amendment_reasons": list(diag.get("amendment_reasons") or []),
+    }
+
+
+def _compact_promotion_diag(diag: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(diag, dict):
+        return None
+    return {
+        "status": diag.get("status"),
+        "reasons": list(diag.get("reasons") or []),
+        "gain": diag.get("gain"),
+        "se": diag.get("se"),
+        "clears_se": diag.get("clears_se"),
+        "fresh_confirmation_runs": diag.get("fresh_confirmation_runs"),
+        "deterministic_candidate": diag.get("deterministic_candidate"),
+    }
+
+
+def _round_provenance(run_records: list[dict[str, Any]], round_run_ids: list[str]) -> tuple[dict[str, str], list[str]]:
+    target_ids = {rid.strip() for rid in round_run_ids if isinstance(rid, str) and rid.strip()}
+    keep_hashes: dict[str, str] = {}
+    replayed_run_ids: list[str] = []
+    for rec in run_records:
+        if not isinstance(rec, dict):
+            continue
+        rid = rec.get("run_id")
+        if not isinstance(rid, str) or rid not in target_ids:
+            continue
+        ov = rec.get("clean_overlay_result")
+        if isinstance(ov, dict):
+            kh = ov.get("keep_hash_exact") or ov.get("keep_hash")
+            if isinstance(kh, str) and kh.strip():
+                keep_hashes[rid] = kh.strip()
+        if (rec.get("spec", {}).get("result_origin") or {}).get("kind") == "replayed" and rid not in replayed_run_ids:
+            replayed_run_ids.append(rid)
+    return keep_hashes, replayed_run_ids
+
+
+def _attach_round_promotion_diag(state: dict[str, Any], round_num: int, promo_diag: dict[str, Any] | None) -> bool:
+    compact = _compact_promotion_diag(promo_diag)
+    if compact is None:
+        return False
+    for entry in state.get("ledger") or []:
+        if isinstance(entry, dict) and entry.get("round") == round_num:
+            entry["promotionDiagnostics"] = compact
+            return True
+    return False
+
+
+def _format_provenance_lines(
+    keep_hashes: dict[str, str],
+    replayed_run_ids: list[str],
+    apparatus_diag: dict[str, Any] | None,
+    promotion_diag: dict[str, Any] | None,
+) -> list[str]:
+    bullets: list[str] = []
+    if keep_hashes:
+        bullets.append("- Keep hashes: " + ", ".join(f"`{rid}={digest}`" for rid, digest in keep_hashes.items()))
+    if replayed_run_ids:
+        bullets.append("- Replayed runs: " + ", ".join(f"`{rid}`" for rid in replayed_run_ids))
+    if isinstance(apparatus_diag, dict):
+        drifted = bool(apparatus_diag.get("apparatus_drifted"))
+        digests = list(apparatus_diag.get("digests_observed") or [])
+        status_tag = "drifted" if drifted else "clean"
+        details: list[str] = []
+        if digests:
+            details.append(f"digests={len(digests)}")
+        if apparatus_diag.get("drifted_pairs"):
+            details.append(f"drifted_pairs={apparatus_diag['drifted_pairs']}")
+        if apparatus_diag.get("mid_run_drifted_runs"):
+            details.append(f"mid_run={apparatus_diag['mid_run_drifted_runs']}")
+        if apparatus_diag.get("amendment_reasons"):
+            details.append(f"amendments={apparatus_diag['amendment_reasons']}")
+        detail_suffix = f" ({', '.join(details)})" if details else ""
+        bullets.append(f"- Apparatus diagnostics: `{status_tag}`{detail_suffix}")
+    if isinstance(promotion_diag, dict):
+        bullets.append(
+            f"- Promotion diagnostics: status=`{promotion_diag.get('status')}`, "
+            f"gain={promotion_diag.get('gain')}, se={promotion_diag.get('se')}, "
+            f"fresh_confirmations={promotion_diag.get('fresh_confirmation_runs')}, "
+            f"reasons={promotion_diag.get('reasons')}"
+        )
+    if not bullets:
+        return []
+    return ["", "## Provenance Diagnostics", "", *bullets]
+
+
 def _apply_diagnostic_lead(state: dict[str, Any], raw: dict[str, Any] | None, git_ref: str | None, *, round_num: int | None = None) -> None:
     if not isinstance(raw, dict):
         return
@@ -1113,7 +1240,7 @@ def _budget_view(state: dict[str, Any], directory: Path) -> dict[str, Any]:
         "pivot_policy": policy,
         "pivots_used": pivots_used,
         "max_pivots": max_pivots,
-        "remaining_pivots": max(0, max_pivots - pivots_used),
+        "remaining_pivots": None if max_pivots is None else max(0, max_pivots - pivots_used),
         "max_supplements_per_direction": max_sup,
         "supplements_by_direction": dict(state.get("supplementsByDirection") or {}),
         "incumbent": state.get("incumbent"),
@@ -1417,6 +1544,8 @@ def _action_begin_execution(
         promotion_diag = _cycle_promotion_diagnostics(project, prev_incumbent, state.get("incumbent"), run_records)
         if promotion_diag is not None:
             extra["promotion_diagnostics"] = promotion_diag
+            if _attach_round_promotion_diag(state, prev_round, promotion_diag):
+                ledger_changed = True
     if ledger_changed:
         _save_ledger(directory, state)
     state["round"] = target_round
@@ -1508,8 +1637,9 @@ def _action_prepare_round(
             f"- Project: `{state['project']}`\n"
             f"- Round: {target_round}/{state['maxRounds']} | Launches: {state['launches']}/{state['maxLaunches']} "
             f"| Remaining ms: {max(0, int(state['deadline']) - _now_ms())}\n"
-            f"- Direction Guardrails: pivot_policy=`{policy}`, pivots={int(state.get('pivotsUsed', 0))}/{max_pivots}, "
-            f"max_supplements_per_direction={max_sup}\n"
+            f"- Direction Guardrails: pivot_policy=`{policy}`, pivots={int(state.get('pivotsUsed', 0))}/"
+            f"{max_pivots if max_pivots is not None else 'unlimited'}, "
+            f"max_supplements_per_direction={max_sup if max_sup is not None else 'unlimited'}\n"
             f"- Ledger: `{directory / 'ledger.md'}` | Previous result: `{prev_path_str}`"
             + (f"\n- Clean reset workspace: `{extra['clean_work_dir']}` | Clean brief: `{extra['clean_brief_path']}`" if clean_reset else "")
         ),
@@ -1606,6 +1736,7 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
     run_records = _cycle_run_records(project, receipts, round_run_ids)
     apparatus_diag = _cycle_apparatus_diagnostics(project, run_records)
     promotion_diag = _cycle_promotion_diagnostics(project, prev_incumbent, state.get("incumbent"), run_records) if promoted else None
+    keep_hashes, replayed_run_ids = _round_provenance(run_records, round_run_ids)
 
     lines = [f"# Round {round_tag} Result", ""]
     if args.get("summary"):
@@ -1630,6 +1761,7 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
             lines.append(f"- Clean-reset workspace: `{clean_work}`")
     if stretch_target:
         lines.append(f"- Stretch Target: `{stretch_target}`")
+    lines.extend(_format_provenance_lines(keep_hashes, replayed_run_ids, apparatus_diag, promotion_diag))
     lines.extend(_format_receipt_lines("Tracked Managed Runs", receipts))
     result_rel = f"rounds/{round_tag}/result.md"
     result_path = _atomic_write(_safe_path(directory, result_rel), "\n".join(lines).rstrip() + "\n")
@@ -1649,6 +1781,16 @@ def _action_record_round(project: str, directory: Path, state: dict[str, Any], a
     }
     if round_run_ids:
         entry["runIds"] = round_run_ids
+    if keep_hashes:
+        entry["keepHashes"] = keep_hashes
+    if replayed_run_ids:
+        entry["replayedRunIds"] = replayed_run_ids
+    compact_apparatus = _compact_apparatus_diag(apparatus_diag)
+    if compact_apparatus is not None:
+        entry["apparatusDiagnostics"] = compact_apparatus
+    compact_promo = _compact_promotion_diag(promotion_diag)
+    if compact_promo is not None:
+        entry["promotionDiagnostics"] = compact_promo
     if decision:
         entry["decision"] = decision
     if scope_status:
@@ -1833,6 +1975,8 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
     if prev_incumbent is not None:
         run_records = _cycle_run_records(project, receipts, _collect_record_run_ids(args))
         promotion_diag = _cycle_promotion_diagnostics(project, prev_incumbent, state.get("incumbent"), run_records)
+        if _attach_round_promotion_diag(state, finish_round, promotion_diag):
+            _save_ledger(directory, state)
     state["status"], state["phase"], state["workflow_managed"] = "completed", "ready", False
     lines = [f"# Research Cycle {state['id']} Report", "", summary]
     contract_lines = _render_contract_lines(state.get("contract"))
@@ -1846,6 +1990,7 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
     report_text = "\n".join(lines).rstrip() + "\n"
     report_path = _atomic_write(_safe_path(directory, "report.md"), report_text)
     report_sha = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
+    rel_cycle_dir = directory.resolve().relative_to(Path(project).resolve()).as_posix()
     rel_report = report_path.resolve().relative_to(Path(project).resolve()).as_posix()
     supporting_receipts: list[dict[str, Any]] = []
     attempt_receipts: list[dict[str, Any]] = []
@@ -1894,9 +2039,15 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
                     matched_runs.append(rid.strip())
         matched_runs = list(dict.fromkeys(matched_runs))
         all_claim_runs.extend(matched_runs)
-        claim_entries.append({
+        round_result = entry.get("result")
+        round_location = (
+            f"{rel_cycle_dir}/{round_result.strip()}"
+            if isinstance(round_result, str) and round_result.strip()
+            else f"{rel_cycle_dir}/ledger.md"
+        )
+        claim_item: dict[str, Any] = {
             "claim_id": f"R{rnum}",
-            "location": f"ledger.md#round-{rnum}",
+            "location": round_location,
             "statement": entry.get("summary") or "",
             "direction": entry.get("direction"),
             "intent": entry.get("intent"),
@@ -1906,7 +2057,12 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
             "run_ids": matched_runs,
             "artifact": entry.get("artifact"),
             "result": entry.get("result"),
-        })
+        }
+        if entry.get("keepHashes"):
+            claim_item["keep_hashes"] = entry["keepHashes"]
+        if entry.get("replayedRunIds"):
+            claim_item["replayed_run_ids"] = entry["replayedRunIds"]
+        claim_entries.append(claim_item)
     if inc:
         for cid_run in [inc.get("runId"), *(inc.get("confirmationRunIds") or [])]:
             if isinstance(cid_run, str) and cid_run.strip():
@@ -1915,7 +2071,7 @@ def _action_finish(project: str, directory: Path, state: dict[str, Any], args: d
     last_entry = entries[-1] if entries else {}
     claim_entries.append({
         "claim_id": "FINAL",
-        "location": f"{rel_report}#summary",
+        "location": rel_report,
         "statement": summary.splitlines()[0][:140],
         "direction": last_entry.get("direction"),
         "intent": last_entry.get("intent"),

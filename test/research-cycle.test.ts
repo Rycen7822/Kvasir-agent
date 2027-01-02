@@ -1486,3 +1486,45 @@ test('extension schema and decision() unconditionally validate and trim gitRef o
   assert.equal(resetRes.ok,true);
   assert.equal(cycle.store!.state.screeningLead?.gitRef,'HEAD');
 });
+
+test('uncontracted exploratory mode allows multiple pivots/supplements, renders full diagnostic lead provenance, and writes real claim-map locations',async t=>{
+  const {project,cycle,ctx}=await setup(t,async role=>reply(role==='critic'?'Advisory':'Completed round.'));
+  await cycle.start(ctx,'Exploratory open search',{rounds:5,minutes:10,launches:4});
+
+  await assert.rejects(
+    cycle.decision('execute','Try narrowed incumbent without contract',ctx,undefined,{
+      direction:'d1',scopeStatus:'narrowed_diagnostic',incumbent:{summary:'Subset win'},
+    }),
+    /narrowed_diagnostic/,
+  );
+
+  // Multiple supplements on same direction + multiple pivots succeed without a frozen contract.
+  await cycle.decision('execute','Supplement 1 on d1',ctx,undefined,{
+    direction:'d1',decision:'supplement',
+    diagnosticLead:{summary:'Subset gain +1.4',scope:'subset-a',candidatePath:'src/m.py',gitRef:'HEAD'},
+  });
+  await cycle.boundary(boundary(),ctx);
+  await cycle.decision('execute','Supplement 2 on d1',ctx,undefined,{direction:'d1',decision:'supplement'});
+  await cycle.boundary(boundary(),ctx);
+  await cycle.decision('execute','Pivot 1 to d2',ctx,undefined,{direction:'d2',decision:'pivot'});
+  await cycle.boundary(boundary(),ctx);
+  await cycle.decision('execute','Pivot 2 to d3',ctx,undefined,{direction:'d3',decision:'pivot'});
+  await cycle.boundary(boundary(),ctx);
+
+  assert.equal(cycle.store!.state.pivotsUsed,2);
+  assert.deepEqual(cycle.store!.state.supplementsByDirection,{d1:2});
+  const ledgerText=await readFile(join(cycle.store!.directory,'ledger.md'),'utf8');
+  assert.ok(ledgerText.includes('pivots=2/unlimited'));
+  assert.ok(ledgerText.includes('d1=2/unlimited'));
+  assert.ok(ledgerText.includes('scope=subset-a') && ledgerText.includes('git=HEAD') && ledgerText.includes('path=src/m.py'));
+
+  const fin=await cycle.decision('finish','Exploratory search finished cleanly.',ctx);
+  const claimMap=JSON.parse(await readFile(fin.claim_map_path!,'utf8'));
+  for (const claim of claimMap.claims) {
+    assert.ok(!claim.location.includes('ledger.md#round-'),claim.location);
+    assert.ok(!claim.location.includes('#summary'),claim.location);
+    await access(join(project,claim.location));
+  }
+  const finalClaim=claimMap.claims.find((c:any)=>c.claim_id==='FINAL');
+  assert.equal(finalClaim.location,claimMap.report_path);
+});

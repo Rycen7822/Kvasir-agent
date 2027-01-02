@@ -872,6 +872,7 @@ export class ResearchCycle {
         const reportContent = sections.join("\n\n");
         const report = await store.file("report.md", reportContent);
         const reportSha = createHash("sha256").update(reportContent, "utf8").digest("hex");
+        const relCycleDir = relative(store.state.project, store.directory).split(sep).join("/");
         const relReport = relative(store.state.project, report).split(sep).join("/");
         const supportingReceipts: Payload[] = [];
         const attemptReceipts: Payload[] = [];
@@ -901,9 +902,12 @@ export class ResearchCycle {
             rid => !attemptRunIds.has(rid) || incExplicitRunIds.has(rid),
           );
           const matchedAttempts = mergeRunIds(entry.runIds, requestRuns).filter(rid => attemptRunIds.has(rid));
+          const roundLocation = entry.result?.trim()
+            ? `${relCycleDir}/${entry.result.trim()}`
+            : `${relCycleDir}/ledger.md`;
           return {
             claim_id: `R${entry.round}`,
-            location: `ledger.md#round-${entry.round}`,
+            location: roundLocation,
             statement: entry.summary,
             direction: entry.direction,
             intent: entry.intent,
@@ -924,7 +928,7 @@ export class ResearchCycle {
         ).filter(rid => !attemptRunIds.has(rid) || incExplicitRunIds.has(rid));
         claimEntries.push({
           claim_id: "FINAL",
-          location: `${relReport}#summary`,
+          location: relReport,
           statement: summarizeHandover(text),
           direction: store.state.ledger?.at(-1)?.direction,
           intent: store.state.ledger?.at(-1)?.intent,
@@ -1290,7 +1294,7 @@ export class ResearchCycle {
       : "";
     const facts = (runs: Payload[]) => [
       `Goal and user constraints:\n${store.state.goal}`,
-      `Project: ${store.state.project}\nCycle directory: ${store.directory}\nRound completed: ${store.state.round}/${store.state.maxRounds}\nRemaining milliseconds: ${Math.max(0, store.state.deadline - Date.now())}\nLaunch requests: ${store.state.launches}/${store.state.maxLaunches}\nDirection guardrails: pivot_policy=${pivotPolicy}, pivots=${store.state.pivotsUsed || 0}/${maxPivots}, max_supplements_per_direction=${maxSupplementsPerDirection}\nRecovery note: ${store.state.error || "none"}\nPrevious result path: ${prevResultAbs || "none"}\nLedger path: ${join(store.directory, "ledger.md")}`,
+      `Project: ${store.state.project}\nCycle directory: ${store.directory}\nRound completed: ${store.state.round}/${store.state.maxRounds}\nRemaining milliseconds: ${Math.max(0, store.state.deadline - Date.now())}\nLaunch requests: ${store.state.launches}/${store.state.maxLaunches}\nDirection guardrails: pivot_policy=${pivotPolicy}, pivots=${store.state.pivotsUsed || 0}/${maxPivots ?? "unlimited"}, max_supplements_per_direction=${maxSupplementsPerDirection ?? "unlimited"}\nRecovery note: ${store.state.error || "none"}\nPrevious result path: ${prevResultAbs || "none"}\nLedger path: ${join(store.directory, "ledger.md")}`,
       `## Cross-round ledger and incumbent\n${ledgerText.trim()}`,
       ...(negBlock ? [negBlock] : []),
       `## Read-only Git workspace summary\n${git.summary}`,

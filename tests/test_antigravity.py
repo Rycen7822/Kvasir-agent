@@ -1824,3 +1824,195 @@ def test_agy_finish_and_begin_execution_preserve_prior_narrowed_scope(tmp_path):
     assert ok_orig_finish["ok"] is True and ok_orig_finish["incumbent"]["summary"] == "Original benchmark win"
     orig_st = json.loads(orig_state_path.read_text(encoding="utf-8"))
     assert orig_st["ledger"][0]["incumbent"] is True
+
+
+def test_agy_cycle_persists_provenance_valid_claim_locations_and_exploratory_mode(tmp_path):
+    import time
+    from kvasir_agent.api import call_tool
+    from kvasir_agent.services.evidence import EvidenceService
+
+    project, raw_call = _init_agy_cycle_caller(tmp_path)
+
+    def call_cycle(args: dict) -> dict:
+        return raw_call(args)["structuredContent"]
+
+    (project / "data.txt").write_text("row\n", encoding="utf-8")
+    (project / "model.py").write_text("SCORE = 0.80\n", encoding="utf-8")
+    (project / "eval.py").write_text(
+        "import json, os, pathlib, sys\n"
+        "out = pathlib.Path(os.environ['KVASIR_RUN_DIR']) / 'metrics.json'\n"
+        "out.write_text(json.dumps({'score': float(sys.argv[1])}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (project / "env.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "env_id": "env_prov",
+                "baseline": {"repo_path": "."},
+                "protected_files": [{"path": "eval.py"}],
+                "datasets": [{"path": "data.txt"}],
+                "primary_metric": {"name": "score", "direction": "maximize", "parser": "json_path", "path": "score"},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    def _run_spec(name: str, payload: dict, key: str) -> str:
+        (project / name).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        started_run = call_tool("ka_experiment", {"project": str(project), "action": "run", "spec_path": name, "idempotency_key": key})
+        assert started_run["ok"] is True
+        rid = started_run["run_id"]
+        for _ in range(100):
+            st = call_tool("ka_research_status", {"project": str(project), "run_id": rid})
+            if st["status"] in {"completed", "failed", "cancelled", "interrupted", "timed_out"}:
+                assert st["status"] == "completed", st
+                return rid
+            time.sleep(0.05)
+        raise AssertionError(f"Run {rid} timed out")
+
+    base_rid = _run_spec(
+        "spec_base.json",
+        {
+            "schema_version": 2,
+            "purpose": "baseline",
+            "command": [sys.executable, "eval.py", "0.80"],
+            "cwd": ".",
+            "environment_path": "env.json",
+            "method_id": "m_base",
+            "seed": 1,
+            "resources": {"timeout_seconds": 30, "max_log_bytes": 65536},
+            "metrics_path": "metrics.json",
+            "outputs": ["metrics.json"],
+            "clean_overlay": {"enabled": True, "keep_files": ["model.py"]},
+        },
+        "prov-base-1",
+    )
+    (project / "eval.py").write_text(
+        "import json, os, pathlib, sys\n"
+        "out = pathlib.Path(os.environ['KVASIR_RUN_DIR']) / 'metrics.json'\n"
+        "out.write_text(json.dumps({'score': float(sys.argv[1]) + 0.0}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    drifted_rid = _run_spec(
+        "spec_drifted.json",
+        {
+            "schema_version": 2,
+            "purpose": "baseline",
+            "command": [sys.executable, "eval.py", "0.85"],
+            "cwd": ".",
+            "environment_path": "env.json",
+            "method_id": "m_cand",
+            "seed": 2,
+            "resources": {"timeout_seconds": 30, "max_log_bytes": 65536},
+            "metrics_path": "metrics.json",
+            "outputs": ["metrics.json"],
+        },
+        "prov-drifted-2",
+    )
+    replay_rid = _run_spec(
+        "spec_replay.json",
+        {
+            "schema_version": 2,
+            "purpose": "baseline",
+            "command": [sys.executable, "eval.py", "0.83"],
+            "cwd": ".",
+            "environment_path": "env.json",
+            "method_id": "m_replay",
+            "seed": 3,
+            "resources": {"timeout_seconds": 30, "max_log_bytes": 65536},
+            "metrics_path": "metrics.json",
+            "outputs": ["metrics.json"],
+            "result_origin": {"kind": "replayed", "source_run_id": base_rid},
+        },
+        "prov-replay-3",
+    )
+    base_rec = EvidenceService(str(project)).state.read_run(base_rid)
+    expected_keep_hash = base_rec["clean_overlay_result"]["keep_hash_exact"]
+
+    # Uncontracted cycle: exploratory mode removes hard pivot/supplement caps while keeping narrowed-scope guard.
+    started = call_cycle({"project": str(project), "action": "start", "goal": "Exploratory provenance check", "rounds": 5})
+    cid = started["cycle_id"]
+    assert started["max_pivots"] is None and started["remaining_pivots"] is None and started["max_supplements_per_direction"] is None
+
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    r1 = call_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "Baseline overlay run.",
+            "direction": "d1",
+            "decision": "supplement",
+            "run_ids": [base_rid],
+            "incumbent": {"summary": "Base model", "metric": "score=0.80", "run_id": base_rid},
+            "diagnostic_lead": {"summary": "Subset probe", "scope": "low-label", "candidate_path": "model.py", "git_ref": "HEAD"},
+        }
+    )
+    assert r1["ok"] is True
+    r1_result_md = Path(r1["result_path"]).read_text(encoding="utf-8")
+    assert "## Provenance Diagnostics" in r1_result_md and expected_keep_hash in r1_result_md
+
+    # Second supplement on same direction succeeds without contract, and persists drift/replay/promotion diagnostics.
+    call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+    r2 = call_cycle(
+        {
+            "project": str(project),
+            "action": "record_round",
+            "cycle_id": cid,
+            "summary": "Drifted + replayed round.",
+            "direction": "d1",
+            "decision": "supplement",
+            "run_ids": [drifted_rid, replay_rid],
+            "incumbent": {"summary": "Unconfirmed cand", "metric": "score=0.85", "run_id": drifted_rid},
+        }
+    )
+    assert r2["ok"] is True and r2["supplements_by_direction"] == {"d1": 2}
+
+    state_path = project / "Kvasir-agent" / "research" / "cycles" / cid / "state.json"
+    st = json.loads(state_path.read_text(encoding="utf-8"))
+    assert st["ledger"][0]["keepHashes"] == {base_rid: expected_keep_hash}
+    assert st["ledger"][0]["apparatusDiagnostics"]["apparatus_drifted"] is False
+    assert st["ledger"][1]["replayedRunIds"] == [replay_rid]
+    assert st["ledger"][1]["apparatusDiagnostics"]["apparatus_drifted"] is True
+    assert st["ledger"][1]["promotionDiagnostics"]["status"] == "stage_screening_lead"
+
+    ledger_md = (project / "Kvasir-agent" / "research" / "cycles" / cid / "ledger.md").read_text(encoding="utf-8")
+    assert "scope=low-label" in ledger_md and "git=HEAD" in ledger_md and "path=model.py" in ledger_md
+    assert "d1=2/unlimited" in ledger_md and "pivots=0/unlimited" in ledger_md
+    assert "**Provenance diagnostics**:" in ledger_md
+    assert "apparatus_drift=r2" in ledger_md and "promotion=r2:stage_screening_lead" in ledger_md and "replayed_runs=r2(1)" in ledger_md
+
+    # Two pivots succeed in uncontracted mode, while narrowed_diagnostic incumbent promotion stays blocked.
+    for direction in ("d2", "d3"):
+        call_cycle({"project": str(project), "action": "prepare_round", "cycle_id": cid})
+        piv = call_cycle(
+            {"project": str(project), "action": "record_round", "cycle_id": cid, "summary": f"Pivot to {direction}", "direction": direction, "decision": "pivot"}
+        )
+        assert piv["ok"] is True
+    assert piv["pivots_used"] == 2 and piv["remaining_pivots"] is None
+
+    blocked_narrow = raw_call(
+        {
+            "project": str(project),
+            "action": "finish",
+            "cycle_id": cid,
+            "summary": "Try narrowed incumbent without contract.",
+            "scope_status": "narrowed_diagnostic",
+            "incumbent": {"summary": "Subset win"},
+        }
+    )
+    assert blocked_narrow["isError"] is True and blocked_narrow["structuredContent"]["error_type"] == "scope_narrowed_incumbent"
+
+    fin = call_cycle({"project": str(project), "action": "finish", "cycle_id": cid, "summary": "Completed exploratory provenance cycle."})
+    assert fin["ok"] is True and fin["claim_map_verification"]["ok"] is True and fin["claim_map_verification"]["issues"] == []
+    cm = json.loads(Path(fin["claim_map_path"]).read_text(encoding="utf-8"))
+    by_id = {c["claim_id"]: c for c in cm["claims"]}
+    for claim in cm["claims"]:
+        assert "ledger.md#round-" not in claim["location"]
+        assert "#summary" not in claim["location"]
+        assert (project / claim["location"]).is_file(), claim["location"]
+    assert by_id["R1"]["keep_hashes"] == {base_rid: expected_keep_hash}
+    assert by_id["R2"]["replayed_run_ids"] == [replay_rid]
+    assert by_id["FINAL"]["location"] == cm["report_path"]

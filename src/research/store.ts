@@ -168,12 +168,15 @@ export function normalizeContract(raw: Record<string, unknown> | undefined): Cyc
   return Object.keys(out).length ? out : undefined;
 }
 
-export function contractLimits(state: CycleState): { policy: CyclePivotPolicy; maxPivots: number; maxSupplementsPerDirection: number } {
+export function contractLimits(state: CycleState): { policy: CyclePivotPolicy; maxPivots?: number; maxSupplementsPerDirection?: number } {
   const c = state.contract;
+  if (!c || !Object.keys(c).length) {
+    return { policy: "allow_alternatives" };
+  }
   return {
-    policy: c?.pivotPolicy && VALID_PIVOT_POLICIES.has(c.pivotPolicy) ? c.pivotPolicy : "allow_alternatives",
-    maxPivots: Number.isInteger(c?.maxPivots) ? c!.maxPivots! : DEFAULT_MAX_PIVOTS,
-    maxSupplementsPerDirection: Number.isInteger(c?.maxSupplementsPerDirection) ? c!.maxSupplementsPerDirection! : DEFAULT_MAX_SUPPLEMENTS_PER_DIRECTION,
+    policy: c.pivotPolicy && VALID_PIVOT_POLICIES.has(c.pivotPolicy) ? c.pivotPolicy : "allow_alternatives",
+    maxPivots: Number.isInteger(c.maxPivots) ? c.maxPivots! : DEFAULT_MAX_PIVOTS,
+    maxSupplementsPerDirection: Number.isInteger(c.maxSupplementsPerDirection) ? c.maxSupplementsPerDirection! : DEFAULT_MAX_SUPPLEMENTS_PER_DIRECTION,
   };
 }
 
@@ -199,18 +202,19 @@ export function validateDirectionGate(
   }
   if (opts.decision !== "pivot" && opts.decision !== "supplement") return;
   const { policy, maxPivots, maxSupplementsPerDirection } = contractLimits(state);
+  if (maxPivots === undefined && maxSupplementsPerDirection === undefined) return;
   const { pivotsUsed, supplementsByDirection } = recomputeDirectionCounts(state.ledger);
   if (opts.decision === "pivot") {
     if (policy === "fixed_method" || policy === "replication") {
       throw new Error(`Automatic pivot is disabled under pivot_policy='${policy}'.`);
     }
-    if (pivotsUsed >= maxPivots) {
+    if (maxPivots !== undefined && pivotsUsed >= maxPivots) {
       throw new Error(`Pivot budget exhausted (${pivotsUsed}/${maxPivots}); stop and report to user.`);
     }
   } else {
     const dirKey = opts.direction?.trim() || "_default";
     const used = supplementsByDirection[dirKey] || 0;
-    if (used >= maxSupplementsPerDirection) {
+    if (maxSupplementsPerDirection !== undefined && used >= maxSupplementsPerDirection) {
       throw new Error(`Supplement budget exhausted for direction '${dirKey}' (${used}/${maxSupplementsPerDirection}); pivot or stop honestly.`);
     }
   }
@@ -347,9 +351,10 @@ function cell(value: string | undefined, max = 90): string {
   return (value || "-").replace(/[\r\n|]+/g, " ").trim().slice(0, max) || "-";
 }
 
-function leadDetails(lead: CycleIncumbent, full = false): string {
+function leadDetails(lead: CycleDiagnosticLead, full = false, includeRound = true): string {
   return [
-    `round ${lead.round}`,
+    includeRound ? `round ${lead.round}` : "",
+    lead.scope ? `scope=${lead.scope}` : "",
     lead.metric ? `metric=${lead.metric}` : "",
     lead.runId ? `run=${lead.runId}` : "",
     ...(full ? [lead.gitRef ? `git=${lead.gitRef}` : "", lead.candidatePath ? `path=${lead.candidatePath}` : ""] : []),
@@ -370,13 +375,16 @@ export function renderLedger(state: CycleState): string {
   const pivotsUsed = state.pivotsUsed || 0;
   const supMap = state.supplementsByDirection || {};
   if (state.contract || pivotsUsed > 0 || Object.keys(supMap).length > 0) {
-    const supText = Object.entries(supMap).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}/${maxSupplementsPerDirection}`).join(", ") || "none";
-    lines.push(`- **Direction guardrails**: pivot_policy=${policy}, pivots=${pivotsUsed}/${maxPivots}, supplements=[${supText}]`);
+    const pivLimit = maxPivots ?? "unlimited";
+    const supLimit = maxSupplementsPerDirection ?? "unlimited";
+    const supText = Object.entries(supMap).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}/${supLimit}`).join(", ") || "none";
+    lines.push(`- **Direction guardrails**: pivot_policy=${policy}, pivots=${pivotsUsed}/${pivLimit}, supplements=[${supText}]`);
   }
   const leads = state.diagnosticLeads || [];
   if (leads.length) {
     const latest = leads.at(-1)!;
-    lines.push(`- **Diagnostic leads (non-incumbent)**: ${leads.length} recorded (latest r${latest.round}: ${latest.summary})`);
+    const detail = leadDetails(latest, true, false);
+    lines.push(`- **Diagnostic leads (non-incumbent)**: ${leads.length} recorded (latest r${latest.round}: ${latest.summary}${detail ? `; ${detail}` : ""})`);
   }
   const warning = stagnationNotice(state.ledger);
   if (warning) lines.push(`- **Warning**: ${warning}`);

@@ -13,7 +13,7 @@ The extension uses the active Pi session as the Actor, obtains one advisory Crit
 | `/research resume ID` | Explicitly resume a paused/interrupted cycle within the original budget and pivot/supplement counts |
 
 **Choosing contract mode & `pivot_policy`**:
-- **Default (no contract)**: Best for rapid exploratory iteration where you want freedom to adjust direction interactively; never auto-create a contract without explicit user request.
+- **Default (no contract)**: Best for rapid exploratory iteration where you want freedom to adjust direction interactively (pivots and supplements are tracked without hard caps, while narrowed-scope incumbent guards remain active); never auto-create a contract without explicit user request.
 - **Opt-in frozen contract** (`--contract PATH` / `--pivot-policy ...`): Use when you want hard guardrails against scope-narrowing and runaway method switching:
   - `allow_alternatives` *(default when contract enabled)*: stay on the primary method until fairly refuted, then allow up to `max_pivots` (default `1`) to backup/alternative methods.
   - `fixed_method`: stay strictly on one method (blocks automatic pivots; stop honestly if refuted).
